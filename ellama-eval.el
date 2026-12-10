@@ -202,7 +202,7 @@ then return the clamped value multiplied by WEIGHT."
          :suite edit
          :system ,ellama-eval--coder-system
          :prompt
-         "Update `ellama-eval-guarded-join` so it reject both nil ITEMS and \
+         "Update `ellama-eval-guarded-join` so it skip both nil ITEMS and \
 non-list ITEMS before calling `string-join`."
          :files
          ,(ellama-eval--fixture-files
