@@ -1,3 +1,7 @@
+* Version 1.34.2
+- Fix wording in the ~ellama-eval-guarded-join~ prompt of the manual evaluation
+  edit suite. The task said "reject" where it should say "skip", so it now
+  accurately describes skipping nil and non-list items.
 * Version 1.34.1
 - Include Git recovery evidence in the decision model's request for supported
   single-file deletions. Ellama checks that the file's bytes and mode match both
