@@ -122,6 +122,14 @@ the outputs of both stages.
 Truncating a nonempty file through an output redirection on `tee`, `wc`,
 or `cut` still triggers the irreversible policy.
 
+Ellama also detects truncation of an unrecoverable local file in supported
+quoted here-documents, `exec` stdout redirects, and redirects before a
+printer command. It can resolve a quoted path with literal `${VAR%suffix}`
+expansion from the local command environment. For a supported
+`dd if=/dev/zero` with `conv=notrunc`, it checks a bounded part of the write
+range for existing nonzero bytes. The local check keeps file contents and
+environment values in Emacs. The decision model can check unresolved forms.
+
 Use the system binary's absolute path when shell startup or PATH resolution
 is ambiguous. For unqualified names, Ellama checks PATH on supported
 noninteractive `sh`, Bash, and Dash configurations. Commands outside the

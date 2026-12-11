@@ -816,6 +816,8 @@ or a plist with `:score' and/or `:reject'."
     (error "DLP scan context :recoverable-input must be boolean or nil"))
   (unless (ellama-tools-dlp--bool-or-nil-p (plist-get context :shell-truncation))
     (error "DLP scan context :shell-truncation must be boolean or nil"))
+  (unless (ellama-tools-dlp--bool-or-nil-p (plist-get context :shell-partial-overwrite))
+    (error "DLP scan context :shell-partial-overwrite must be boolean or nil"))
   context)
 
 (defun ellama-tools-dlp--scan-context-p (context)
@@ -3078,10 +3080,13 @@ RAW-TEXT is the complete input before normalization, when available."
              :confidence 'medium
              :requires-typed-confirm t)
             findings))
-    (when (and (plist-get context :shell-truncation)
+    (when (and (or (plist-get context :shell-truncation)
+                   (plist-get context :shell-partial-overwrite))
                (ellama-tools-dlp--irreversible-scan-p context))
       (push (ellama-tools-dlp--make-finding
-             :rule-id "ir-shell-truncate-file"
+             :rule-id (if (plist-get context :shell-partial-overwrite)
+                          "ir-shell-overwrite-file"
+                        "ir-shell-truncate-file")
              :detector 'filesystem
              :severity 'medium
              :risk-class 'irreversible

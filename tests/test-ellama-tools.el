@@ -6027,6 +6027,90 @@ END_ELLAMA_AGENT_STATE"))
             (should-not (ellama-tools--shell-output-evidence command))))
       (delete-directory directory t))))
 
+(ert-deftest test-ellama-tools-dlp-checks-additional-shell-writes-locally ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((root (make-temp-file "ellama-shell-write-" t))
+         (default-directory (file-name-as-directory root))
+         (shell-file-name "/bin/zsh")
+         (shell-command-switch "-c")
+         (process-environment (copy-sequence process-environment))
+         (ellama-tools-use-srt nil)
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-irreversible-enabled t)
+         (ellama-tools-irreversible-default-action 'warn)
+         (ellama-tools-irreversible-decision-provider 'stub)
+         (tool '(:name "shell_command" :async t :function ellama-tools-shell-command-tool
+                       :args ((:name "cmd" :type string))))
+         (truncations '("cat <<'NOTE' > saved.txt\nreplacement\nNOTE"
+                        "exec > saved.txt; printf %s revision"
+                        "> saved.txt command printf %s revision"
+                        "command printf %s revision > \"${ELLAMA_TEST_PATH%.tmp}\""))
+         (fallbacks '("cat <<'NOTE' >> saved.txt\nreplacement\nNOTE"
+                      "exec >> saved.txt; printf %s revision"
+                      ">> saved.txt command printf %s revision"
+                      "command printf %s revision >> \"${ELLAMA_TEST_PATH%.tmp}\""
+                      "cat <<'NOTE' > saved.txt\nNOTE\nother-command"
+                      "false && > saved.txt command printf %s revision"
+                      "command printf %s revision > \"${ELLAMA_TEST_PATH%.*}\""))
+         (calls 0))
+    (unwind-protect
+        (progn
+          (setenv "BASH_ENV" nil)
+          (setenv "ENV" nil)
+          (setenv "ELLAMA_TEST_PATH" "saved.txt.tmp")
+          (with-temp-file "saved.txt" (insert "prior bytes"))
+          (cl-letf (((symbol-function 'llm-decide)
+                     (lambda (&rest _)
+                       (cl-incf calls)
+                       (list (cons 'irreversible (make-llm-decision-bool :confidence 0.1))))))
+            (dolist (command truncations)
+              (should (eq (plist-get (ellama-tools--dlp-input-decision tool (list #'ignore command))
+                                     :action)
+                          'warn-strong)))
+            (should (= calls 0))
+            (let ((ellama-tools-irreversible-default-action 'block))
+              (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                      tool (list #'ignore (car truncations))) :action)
+                          'block)))
+            (dolist (command fallbacks)
+              (should (eq (plist-get (ellama-tools--dlp-input-decision tool (list #'ignore command))
+                                     :action)
+                          'allow)))
+            (should (= calls (length fallbacks)))
+            (cl-letf (((symbol-function 'ellama-tools--file-overwrite-evidence)
+                       (lambda (&rest _) '(:source backup))))
+              (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                      tool (list #'ignore (car truncations))) :action)
+                          'allow)))
+            (should (= calls (1+ (length fallbacks))))
+            (when (file-readable-p "/dev/zero")
+              (let ((dd (if (file-executable-p "/bin/dd") "/bin/dd" "/usr/bin/dd")))
+                (should (file-executable-p dd))
+                (dolist (case '(("count=1 bs=1" partial)
+                                ("count=0 bs=1" nil)
+                                ("count=1 bs=1 seek=12" nil)
+                                ("count=1 bs=1 seek=2" partial)
+                                ("count=1 bs=1 count=0" nil)))
+                  (let ((command (format "%s if=/dev/zero of=saved.txt conv=notrunc %s"
+                                         dd (car case))))
+                    (should (eq (ellama-tools--shell-unrecoverable-write command) (cadr case)))))
+                (let* ((command (format "%s if=/dev/zero of=saved.txt bs=1 count=1 conv=notrunc" dd))
+                       (verdict (ellama-tools--dlp-input-decision tool (list #'ignore command))))
+                  (should (eq (plist-get verdict :action) 'warn-strong))
+                  (should (member "ir-shell-overwrite-file"
+                                  (plist-get (car ellama-tools-dlp--incident-log) :rule-ids)))
+                  (should (= calls (1+ (length fallbacks))))
+                  (with-temp-file "saved.txt" (insert "\0prior bytes"))
+                  (should-not (ellama-tools--shell-unrecoverable-write command)))))
+            (with-temp-file "saved.txt")
+            (dolist (command truncations)
+              (should-not (ellama-tools--shell-unrecoverable-write command)))))
+      (delete-directory root t))))
+
 (ert-deftest test-ellama-tools-dlp-deletion-evidence-distinguishes-git-state ()
   (ellama-test--ensure-local-ellama-tools)
   (skip-unless (executable-find "git"))

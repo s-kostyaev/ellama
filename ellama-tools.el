@@ -1711,6 +1711,111 @@ TARGET matches a path that the detector can resolve locally."
                                  (ellama-tools--shell-local-output-file (cdr output)))))
                          (cdr redirections)))))))
 
+(defun ellama-tools--shell-extra-truncation-operand (command)
+  "Return the operand of a supported truncating redirection in COMMAND."
+  (let* ((path "\\(?:[a-zA-Z0-9_./-]+\\|'[a-zA-Z0-9_./ -]+'\\|\"[a-zA-Z0-9_./ -]+\"\\)")
+         (suffix "\"\\${[a-zA-Z_][a-zA-Z_0-9]*%[a-zA-Z0-9._-]+}\"")
+         (printer (concat "\\(?:command[ \t]+\\)?\\(?:/bin/\\|/usr/bin/\\)?"
+                          "\\(?:printf\\|echo\\)\\(?:[ \t]+[a-zA-Z0-9_./%:+,=-]+\\)*"))
+         (redirect (concat "[ \t]*>[ \t]*\\(" path "\\)"))
+         (quoted-doc (concat "\\`[ \t]*\\(?:/bin/\\|/usr/bin/\\)?cat[ \t]*"
+                             "<<[ \t]*'\\([a-zA-Z_][a-zA-Z_0-9]*\\)'")))
+    (cond
+     ((string-match (concat quoted-doc redirect "[ \t]*\n") command)
+      (let ((delimiter (match-string 1 command))
+            (operand (match-string 2 command))
+            (body-start (match-end 0)))
+        (when (and (string-match (concat "^" delimiter "$") command body-start)
+                   (string-match-p "\\`\n?\\'" (substring command (match-end 0))))
+          operand)))
+     ((or (string-match (concat "\\`[ \t]*exec" redirect
+                                "\\(?:[ \t]*;[ \t]*" printer "\\)?[ \t]*\\'") command)
+          (string-match (concat "\\`" redirect "[ \t]+" printer "[ \t]*\\'") command)
+          (string-match (concat "\\`[ \t]*" printer "[ \t]*>[ \t]*\\(" suffix "\\)[ \t]*\\'")
+                        command))
+      (match-string 1 command)))))
+
+(defun ellama-tools--shell-literal-suffix-path (operand)
+  "Resolve a quoted environment OPERAND with a literal suffix removal."
+  (when (and (not ellama-tools-use-srt)
+             (string-match "\\`\"\\${\\([a-zA-Z_][a-zA-Z_0-9]*\\)%\\([a-zA-Z0-9._-]+\\)}\"\\'"
+                           operand))
+    (let* ((name (match-string 1 operand))
+           (suffix (match-string 2 operand))
+           (process-environment (ellama-tools--shell-command-process-environment))
+           (value (getenv name)))
+      (when (and value (string-match-p "\\`[a-zA-Z0-9_./ -]+\\'" value))
+        (if (string-suffix-p suffix value)
+            (substring value 0 (- (length suffix)))
+          value)))))
+
+(defun ellama-tools--shell-dd-write-range (command)
+  "Return (OPERAND START LENGTH) for a supported zero write by COMMAND."
+  (when (string-match "\\`[ \t]*\\(/bin/\\|/usr/bin/\\|\\)dd[ \t]+\\([^\n\r]+\\)\\'" command)
+    (let* ((prefix (match-string 1 command))
+           (words (split-string (match-string 2 command)))
+           (options (mapcar (lambda (word)
+                              (when (string-match "\\`\\([a-z]+\\)=\\([a-zA-Z0-9_./-]+\\)\\'" word)
+                                (cons (match-string 1 word) (match-string 2 word))))
+                            words)))
+      (when (and (not (memq nil options))
+                 (= (length options) (length (delete-dups (mapcar #'car options))))
+                 (seq-every-p (lambda (option)
+                                (member (car option) '("if" "of" "bs" "count" "seek" "conv")))
+                              options)
+                 (equal (cdr (assoc "if" options)) "/dev/zero")
+                 (equal (cdr (assoc "conv" options)) "notrunc")
+                 (not (and (string-prefix-p "/" prefix)
+                           (ellama-tools--tool-check-file-access (concat prefix "dd") 'read)))
+                 (ellama-tools--shell-system-utility-p prefix "dd" t)
+                 (not (ellama-tools--tool-check-file-access "/dev/zero" 'read))
+                 (file-readable-p "/dev/zero")
+                 (string-prefix-p "c" (file-attribute-modes (file-attributes "/dev/zero"))))
+        (let ((destination (cdr (assoc "of" options)))
+              (block (cdr (assoc "bs" options)))
+              (count (cdr (assoc "count" options)))
+              (seek (or (cdr (assoc "seek" options)) "0")))
+          (when (and destination block count
+                     (seq-every-p (lambda (n) (string-match-p "\\`[0-9]\\{1,9\\}\\'" n))
+                                  (list block count seek))
+                     (> (string-to-number block) 0)
+                     (> (string-to-number count) 0))
+            (list destination (* (string-to-number seek) (string-to-number block))
+                  (* (string-to-number count) (string-to-number block)))))))))
+
+(defun ellama-tools--shell-unrecoverable-write (command)
+  "Return the kind of unrecoverable write established for COMMAND."
+  (when (and (ellama-tools--posix-shell-p)
+             (<= (string-bytes command) ellama-tools-dlp-max-scan-size)
+             (not (or (getenv "BASH_ENV") (getenv "ENV"))))
+    (ignore-errors
+      (save-match-data
+        (let* ((case-fold-search nil)
+               (operand (ellama-tools--shell-extra-truncation-operand command))
+               (range (unless operand (ellama-tools--shell-dd-write-range command)))
+               (word (or operand (car range)))
+               (path (and word (if (string-prefix-p "\"${" word)
+                                   (ellama-tools--shell-literal-suffix-path word)
+                                 (ellama-tools--shell-output-path word)))))
+          (when-let* (((ellama-tools--shell-local-output-file path))
+                      (file (ellama-tools--local-write-path path))
+                      ((ellama-tools--shell-independent-output-p file))
+                      ((file-regular-p file))
+                      ((file-writable-p file))
+                      (size (file-attribute-size (file-attributes file)))
+                      ((> size (or (nth 1 range) 0)))
+                      ((not (ellama-tools--file-overwrite-evidence file t))))
+            (if (not range)
+                'truncate
+              ;; One changed byte suffices. Bound the local read for large ranges.
+              (let* ((start (nth 1 range))
+                     (end (min size (+ start (min (nth 2 range) 4096)))))
+                (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert-file-contents-literally file nil start end)
+                  (goto-char (point-min))
+                  (when (re-search-forward "[^\0]" nil t) 'partial))))))))))
+
 (defun ellama-tools--nonempty-shell-truncation-p (command)
   "Recognize supported forms of COMMAND that can clobber a file with data."
   (save-match-data
@@ -1822,8 +1927,11 @@ TARGET matches a path that the detector can resolve locally."
                                      (or (ellama-tools--shell-overwrite-evidence text)
                                          (ellama-tools--shell-no-loss-evidence text outputs)))
                                     (t (ellama-tools--shell-no-loss-evidence text outputs)))))
-                    (shell-risk (and shell (not evidence)
-                                     (or truncation (ellama-tools--nonempty-shell-truncation-p text))))
+                    (clobber (and shell (not evidence)
+                                  (or truncation (ellama-tools--nonempty-shell-truncation-p text))))
+                    (write-loss (and shell (not evidence) (not clobber)
+                                     (ellama-tools--shell-unrecoverable-write text)))
+                    (shell-risk (or clobber write-loss))
                     (context (if evidence
                                  (plist-put context :overwrite-source (plist-get evidence :source))
                                context))
@@ -1839,9 +1947,11 @@ TARGET matches a path that the detector can resolve locally."
                             (and (not key) ellama-tools-dlp-llm-check-enabled)))
                        (ellama-tools-dlp--scan-text
                         text
-                        (if shell-risk
-                            (plist-put context :shell-truncation t)
-                          context))))
+                        (cond
+                         ((eq write-loss 'partial)
+                          (plist-put context :shell-partial-overwrite t))
+                         (shell-risk (plist-put context :shell-truncation t))
+                         (t context)))))
                     (verdict (plist-get scan :verdict))
                     (action (plist-get verdict :action))
                     (message (plist-get verdict :message))
@@ -2754,15 +2864,17 @@ With CHECKED-PRINTER, accept unqualified system printers for no-loss proofs."
                                                     (when bare '(:require-no-loss t))))))
                 (list :writer program :targets targets)))))))))
 
-(defun ellama-tools--shell-system-utility-p (prefix name)
-  "Check that PREFIX and NAME select a supported system utility."
+(defun ellama-tools--shell-system-utility-p (prefix name &optional write-risk)
+  "Check that PREFIX and NAME select a supported system utility.
+With WRITE-RISK, permit PATH evidence only for detecting a possible write."
   (cond
    ((or (getenv "BASH_ENV") (getenv "ENV")) nil)
    ((string-prefix-p "/" prefix) (file-executable-p (concat prefix name)))
    (t
     (and (not ellama-tools-use-srt)
-         (member shell-file-name '("/bin/sh" "/bin/bash" "/bin/dash"
-                                   "/usr/bin/bash" "/usr/bin/dash"))
+         (or write-risk
+             (member shell-file-name '("/bin/sh" "/bin/bash" "/bin/dash"
+                                       "/usr/bin/bash" "/usr/bin/dash")))
          (not (seq-some (lambda (entry)
                           (or (string-prefix-p "BASH_FUNC_" entry)
                               (string-match-p "=()[ \t]*{" entry)))
