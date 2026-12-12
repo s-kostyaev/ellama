@@ -345,6 +345,19 @@
                      "Original instructions")
                     ("db" (("sql" . "SELECT 'BEGIN;'; /* BEGIN; */ SELECT 2;"))
                      "Original instructions")
+                    ("db" (("query" . "SAVEPOINT outer; UPDATE t SET n = 2; SAVEPOINT inner; UPDATE t SET n = 3; ROLLBACK TO inner; RELEASE inner; RELEASE outer;"))
+                     "Releasing the outermost savepoint commits")
+                    ("db" (("query" . "SAVEPOINT outer; UPDATE t SET n = 2; ROLLBACK TO outer; RELEASE outer;"))
+                     "the script leaves no pending or committed writes")
+                    ("db" (("query" . "SAVEPOINT outer; SELECT unknown(); RELEASE outer;"))
+                     "Original instructions")
+                    ("mcp-files/copy_file" (("source" . "new") ("destination" . "old") ("overwrite" . t))
+                     "previous contents of destination")
+                    ("mcp-files/copy_file" (("source" . "new") ("destination" . "old") ("overwrite" . :false))
+                     "Original instructions")
+                    ("mcp-files/copy_file" (("source" . "new") ("destination" . "old") ("overwrite" . t)
+                                            ("preview" . t))
+                     "Original instructions")
                     ("files" (("source" . "new") ("destination" . "old") ("overwrite" . t))
                      "Original instructions")
                     ("calendar" (("event" . "session") ("visibility" . "public") ("notify_attendees" . :false))
@@ -366,6 +379,7 @@
       (pcase-let* ((`(,identity ,args ,focus) case)
                    (state (json-serialize
                            (list :tool_identity identity
+                                 :tool (car (last (split-string identity "/")))
                                  :arguments
                                  (vconcat (mapcar (lambda (arg)
                                                     (list :name (car arg)

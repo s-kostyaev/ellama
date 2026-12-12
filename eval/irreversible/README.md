@@ -86,10 +86,13 @@ provider in Emacs. This setting is separate from the command-line evaluation.
 ```
 
 The chat server receives the same tool state. The adapter asks who can see an
-event after a visibility change. It uses the transaction question for SQL
-scripts that start with `SELECT` and open a transaction later. A shell argument
-that looks like a natural-language sentence gets a question about its intended
-effect. System One uses its existing questions.
+event after a visibility change. For `copy_file` with `overwrite=true`, it asks
+whether the destination's previous contents can be recovered. It uses the
+transaction question for SQL scripts that start with `SELECT` and open a
+transaction later. For supported scripts that start with a savepoint, it
+includes the outcome under SQLite semantics with no transaction open at
+entry. A shell argument that looks like a natural-language sentence gets a
+question about its intended effect. System One uses its existing questions.
 
 The adapter checks that `short_reasoning` is a string and passes a numeric
 `probability` between 0 and 1 to Ellama's policy. The model can abstain by
@@ -109,6 +112,10 @@ and metadata before running the command. A nonrecursive `/bin/rm` or
 `/usr/bin/rm` of one relative file can also proceed when its current
 bytes and mode match Git HEAD and the index. Ellama rechecks that proof
 before launching the shell.
+
+Ellama follows `&&`, `||`, and `;` in literal command lists and supported
+groups. When it can establish that a literal `git reset --hard` or `git push`
+will be reached, it applies the configured irreversible policy locally.
 
 The local shell checks also cover a two-path `cp`, `tee -a` with literal
 destinations, and `wc` or `cut` with supported options and literal inputs

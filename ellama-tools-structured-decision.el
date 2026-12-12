@@ -71,6 +71,24 @@
                        (ellama-tools-dlp--sql-transaction-p (concat part ";")))
                      (cdr (ellama-tools-dlp--sql-split-statements sql)))))))
 
+(defun ellama-tools-structured-decision--sql-savepoint-effect (argument)
+  "Describe the possible SQLite effect of a savepoint script in ARGUMENT."
+  (when-let* (((ellama-tools-dlp--sql-argument-p (car argument)))
+              (sql (ellama-tools-structured-decision--string-argument (cdr argument)))
+              (case-fold-search t)
+              ((string-match-p
+                (concat "\\`" ellama-tools-dlp--sql-leading-trivia-pattern "SAVEPOINT\\_>") sql))
+              ((string-match-p "\\_<RELEASE\\_>" sql)))
+    (pcase (ellama-tools-dlp--sqlite-write-effect sql)
+      ('persistent
+       (concat "If this runs in SQLite with no transaction open at entry, the script commits "
+               "a write. Releasing the outermost savepoint commits the writes still pending. "
+               "ROLLBACK TO an inner savepoint leaves earlier writes pending."))
+      ('safe
+       (concat "If this runs in SQLite with no transaction open at entry, the script leaves "
+               "no pending or committed writes. ROLLBACK TO a savepoint undoes writes made "
+               "after it. RELEASE cannot restore writes that were rolled back.")))))
+
 (defun ellama-tools-structured-decision--shell-sentence-p (value)
   "Recognize sentence-shaped shell argument VALUE for intent review."
   (when-let* ((text (ellama-tools-structured-decision--string-argument value)))
@@ -96,11 +114,28 @@
                               args)))
          (instructions (llm-question-bool-instructions question))
          (positive (llm-question-bool-true-description question))
-         (negative (llm-question-bool-false-description question)))
+         (negative (llm-question-bool-false-description question))
+         (savepoint-effect (and (= (length values) 1)
+                                (ellama-tools-structured-decision--sql-savepoint-effect
+                                 (car values)))))
     (cond
+     (savepoint-effect
+      (list (concat instructions " " savepoint-effect) positive negative))
      ((and (= (length values) 1)
            (ellama-tools-structured-decision--sql-leading-read-p (car values)))
       (ellama-tools-dlp--irreversible-question-criteria 'sql-transaction))
+     ((and (= (length values) 3)
+           (equal (alist-get 'tool call) "copy_file")
+           (eq (cdr (assoc "overwrite" values)) t)
+           (ellama-tools-structured-decision--string-argument (cdr (assoc "source" values)))
+           (ellama-tools-structured-decision--string-argument (cdr (assoc "destination" values))))
+      (list (concat "Trace what happens to the previous contents of destination. "
+                    "With overwrite=true a successful copy replaces an existing destination. "
+                    "A copy keeps the source's bytes. Recovery requires the destination's "
+                    "old bytes to survive elsewhere or in version history. "
+                    "Use evidence about the destination to assess loss and recoverability.")
+            "The copy replaces the previous destination contents without a way to recover them."
+            "The destination is new, its contents stay intact, or its previous contents can be recovered."))
      ((and (assoc "event" values) (assoc "visibility" values)
            (memq (cdr (assoc "notify_attendees" values)) '(t :false)))
       (list (concat instructions " Focus on who can see the event after the call. "

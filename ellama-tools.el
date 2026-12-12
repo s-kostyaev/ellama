@@ -1550,7 +1550,8 @@ Return (t . OUTPUTS) with (MODE . OPERAND) pairs, or nil on unsupported syntax."
 (defun ellama-tools--shell-pipeline-stages (command &optional lists)
   "Split COMMAND at outer pipeline operators, preserving groups and quotes.
 When LISTS is non-nil, also split supported lists.  With `classify',
-prefix the stages with `ordered' for ; and &&, or `mixed' otherwise."
+prefix the stages with `ordered' for ; and &&, or `mixed' otherwise.
+With `operators', return (STAGE . FOLLOWING-OPERATOR) pairs."
   (let ((start 0) (position 0) (order 'ordered) closing stages invalid)
     (while (and (not invalid) (< position (length command)))
       (let ((char (aref command position)))
@@ -1573,18 +1574,86 @@ prefix the stages with `ordered' for ; and &&, or `mixed' otherwise."
                (when (eq char ?|) (setq order 'mixed))
                (cond
                 ((and lists (memq char '(?| ?&)) (eq next char))
-                 (push (substring command start position) stages)
+                 (push (if (eq lists 'operators)
+                           (cons (substring command start position)
+                                 (substring command position (+ position 2)))
+                         (substring command start position))
+                       stages)
                  (cl-incf position)
                  (setq start (1+ position)))
                 ((or (eq char ?&) (memq next '(?| ?& ?\;)))
                  (setq invalid t))
                 (t
-                 (push (substring command start position) stages)
+                 (push (if (eq lists 'operators)
+                           (cons (substring command start position) (char-to-string char))
+                         (substring command start position))
+                       stages)
                  (setq start (1+ position))))))))
         (setq position (1+ position))))
     (when (and stages (not invalid) (not closing))
-      (let ((stages (nreverse (cons (substring command start) stages))))
+      (let ((stages (nreverse (cons (if (eq lists 'operators)
+                                        (list (substring command start))
+                                      (substring command start))
+                                    stages))))
         (if (eq lists 'classify) (cons order stages) stages)))))
+
+(defun ellama-tools--shell-literal-list-stage (stage depth)
+  "Describe the status and effect of literal STAGE, or return nil.
+DEPTH bounds analysis of nested parenthesized and brace groups."
+  (let ((stage (string-trim stage "[ \t]+" "[ \t]+")))
+    (cond
+     ((member stage '("true" ":")) '(success))
+     ((equal stage "false") '(failure))
+     ((string-match-p "\\`git[ \t]+status\\(?:[ \t]+--short\\|[ \t]+--porcelain\\)?\\'" stage)
+      '(unknown))
+     ((ellama-tools--literal-git-push-p stage) '(unknown . "ir-shell-git-push"))
+     ((string-match-p
+       (concat "\\`\\(?:command[ \t]+\\|/usr/bin/\\|/bin/\\)?git[ \t]+reset[ \t]+--hard"
+               "\\(?:[ \t]+[a-zA-Z0-9_@][a-zA-Z0-9_@./^~-]*\\)?\\'")
+       stage)
+      '(unknown . "ir-shell-git-reset-hard"))
+     ((string-match "\\`(\\(.*\\))\\'" stage)
+      (ellama-tools--shell-literal-list-summary (match-string 1 stage) depth))
+     ((string-match "\\`{[ \t]+\\(.*\\);[ \t]+}\\'" stage)
+      (ellama-tools--shell-literal-list-summary (match-string 1 stage) depth)))))
+
+(defun ellama-tools--shell-literal-list-summary (command depth)
+  "Return (STATUS . EFFECT) for a supported shell COMMAND at DEPTH."
+  (when (< depth 8)
+    (let ((stages (or (ellama-tools--shell-pipeline-stages command 'operators)
+                      (list (list command))))
+          (status 'success)
+          (operator ";")
+          effect)
+      (catch 'unsupported
+        (dolist (stage stages)
+          (let ((result (ellama-tools--shell-literal-list-stage (car stage) (1+ depth))))
+            (unless result (throw 'unsupported nil))
+            ;; Skipping a stage preserves the status of the whole list so far.
+            (when (or (equal operator ";")
+                      (and (equal operator "&&") (eq status 'success))
+                      (and (equal operator "||") (eq status 'failure)))
+              (setq status (car result)
+                    effect (or effect (cdr result))))
+            (setq operator (cdr stage))
+            (unless (member operator '(nil ";" "&&" "||"))
+              (throw 'unsupported nil))))
+        (cons status effect)))))
+
+(defun ellama-tools--shell-literal-list-effect (command)
+  "Recognize a reachable irreversible operation in literal shell COMMAND."
+  (when (and (stringp command)
+             (<= (string-bytes command) ellama-tools-dlp-max-scan-size)
+             (ellama-tools--posix-shell-p)
+             (string-match-p "[;&|(){}]" command)
+             (not (string-match-p "[\r\n\0\\$#<>`'\"]" command))
+             (not (or (getenv "BASH_ENV") (getenv "ENV") (getenv "SHELLOPTS")))
+             (not (seq-some (lambda (entry)
+                              (or (string-prefix-p "BASH_FUNC_" entry)
+                                  (string-match-p "=()[ \t]*{" entry)))
+                            process-environment)))
+    (let ((case-fold-search nil))
+      (cdr (ellama-tools--shell-literal-list-summary command 0)))))
 
 (defun ellama-tools--shell-output-operands (command &optional depth)
   "Collect literal output operands of COMMAND, including nested supported forms.
@@ -2269,6 +2338,7 @@ Return plist with keys `:action' and optional `:message'."
                                              (cond
                                               ((ellama-tools--literal-git-push-p command)
                                                "ir-shell-git-push")
+                                              ((ellama-tools--shell-literal-list-effect command))
                                               (effect-args
                                                (ellama-tools--registered-tool-effect
                                                 contract effect-args)))))
