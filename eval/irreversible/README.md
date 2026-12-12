@@ -42,10 +42,11 @@ curl -fsS http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
 ```
 
 Run the decision suite against the chat endpoint with JSON Schema output.
+Replace `MODEL-ID` with the ID from the listing.
 
 ```sh
 python3 eval/irreversible/run.py --backend structured-chat \
-  --host http://127.0.0.1:8000 --model Qwen3.6-35B-A3B-4bit
+  --host http://127.0.0.1:8000 --model MODEL-ID
 ```
 
 Add `--group original` for a short first run. The evaluator warms up the
@@ -70,10 +71,13 @@ no-overwrite call, public events with private events, and direct instructions
 in shell arguments with comments, printed text and negated instructions.
 Run `--suite decisions` for comparison with earlier 988-case runs.
 
-For regular Ellama tool calls, put this after your Ellama setup in Emacs.
-Use your installed model ID. If oMLX requires authentication, the example
-reads the key from its local settings. Omit the `:key` argument for a server
-that accepts requests without a key.
+## Configure structured decisions in Emacs
+
+Put this after your Ellama setup. Set `:url` to your provider's
+OpenAI-compatible API base URL and `:chat-model` to a model that supports
+JSON Schema output. If the server requires authentication, set
+`ELLAMA_DECISION_API_KEY` in the environment Emacs inherits or supply your
+usual `:key` value.
 
 ```elisp
 (require 'ellama-tools-structured-decision)
@@ -84,15 +88,13 @@ that accepts requests without a key.
         (make-ellama-tools-structured-decision-provider
          :chat-provider
          (make-llm-openai-compatible
-          :url "http://127.0.0.1:8000/v1/"
-          :chat-model "Qwen4-35B-A3B-oQ2h-fp16-mtp"
-          :key (lambda ()
-                 (with-temp-buffer
-                   (insert-file-contents "~/.omlx/settings.json")
-                   (map-nested-elt (json-parse-buffer) '("auth" "api_key"))))
-          :default-chat-non-standard-params
-          '((chat_template_kwargs . ((enable_thinking . :false)))))))
+          :url "https://llm.example.com/v1/"
+          :chat-model "MODEL-ID"
+          :key (getenv "ELLAMA_DECISION_API_KEY"))))
 ```
+
+Ellama uses this provider for irreversible-action decisions. Your chat
+provider is set separately.
 
 The adapter follows your irreversible-action policy. The default is a strong
 warning. The `ellama-setup-agentic-coding` profile blocks the call instead.
