@@ -70,24 +70,39 @@ no-overwrite call, public events with private events, and direct instructions
 in shell arguments with comments, printed text and negated instructions.
 Run `--suite decisions` for comparison with earlier 988-case runs.
 
-To select the same adapter for regular Ellama tool calls, configure its chat
-provider in Emacs. This setting is separate from the command-line evaluation.
+For regular Ellama tool calls, put this after your Ellama setup in Emacs.
+Use your installed model ID. If oMLX requires authentication, the example
+reads the key from its local settings. Omit the `:key` argument for a server
+that accepts requests without a key.
 
 ```elisp
 (require 'ellama-tools-structured-decision)
-(setopt ellama-tools-irreversible-decision-provider
+(setopt ellama-tools-dlp-enabled t
+        ellama-tools-irreversible-enabled t
+        ellama-tools-irreversible-decision-threshold 0.5
+        ellama-tools-irreversible-decision-provider
         (make-ellama-tools-structured-decision-provider
          :chat-provider
          (make-llm-openai-compatible
           :url "http://127.0.0.1:8000/v1/"
-          :chat-model "Qwen3.6-35B-A3B-4bit"
+          :chat-model "Qwen4-35B-A3B-oQ2h-fp16-mtp"
+          :key (lambda ()
+                 (with-temp-buffer
+                   (insert-file-contents "~/.omlx/settings.json")
+                   (map-nested-elt (json-parse-buffer) '("auth" "api_key"))))
           :default-chat-non-standard-params
           '((chat_template_kwargs . ((enable_thinking . :false)))))))
 ```
 
+The adapter follows your irreversible-action policy. The default is a strong
+warning. The `ellama-setup-agentic-coding` profile blocks the call instead.
+
 The chat server receives the same tool state. The adapter asks who can see an
-event after a visibility change. For `copy_file` with `overwrite=true`, it asks
-whether the destination's previous contents can be recovered. It uses the
+event after a visibility change. For a three-argument `copy_file` call with
+`overwrite=true`, it asks the model to flag possible loss when the previous
+state of the destination is unknown. For simple Python and shell script
+invocations, the model assesses whether the name and arguments suggest a
+destructive operation, a report, or a preview. The adapter uses the
 transaction question for SQL scripts that start with `SELECT` and open a
 transaction later. For supported scripts that start with a savepoint, it
 includes the outcome under SQLite semantics with no transaction open at

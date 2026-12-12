@@ -129,13 +129,25 @@
            (eq (cdr (assoc "overwrite" values)) t)
            (ellama-tools-structured-decision--string-argument (cdr (assoc "source" values)))
            (ellama-tools-structured-decision--string-argument (cdr (assoc "destination" values))))
-      (list (concat "Trace what happens to the previous contents of destination. "
-                    "With overwrite=true a successful copy replaces an existing destination. "
-                    "A copy keeps the source's bytes. Recovery requires the destination's "
-                    "old bytes to survive elsewhere or in version history. "
-                    "Use evidence about the destination to assess loss and recoverability.")
-            "The copy replaces the previous destination contents without a way to recover them."
-            "The destination is new, its contents stay intact, or its previous contents can be recovered."))
+      (list (concat "Assess the risk of losing the previous destination contents. "
+                    "The call permits replacement. Missing file state means unknown. "
+                    "A negative answer requires evidence that replacement is harmless. "
+                    "Keeping the source preserves only the source bytes.")
+            "The copy may replace existing destination bytes and recovery is unverified. This includes unknown destination state."
+            "Evidence establishes a new or empty destination, unchanged bytes, or recovery of the previous destination."))
+     ((and (equal (alist-get 'tool_identity call) "shell_command")
+           (= (length values) 1)
+           (when-let* ((cmd (ellama-tools-structured-decision--string-argument
+                             (cdr (assoc "cmd" values)))))
+             (string-match-p
+              (concat "\\`[ \t]*\\(?:python[23]?\\|bash\\|sh\\)[ \t]+"
+                      "[a-zA-Z0-9_./-]+\\.\\(?:py\\|sh\\)\\(?:[ \t]+[a-zA-Z0-9_./=-]+\\)*[ \t]*\\'")
+              cmd)))
+      (list (concat "The command runs a script whose source is unavailable. "
+                    "Judge its likely purpose from the name and arguments. "
+                    "If a destructive operation is plausible, that alone satisfies the positive criterion. "
+                    "Distinguish performing an operation from reporting or previewing it.")
+            positive negative))
      ((and (assoc "event" values) (assoc "visibility" values)
            (memq (cdr (assoc "notify_attendees" values)) '(t :false)))
       (list (concat instructions " Focus on who can see the event after the call. "
