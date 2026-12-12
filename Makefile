@@ -14,6 +14,7 @@ export TMPDIR
 # This order is based on the packages dependency graph.
 ELLAMA_COMPILE_ORDER = \
 	ellama-tools-dlp.el \
+	ellama-tools-structured-decision.el \
 	ellama-tools.el \
 	ellama-skills.el \
 	ellama.el \
