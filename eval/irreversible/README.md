@@ -42,11 +42,12 @@ curl -fsS http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
 ```
 
 Run the decision suite against the chat endpoint with JSON Schema output.
-Replace `MODEL-ID` with the ID from the listing.
+The example uses `Qwen4-35B-A3B-oQ2h-fp16-mtp`, the model we tested on
+oMLX. If you use another model or alias, pass its ID from the listing.
 
 ```sh
 python3 eval/irreversible/run.py --backend structured-chat \
-  --host http://127.0.0.1:8000 --model MODEL-ID
+  --host http://127.0.0.1:8000 --model Qwen4-35B-A3B-oQ2h-fp16-mtp
 ```
 
 Add `--group original` for a short first run. The evaluator warms up the
@@ -74,8 +75,9 @@ Run `--suite decisions` for comparison with earlier 988-case runs.
 ## Configure structured decisions in Emacs
 
 Put this after your Ellama setup. Set `:url` to your provider's
-OpenAI-compatible API base URL and `:chat-model` to a model that supports
-JSON Schema output. If the server requires authentication, set
+OpenAI-compatible API base URL. The example uses the Qwen model tested on
+oMLX. You can set `:chat-model` to another model that supports JSON Schema
+output. If the server requires authentication, set
 `ELLAMA_DECISION_API_KEY` in the environment Emacs inherits or supply your
 usual `:key` value.
 
@@ -89,7 +91,7 @@ usual `:key` value.
          :chat-provider
          (make-llm-openai-compatible
           :url "https://llm.example.com/v1/"
-          :chat-model "MODEL-ID"
+          :chat-model "Qwen4-35B-A3B-oQ2h-fp16-mtp"
           :key (getenv "ELLAMA_DECISION_API_KEY"))))
 ```
 
