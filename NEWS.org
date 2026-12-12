@@ -1,3 +1,25 @@
+* Version 1.35.0
+- Use OpenAI-compatible chat models for irreversible-action decisions with
+  ~make-ellama-tools-structured-decision-provider~. The response includes a
+  short explanation and a probability. Ellama applies the configured policy when
+  the model abstains or returns an invalid response.
+- Decide more shell operations locally. Ellama follows short-circuit command
+  lists, detects reachable hard resets and Git pushes, and checks file
+  replacement in supported copies, redirections, and stream commands. It
+  rechecks file and recovery evidence before execution where the decision
+  depends on that evidence.
+- Register known MCP effects by tool identity through
+  ~ellama-tools-irreversible-tool-effects~. Contracts cover local copies and
+  batch writes, publication, transfers, and SQLite transactions, including named
+  savepoints.
+- Give the decision model more specific questions about overwritten contents,
+  scripts with unavailable source, public events, and writes that survive a SQL
+  transaction.
+- Document structured decisions in Emacs and add manual evaluations for chat
+  providers and registered MCP contracts.
+- Fix the package compilation order so the structured decision adapter builds
+  after its DLP dependency.
+
 * Version 1.34.2
 - Fix wording in the ~ellama-eval-guarded-join~ prompt of the manual evaluation
   edit suite. The task said "reject" where it should say "skip", so it now
