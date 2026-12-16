@@ -1104,8 +1104,7 @@ scanned by tool output DLP.
 Ellama's data loss prevention (DLP) checks tool arguments before execution and
 scans tool output before returning it to the model. It uses regex rules and can
 match secrets from environment variables, including common base64, base64url,
-and hex encodings. An optional LLM check can block content the local rules
-miss.
+and hex encodings. An optional LLM check can block content the local rules miss.
 
 Start in ~monitor~ and review the incident log before switching to ~enforce~.
 If you enable the LLM check, start with a short tool allowlist.
@@ -1176,8 +1175,17 @@ Key settings:
   the local input scan is incomplete.
 - ~ellama-tools-irreversible-unknown-tool-action~: Default action for unknown
   MCP tools (~warn~ or ~allow~).
+- ~ellama-tools-irreversible-tool-effects~: Alist mapping full MCP tool
+  identities (such as ~"mcp-files/copy_file"~) to local effect contracts
+  (~local-copy~, ~local-batch~, ~event-publication~, ~release-publication~,
+  ~money-transfer~, or ~sqlite-script~). Set this only for tools whose argument
+  semantics you have verified.
 - ~ellama-tools-irreversible-require-typed-confirm~: Require typed phrase for
   irreversible warnings.
+- ~ellama-tools-irreversible-typed-confirm-phrase~: Exact phrase you must type
+  to confirm an irreversible warning when
+  ~ellama-tools-irreversible-require-typed-confirm~ is enabled (default ~"I
+  UNDERSTAND THIS CANNOT BE UNDONE"~).
 - ~ellama-tools-irreversible-project-overrides-enabled~: Enable project-local
   irreversible override policy.
 - ~ellama-tools-irreversible-project-overrides-file~: Project policy file name.
@@ -1217,39 +1225,39 @@ Example:
 
 An input ~block~ stops the call. An input ~warn~ asks before running it. For
 output, ~block~ returns a denial and ~redact~ replaces the matching text.
-~ellama-tools-dlp-output-warn-behavior~ controls output warnings and defaults
-to ~confirm~.
+~ellama-tools-dlp-output-warn-behavior~ controls output warnings and defaults to
+~confirm~.
 
 The optional LLM safety check uses an isolated request with no tools. In
 ~monitor~, Ellama logs its unsafe verdicts. In ~enforce~, those verdicts can add
 a block. Redaction still depends on the local findings.
 
-Irreversible warnings use ~warn-strong~. With typed confirmation enabled,
-type ~I UNDERSTAND THIS CANNOT BE UNDONE~ to proceed. High-confidence
-irreversible findings block in ~enforce~ and ask for confirmation in ~monitor~.
-For other irreversible findings, Ellama checks the session bypass, then the
-trusted project policy, then ~ellama-tools-irreversible-default-action~.
-Unknown MCP tools default to ~warn~. Trust for a project policy applies to its
-repository root, remote URL, and policy hash. If writing the audit record
-fails, Ellama stops the call unless the user explicitly approves that
-failure in an interactive session.
+Irreversible warnings use ~warn-strong~. With typed confirmation enabled, type
+~I UNDERSTAND THIS CANNOT BE UNDONE~ to proceed. High-confidence irreversible
+findings block in ~enforce~ and ask for confirmation in ~monitor~.  For other
+irreversible findings, Ellama checks the session bypass, then the trusted
+project policy, then ~ellama-tools-irreversible-default-action~.  Unknown MCP
+tools default to ~warn~. Trust for a project policy applies to its repository
+root, remote URL, and policy hash. If writing the audit record fails, Ellama
+stops the call unless the user explicitly approves that failure in an
+interactive session.
 
 *** The irreversible-action decision model
 
-Ellama first checks the arguments locally. It applies the irreversible policy
-to known risks such as a direct ~rm~ with recognized options and a file
-operand, or a supported shell redirection that would truncate a nonempty file
-without a verified way to recover it. A simple local ~rm~ may show the Git commit during confirmation.
-Ellama rechecks that commit before starting the command.
+Ellama first checks the arguments locally. It applies the irreversible policy to
+known risks such as a direct ~rm~ with recognized options and a file operand, or
+a supported shell redirection that would truncate a nonempty file without a
+verified way to recover it. A simple local ~rm~ may show the Git commit during
+confirmation.  Ellama rechecks that commit before starting the command.
 
 Set ~ellama-tools-irreversible-decision-provider~ to let a model assess calls
-that still need a decision. This setting defaults to ~nil~ and requires
-~llm~ 0.33.0 or later and a provider that supports ~llm-decide~. Ellama uses
-only the provider you assign here. ~ellama-tools-dlp-llm-check-enabled~
-controls the separate DLP safety check.
+that still need a decision. This setting defaults to ~nil~ and requires ~llm~
+0.33.0 or later and a provider that supports ~llm-decide~. Ellama uses only the
+provider you assign here. ~ellama-tools-dlp-llm-check-enabled~ controls the
+separate DLP safety check.
 
-This example assumes the local server exposes ~/v1/systemone~ and has the
-named model installed. Set the URL and model to match your server.
+This example assumes the local server exposes ~/v1/systemone~ and has the named
+model installed. Set the URL and model to match your server.
 
 #+BEGIN_SRC emacs-lisp
   (require 'llm-typesafe)
@@ -1260,27 +1268,26 @@ named model installed. Set the URL and model to match your server.
 #+END_SRC
 
 Ellama asks at most one question per eligible call. It picks a question that
-fits the operation, such as reachable shell effects, the order of statements
-in a SQL transaction, or a replacement with explicit backup options. The
-provider receives the tool identity and argument names and values. For
-supported shell commands, it can also receive observed destination paths,
-write modes, and file states. Use a provider you trust with that data. The
-request excludes the chat history and tool definitions.
+fits the operation, such as reachable shell effects, the order of statements in
+a SQL transaction, or a replacement with explicit backup options. The provider
+receives the tool identity and argument names and values. For supported shell
+commands, it can also receive observed destination paths, write modes, and file
+states. Use a provider you trust with that data. The request excludes the chat
+history and tool definitions.
 
 The local scan covers keys as well as values in nested input. If it detects a
-sensitive key, Ellama identifies it by position in diagnostics and withholds
-the decision request. Read-only tools and the built-in trash backends also
-skip the model. Ellama uses local results when an irreversible finding, a
-block or redaction policy, or verified file evidence settles the call.
-User-defined DLP rules and ordinary tool confirmation still apply.
+sensitive key, Ellama identifies it by position in diagnostics and withholds the
+decision request. Read-only tools and the built-in trash backends also skip the
+model. Ellama uses local results when an irreversible finding, a block or
+redaction policy, or verified file evidence settles the call.  User-defined DLP
+rules and ordinary tool confirmation still apply.
 
 A score at or above ~ellama-tools-irreversible-decision-threshold~ adds an
-irreversible finding. A low score leaves local findings and unknown MCP
-warnings in effect. A failed request or one that exceeds the request-size
-limit follows the irreversible policy. If the local scan is incomplete,
-Ellama applies that policy before using any recovery evidence, even with no
-decision provider. Split a file edit into smaller calls if it exceeds the
-scan limit.
+irreversible finding. A low score leaves local findings and unknown MCP warnings
+in effect. A failed request or one that exceeds the request-size limit follows
+the irreversible policy. If the local scan is incomplete, Ellama applies that
+policy before using any recovery evidence, even with no decision provider. Split
+a file edit into smaller calls if it exceeds the scan limit.
 
 The check is synchronous, so loading a cold model can delay a tool call.
 Incident records include the decision status, probability when available, and
@@ -1290,27 +1297,26 @@ provider-side truncation or abstention.
 
 *** File overwrites and backups
 
-For built-in file edits and supported literal shell redirections, Ellama
-accepts three kinds of local recovery evidence.
+For built-in file edits and supported literal shell redirections, Ellama accepts
+three kinds of local recovery evidence.
 
 - *Git.* The file's bytes and mode must match both ~HEAD~ and the index. An
   unstaged or staged change that differs from ~HEAD~ requires its own recovery
   evidence. When ~srt~ is enabled, Ellama runs the Git checks inside the
-  sandbox. Git can establish recovery only if the policy lets it read the
-  file, index, and commit data it needs.
-- *Writes by the active session.* Ellama can recognize a saved version after
-  a supported write to a new file, a verified starting version, or a version
-  it already recorded for the same session.
-- *A backup made by the active session.* Use ~backup_file~ to copy the file to
-  a new path. Ellama can also record a simple ~cp~ or ~cp -n~ to a new path.
-  Keep that copy in place while editing. If a later edit still depends on
-  the backup, deleting, replacing, or changing the copy invalidates the
-  evidence.
+  sandbox. Git can establish recovery only if the policy lets it read the file,
+  index, and commit data it needs.
+- *Writes by the active session.* Ellama can recognize a saved version after a
+  supported write to a new file, a verified starting version, or a version it
+  already recorded for the same session.
+- *A backup made by the active session.* Use ~backup_file~ to copy the file to a
+  new path. Ellama can also record a simple ~cp~ or ~cp -n~ to a new path.  Keep
+  that copy in place while editing. If a later edit still depends on the backup,
+  deleting, replacing, or changing the copy invalidates the evidence.
 
-Git, session, and backup evidence is limited to regular local files of up to
-1 MiB. Symbolic links and files with unsaved buffer edits fall back to the
-ordinary checks. For session writes and backups, Ellama stores file metadata
-and a SHA-256 digest. It rechecks the destination and any required backup before
+Git, session, and backup evidence is limited to regular local files of up to 1
+MiB. Symbolic links and files with unsaved buffer edits fall back to the
+ordinary checks. For session writes and backups, Ellama stores file metadata and
+a SHA-256 digest. It rechecks the destination and any required backup before
 writing, after any confirmation. If the evidence changed, Ellama stops the
 write. Another process can still change the filesystem between that check and
 the shell opening a file.
@@ -1318,15 +1324,14 @@ the shell opening a file.
 Ellama can handle a simple literal shell write locally if the destination is
 empty or missing. A directory rejects ordinary output redirection. Ellama can
 check two to sixteen literal destinations in one command when each passes the
-local check and the paths are independent. The command loses that exemption
-if one destination is the backup required by another. Dynamic paths,
-pipelines, and appending to a nonempty file remain subject to the ordinary
-checks.
+local check and the paths are independent. The command loses that exemption if
+one destination is the backup required by another. Dynamic paths, pipelines, and
+appending to a nonempty file remain subject to the ordinary checks.
 
-Enable ~backup_file~ with ~(ellama-tools-enable-by-name "backup_file")~.
-If an overwrite is refused, commit the current version to Git or make a
-session backup, then read the file and retry the edit. If Ellama reports an
-incomplete scan, split the edit first.
+Enable ~backup_file~ with ~(ellama-tools-enable-by-name "backup_file")~.  If an
+overwrite is refused, commit the current version to Git or make a session
+backup, then read the file and retry the edit. If Ellama reports an incomplete
+scan, split the edit first.
 
 *** Moving files to the trash
 
@@ -1354,12 +1359,12 @@ passes absolute paths as literal arguments. It applies the normal confirmation
 and DLP checks, including irreversible checks for custom commands.
 
 With ~srt~ enabled, use an external trash command and allow it to write to the
-trash location. The built-in Emacs backend is also unavailable on Windows,
-where the native API can delete without recycling. See the
-[[https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-shfileopstructw][Windows API documentation]].
-On supported systems, Emacs uses the system trash when available and otherwise
-uses ~trash-directory~ or the freedesktop home trash. Its freedesktop backend
-does not use per-volume trashcans.
+trash location. The built-in Emacs backend is also unavailable on Windows, where
+the native API can delete without recycling. See the
+[[https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-shfileopstructw][Windows
+API documentation]].  On supported systems, Emacs uses the system trash when
+available and otherwise uses ~trash-directory~ or the freedesktop home
+trash. Its freedesktop backend does not use per-volume trashcans.
 
 A failed or timed-out call may have moved some files. Check their locations
 before retrying. Ellama reports transfer errors without retrying through
@@ -1517,8 +1522,9 @@ Tuning helpers:
 Incident stats include rollups by risk class, rule ID, tool identity, and
 decision type (including ~bypass~).
 
-See the [[file:docs/dlp_rollout_guide.md][DLP rollout guide]] for override examples and the
-[[file:eval/irreversible/README.md][manual evaluation guide]] for the decision and Git suites.
+See the [[file:docs/dlp_rollout_guide.md][DLP rollout guide]] for override
+examples and the [[file:eval/irreversible/README.md][manual evaluation guide]]
+for the decision and Git suites.
 
 Troubleshooting:
 
