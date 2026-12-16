@@ -455,7 +455,7 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
     ("explorer"
      :system "Explore, inspect, and report findings. Do not modify files."
      :tools ("session_file" "read_file" "directory_tree" "grep" "grep_in_file"
-             "count_lines" "lines_range" "project_root" "shell_command"))
+             "count_lines" "lines_range" "project_root"))
 
     ("coder"
      :system "You are an expert software developer. Make precise changes."
@@ -477,33 +477,61 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
   "Return non-nil when TOOL can spawn a sub-agent."
   (member (llm-tool-name tool) '("task" "task_from_template")))
 
+(defun ellama-tools--parent-allowed-tool-names ()
+  "Return tool names allowed by the active parent session, or nil if unbounded."
+  (let* ((session (ellama-tools--active-session))
+         (session-tools (and (ellama-session-p session)
+                             (plist-get (ellama-session-extra session) :tools)))
+         (source (or session-tools ellama-tools-enabled)))
+    (when source
+      (delq nil (mapcar (lambda (tool)
+                          (when (llm-tool-p tool)
+                            (llm-tool-name tool)))
+                        source)))))
+
 (defun ellama-tools--for-role (role)
-  "Resolve tools allowed for ROLE."
+  "Resolve tools allowed for ROLE without escalating parent privileges."
   (let* ((cfg (cdr (assoc role ellama-tools-subagent-roles)))
-         (tools (plist-get cfg :tools)))
-    (cond
-     ((eq tools :all)
-      (cl-remove-if #'ellama-tools--subagent-task-tool-p
-                    ellama-tools-available))
-     ((listp tools)
-      (cl-remove-if-not
-       (lambda (tool) (member (llm-tool-name tool) tools))
-       ellama-tools-available))
-     (t
-      nil))))
+         (tools (plist-get cfg :tools))
+         (parent-names (ellama-tools--parent-allowed-tool-names))
+         (resolved
+          (cond
+           ((eq tools :all)
+            (cl-remove-if #'ellama-tools--subagent-task-tool-p
+                          ellama-tools-available))
+           ((listp tools)
+            (cl-remove-if-not
+             (lambda (tool) (member (llm-tool-name tool) tools))
+             ellama-tools-available))
+           (t
+            nil))))
+    (if parent-names
+        (cl-remove-if-not
+         (lambda (tool) (member (llm-tool-name tool) parent-names))
+         resolved)
+      resolved)))
 
 (defun ellama-tools--provider-for-role (role)
   "Resolve provider for ROLE."
   (let* ((cfg (cdr (assoc role ellama-tools-subagent-roles)))
-         (provider (plist-get cfg :provider)))
-    (if (not provider)
-        ellama-provider
-      (while (not (llm-standard-provider-p provider))
-        (setq provider (eval provider)))
-      provider)))
+         (provider (plist-get cfg :provider))
+         (depth 0))
+    (while (and provider
+                (< depth 8)
+                (not (llm-standard-provider-p provider)))
+      (let ((next (if (symbolp provider)
+                      (and (boundp provider) (symbol-value provider))
+                    (eval provider))))
+        (if (eq next provider)
+            (setq provider nil)
+          (setq provider next)))
+      (setq depth (1+ depth)))
+    (if (llm-standard-provider-p provider)
+        provider
+      ellama-provider)))
 
-(defvar-local ellama-tools-confirm-allowed (make-hash-table)
-  "Contains hash table of allowed functions.
+(defvar-local ellama-tools-confirm-allowed nil
+  "Buffer-local hash table of allowed functions.
 Key is a function name symbol.  Value is a boolean t.")
 
 (defconst ellama-tools--call-log-buffer-name "*Ellama Tool Call Logs*"
@@ -532,7 +560,8 @@ buffer (v) before deciding.  Returns the result of FUNCTION if
 approved, \"Forbidden by the user\" otherwise.
 For async tools (callback as first argument), pass string results to the
 callback and return nil."
-  (let ((confirmation (gethash function ellama-tools-confirm-allowed nil)))
+  (let ((confirmation (and (hash-table-p ellama-tools-confirm-allowed)
+                           (gethash function ellama-tools-confirm-allowed nil))))
     (cond
      ;; If user has approved all calls, just execute the function
      ((or confirmation
@@ -607,6 +636,8 @@ callback and return nil."
                  ;; Always - remember approval and execute function
                  ((eq answer ?a)
                   (setq decision "accepted")
+                  (unless (hash-table-p ellama-tools-confirm-allowed)
+                    (setq-local ellama-tools-confirm-allowed (make-hash-table)))
                   (puthash function t ellama-tools-confirm-allowed)
                   (setq result (apply function args))
                   nil) ;; done
@@ -2059,7 +2090,9 @@ TARGET matches a path that the detector can resolve locally."
                               :irreversible irreversible-finding
                               :overwrite-risk shell-risk
                               :audit-sink-failure
-                              (plist-get verdict :audit-sink-failure))))
+                              (plist-get verdict :audit-sink-failure)
+                              :original-action
+                              (plist-get verdict :original-action))))
                 ((and (eq action 'warn-strong)
                       (not warn-strong-message))
                  (setq warn-strong-message
@@ -2617,10 +2650,11 @@ Return one of symbols `allow', `redact' or `block'."
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
   "Return best-effort redaction for warn SCAN on TEXT from TOOL-NAME."
   (let ((verdict (plist-get scan :verdict))
-        (findings (plist-get scan :findings)))
+        (findings (plist-get scan :findings))
+        (target-text (or (plist-get scan :prepared-text) text)))
     (condition-case nil
         (if findings
-            (ellama-tools-dlp--apply-redaction text findings)
+            (ellama-tools-dlp--apply-redaction target-text findings)
           (or (plist-get verdict :message)
               (format "DLP blocked output for tool %s" tool-name)))
       (error
@@ -3522,10 +3556,13 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
                  (hint (ellama-tools--dlp-refusal-hint
                         decision tool-metadata (ellama-tools--tool-call-values async args)))
                  (audit-sink-failure
-                  (plist-get decision :audit-sink-failure)))
+                  (plist-get decision :audit-sink-failure))
+                 (original-action
+                  (plist-get decision :original-action)))
             (pcase action
               ('block
-               (if audit-sink-failure
+               (if (and audit-sink-failure
+                        (not (eq original-action 'block)))
                    (if noninteractive
                        (ellama-tools--dlp-return-message
                         async args
@@ -4510,7 +4547,7 @@ Returns the number of characters removed, or nil if none found."
         (forward-char 1)))
     (let ((count (length unexpected-pos)))
       (when (and count (cl-plusp count))
-        (dolist (pos (sort unexpected-pos #'<))
+        (dolist (pos (sort unexpected-pos #'>))
           (goto-char pos)
           (delete-char 1))
         count))))
@@ -4539,12 +4576,14 @@ and :validation (re-validation result of returned text)."
                           (list :text fixed-text
                                 :auto-fixed t
                                 :validation re-validation)
-                        (let ((original-validation (ellama-tools--syntax-validation-current-buffer)))
+                        (progn
                           (erase-buffer)
                           (insert text)
-                          (list :text text
-                                :auto-fixed nil
-                                :validation original-validation))))
+                          (let ((original-validation
+                                 (ellama-tools--syntax-validation-current-buffer)))
+                            (list :text text
+                                  :auto-fixed nil
+                                  :validation original-validation)))))
                   (let ((validation (ellama-tools--syntax-validation-current-buffer)))
                     (list :text text
                           :auto-fixed nil
@@ -5333,9 +5372,12 @@ OUTPUT is the partial directory tree collected before the timeout."
     (format "directory_tree timed out after %s seconds.\n%s"
             timeout output)))
 
-(defun ellama-tools--directory-tree (dir depth deadline)
-  "Return directory tree under DIR at DEPTH until DEADLINE."
-  (let* ((indent (make-string (* (or depth 0) 2) ? ))
+(defun ellama-tools--directory-tree (dir depth deadline &optional visited)
+  "Return directory tree under DIR at DEPTH until DEADLINE.
+VISITED tracks canonical directory paths to avoid symlink cycles."
+  (let* ((visited (or visited (make-hash-table :test #'equal)))
+         (canon (file-truename (file-name-as-directory dir)))
+         (indent (make-string (* (or depth 0) 2) ? ))
          (entries
           (sort (cl-remove-if
                  (lambda (f)
@@ -5345,27 +5387,35 @@ OUTPUT is the partial directory tree collected before the timeout."
          (single-entry-p (= (length entries) 1))
          (tree "")
          timed-out)
+    (puthash canon t visited)
     (catch 'done
       (dolist (f entries)
         (when (>= (float-time) deadline)
           (setq timed-out t)
           (throw 'done nil))
-        (let* ((full   (expand-file-name f dir))
-               (name   (file-name-nondirectory f))
-               (type   (if (file-directory-p full) "|-" "`-"))
-               (line   (concat indent
-                               (unless single-entry-p type)
-                               name "\n")))
-          (setq tree (concat tree line))
-          (when (file-directory-p full)
-            (let ((child (ellama-tools--directory-tree
-                          full
-                          (+ (or depth 0) 1)
-                          deadline)))
-              (setq tree (concat tree (car child)))
-              (when (cdr child)
-                (setq timed-out t)
-                (throw 'done nil)))))))
+        (let* ((full (expand-file-name f dir))
+               (is-dir (file-directory-p full))
+               (denied (and is-dir
+                            (ellama-tools--tool-check-file-access full 'list))))
+          (unless denied
+            (let* ((name (file-name-nondirectory f))
+                   (type (if is-dir "|-" "`-"))
+                   (line (concat indent
+                                 (unless single-entry-p type)
+                                 name "\n")))
+              (setq tree (concat tree line))
+              (when is-dir
+                (let ((child-canon (file-truename (file-name-as-directory full))))
+                  (unless (gethash child-canon visited)
+                    (let ((child (ellama-tools--directory-tree
+                                  full
+                                  (+ (or depth 0) 1)
+                                  deadline
+                                  visited)))
+                      (setq tree (concat tree (car child)))
+                      (when (cdr child)
+                        (setq timed-out t)
+                        (throw 'done nil)))))))))))
     (cons tree timed-out)))
 
 (defun ellama-tools-directory-tree-tool (dir &optional timeout)
@@ -5519,10 +5569,10 @@ Replace OLDCONTENT with NEWCONTENT."
              (let ((content (with-temp-buffer
                               (insert-file-contents-literally file-name)
                               (buffer-string))))
-               (ellama-tools--mark-file-read file-name)
                (if (not (string-match (regexp-quote oldcontent) content))
                    (ellama-tools--edit-file-old-content-not-found-message
                     file-name)
+                 (ellama-tools--mark-file-read file-name)
                  (let* ((candidate (replace-match newcontent t t content))
                         (decision
                          (ellama-tools--balanced-edit-check-candidate
@@ -6243,6 +6293,9 @@ SUPPLIED, MISSING and UNUSED are lists of argument names."
         (error "%s" (ellama-tools--task-template-error
                      (format "Template is not readable: %s"
                              file))))
+       ((when-let* ((denied (ellama-tools--tool-check-file-access
+                             file-name 'read)))
+          (error "%s" (ellama-tools--task-template-error denied))))
        (t
         file-name))))))
 
@@ -6309,10 +6362,31 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
   (if (and template (not (string= template "")))
       (let* ((file-name (ellama-tools--resolve-task-template
                          template template-base))
-             (template-text
+             (raw-text
               (with-temp-buffer
                 (insert-file-contents file-name)
-                (buffer-string))))
+                (buffer-string)))
+             (template-text
+              (if ellama-tools-dlp-enabled
+                  (let* ((scan (ellama-tools-dlp--scan-text
+                                raw-text
+                                (ellama-tools--dlp-make-scan-context
+                                 'output "task_from_template")))
+                         (verdict (plist-get scan :verdict))
+                         (action (plist-get verdict :action)))
+                    (pcase action
+                      ('block
+                       (error "%s"
+                              (ellama-tools--task-template-error
+                               (or (plist-get verdict :message)
+                                   "DLP blocked task template content"))))
+                      ('redact
+                       (or (plist-get verdict :redacted-text)
+                           (error "%s"
+                                  (ellama-tools--task-template-error
+                                   "DLP blocked task template content"))))
+                      (_ raw-text)))
+                raw-text)))
         (ellama-tools--render-task-template
          template-text template template-base role arguments))
     (or description
@@ -7246,9 +7320,12 @@ ERROR-CB is called on non-tool LLM errors to track consecutive failures."
              (setq continued t)
              (if (ellama--session-extra-get
                   session :auto-compact-last-error)
-                 (message "Subagent stopped after compaction error: %s"
-                          (ellama--session-extra-get
-                           session :auto-compact-last-error))
+                 (let ((err-msg
+                        (format "Subagent stopped after compaction error: %s"
+                                (ellama--session-extra-get
+                                 session :auto-compact-last-error))))
+                   (message "%s" err-msg)
+                   (ellama-tools--subagent-complete session err-msg))
                (ellama-tools--continue-subagent-after-error session)))))
       (unless (ellama--session-compact
                session :automatic t :on-done #'continue)

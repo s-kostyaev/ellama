@@ -32,7 +32,7 @@ build:
 		--eval "(setq load-prefer-newer t)" \
 		--eval "(setq byte-compile-error-on-warn t)" \
 		--eval "(setq load-path (cl-remove-if (lambda (dir) (string-match-p \"/elpa/org-[^/]+/?$$\" dir)) (cons (expand-file-name \".\") load-path)))" \
-		-f batch-byte-compile ellama*.el
+		-f batch-byte-compile $(ELLAMA_COMPILE_ORDER)
 
 test-detailed:
 	emacs -Q -batch \
@@ -66,7 +66,7 @@ test-integration:
 		-L . \
 		-l ellama.el \
 		-l tests/integration-test-ellama.el \
-		--eval "(ert t)"
+		--eval "(ert-run-tests-batch-and-exit t)"
 
 test-srt-integration:
 	ELLAMA_SRT_INTEGRATION=1 emacs -batch --eval "(package-initialize)" \

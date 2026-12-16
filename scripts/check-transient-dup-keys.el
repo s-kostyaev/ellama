@@ -1,4 +1,4 @@
-;;; check-transient-dup-keys.el --- Check transient menus for duplicate keys
+;;; check-transient-dup-keys.el --- Check transient menus for duplicate keys -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Free Software Foundation, Inc.
 
@@ -43,7 +43,7 @@ Prints any duplicate keys found within each menu."
                       (when this-menu-keys
                         (push (cons (symbol-name menu-name) this-menu-keys)
                               menu-entries)))))))
-          (error (message "Error at position %d: %s" (point) err))))
+          (error (error "Parse error at position %d: %s" (point) err))))
 
       ;; Report results
       (message "Parsed %d forms, found %d transient-define-prefix definitions"

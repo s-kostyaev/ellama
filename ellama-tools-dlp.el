@@ -1577,7 +1577,11 @@ Include scoping fields because cached entries store the normalized rule plist."
          (or (null directions) (memq direction directions))
          (or (null tools) (member tool-name tools))
          (or (null args)
-             (and arg-name (member arg-name args))))))
+             (and arg-name
+                  (cl-some (lambda (pattern)
+                             (ellama-tools-dlp--policy-arg-match-p
+                              pattern arg-name))
+                           args))))))
 
 (defun ellama-tools-dlp--log-regex-error (context rule error-entry)
   "Record sanitized regex engine ERROR-ENTRY for RULE in CONTEXT."
@@ -2519,12 +2523,12 @@ TTL is in seconds.  When nil, use
   "Return non-nil when project override PAYLOAD is trusted."
   (let* ((records (ellama-tools-dlp--project-trust-load))
          (root (plist-get payload :project-root))
-         (remote (plist-get payload :remote-url))
+         (remote (or (plist-get payload :remote-url) "none"))
          (hash (plist-get payload :policy-hash))
          trusted)
     (dolist (record records)
       (when (and (equal (plist-get record :project-root) root)
-                 (equal (plist-get record :remote-url) remote)
+                 (equal (or (plist-get record :remote-url) "none") remote)
                  (equal (plist-get record :policy-hash) hash))
         (setq trusted t)))
     trusted))
@@ -2587,6 +2591,7 @@ TTL is in seconds.  When nil, use
 (defun ellama-tools-dlp--project-override-entry (context)
   "Return matching trusted project override entry for CONTEXT, or nil."
   (let ((tool (plist-get context :tool-name))
+        (tool-origin (plist-get context :tool-origin))
         (tool-identity (plist-get context :tool-identity))
         (overrides (ellama-tools-dlp--trusted-project-overrides))
         result)
@@ -2594,7 +2599,8 @@ TTL is in seconds.  When nil, use
       (let ((tool-match
              (or (and (stringp (plist-get entry :tool-identity))
                       (equal (plist-get entry :tool-identity) tool-identity))
-                 (and (stringp (plist-get entry :tool))
+                 (and (not (eq tool-origin 'mcp))
+                      (stringp (plist-get entry :tool))
                       (equal (plist-get entry :tool) tool)))))
         (when (and tool-match
                    (not (ellama-tools-dlp--entry-expired-p entry)))
@@ -3114,10 +3120,9 @@ Errors contain no provider message or payload."
         (cond
          ((plist-get context :truncated)
           (list :status 'error :error-type 'truncated))
-         ((and (not (plist-get context :sensitive-key))
-               (when-let* ((observe (plist-get context :observe-effect))
-                           (rule (funcall observe)))
-                 (list :status 'local :rule-id (unless (eq rule 'safe) rule)))))
+         ((when-let* ((observe (plist-get context :observe-effect))
+                      (rule (funcall observe)))
+            (list :status 'local :rule-id (unless (eq rule 'safe) rule))))
          ((not ellama-tools-irreversible-decision-provider) nil)
          ((plist-get context :sensitive-key)
           (list :status 'error :error-type 'sensitive-key))
@@ -3345,15 +3350,18 @@ A nil return means the provider was not needed."
   "Block irreversible FINDINGS if logging VERDICT failed."
   (when (and ellama-tools-dlp--last-record-errors
              (ellama-tools-dlp--has-irreversible-findings-p findings))
-    (setq verdict
-          (plist-put
-           (plist-put
-            (plist-put verdict :action 'block)
-            :configured-action 'block)
-           :message
-           (concat "DLP blocked irreversible input because audit sink "
-                   "write failed")))
-    (setq verdict (plist-put verdict :audit-sink-failure t)))
+    (let ((original-action (plist-get verdict :action)))
+      (setq verdict
+            (plist-put
+             (plist-put
+              (plist-put
+               (plist-put verdict :original-action original-action)
+               :action 'block)
+              :configured-action 'block)
+             :message
+             (concat "DLP blocked irreversible input because audit sink "
+                     "write failed")))
+      (setq verdict (plist-put verdict :audit-sink-failure t))))
   verdict)
 
 (defun ellama-tools-dlp--scan-text (text context)

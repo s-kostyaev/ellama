@@ -2020,5 +2020,44 @@
                       :remote-url "git@example"
                       :policy-hash "new-hash")))))
 
+(ert-deftest test-ellama-tools-dlp-project-trusted-p-local-repo-nil-remote ()
+  (let ((ellama-tools-dlp--project-trust-cache
+         '((:project-root "/tmp/local-project"
+                          :remote-url "none"
+                          :policy-hash "same-hash"))))
+    (should
+     (ellama-tools-dlp--project-trusted-p
+      '(:project-root "/tmp/local-project"
+                      :remote-url nil
+                      :policy-hash "same-hash")))))
+
+(ert-deftest test-ellama-tools-dlp-project-override-mcp-requires-tool-identity ()
+  (cl-letf (((symbol-function 'ellama-tools-dlp--trusted-project-overrides)
+             (lambda ()
+               '((:tool "query" :action allow)))))
+    (should-not
+     (ellama-tools-dlp--project-override-entry
+      '(:tool-name "query"
+                   :tool-origin mcp
+                   :tool-identity "mcp-prod/query")))))
+
+(ert-deftest test-ellama-tools-dlp-sensitive-key-still-runs-local-observe-effect ()
+  (let ((ellama-tools-dlp-enabled t)
+        (ellama-tools-irreversible-decision-provider nil)
+        (context (list :tool-name "shell_command"
+                       :tool-origin 'builtin
+                       :tool-identity "builtin/shell_command"
+                       :direction 'input
+                       :sensitive-key t
+                       :observe-effect (lambda () "ir-shell-git-push"))))
+    (should (equal (ellama-tools-dlp--irreversible-decision-check
+                    context (lambda () nil))
+                   '(:status local :rule-id "ir-shell-git-push")))))
+
+(ert-deftest test-ellama-tools-dlp-regex-rule-matches-nested-arg-path ()
+  (let ((rule '(:id "nested-secret" :pattern "SECRET" :directions (input) :args ("payload")))
+        (context '(:direction input :tool-name "http_post" :arg-name "payload.secret")))
+    (should (ellama-tools-dlp--regex-rule-applies-p rule context))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

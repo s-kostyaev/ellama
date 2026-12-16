@@ -1183,6 +1183,27 @@
       (when (file-directory-p workspace)
         (delete-directory workspace t)))))
 
+(ert-deftest test-ellama-eval-remove-multiple-unexpected-closers-and-format-hint ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(defun a () 1))\n(defun b () 2))\n")
+    (let ((removed (ellama-eval--remove-unexpected-closers-in-buffer)))
+      (should (= removed 2))
+      (should (equal (buffer-string) "(defun a () 1)\n(defun b () 2)\n"))))
+  (let ((msg (ellama-eval--format-edit-rejection
+              "demo.el"
+              '(:mode emacs-lisp-mode
+                      :check check-parens
+                      :error "Unmatched bracket"
+                      :line 1
+                      :column 1
+                      :nearby "(defun a ()"
+                      :balance (:opens ((:char ?\( :line 1 :column 1))
+                                :unexpected nil))
+              '(:valid t) '(:valid t)
+              '(:valid nil :check check-parens :line 1 :column 1 :error "Unmatched"))))
+    (should (string-match-p "Hint: try adding: )" msg))))
+
 (provide 'test-ellama-eval)
 
 ;;; test-ellama-eval.el ends here

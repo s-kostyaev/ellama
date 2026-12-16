@@ -6957,6 +6957,191 @@ END_ELLAMA_AGENT_STATE"))
       (should (string-match-p "audit sink write failed" result))
       (should-not tool-called))))
 
+(ert-deftest test-ellama-tools-task-from-template-enforces-file-access-and-dlp ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((root (make-temp-file "ellama-task-template-sec-" t))
+         (tpl (expand-file-name "secret.md" root))
+         (arguments (make-hash-table :test #'equal))
+         (ellama-tools-subagent-roles
+          '(("explorer" :system "Explore." :tools nil)))
+         callback-msg
+         started)
+    (unwind-protect
+        (progn
+          (with-temp-file tpl
+            (insert "Top secret: SUPER_SECRET_TOKEN\n"))
+          ;; 1. SRT file access check denies read before file contents are loaded.
+          (cl-letf (((symbol-function 'ellama-tools--tool-check-file-access)
+                     (lambda (_file _op) "Access denied by SRT"))
+                    ((symbol-function 'ellama-new-session)
+                     (lambda (&rest _args) (setq started t))))
+            (ellama-tools-task-from-template-tool
+             (lambda (msg) (setq callback-msg msg))
+             "secret.md" root arguments "explorer")
+            (should-not started)
+            (should (string-match-p "Access denied by SRT" callback-msg)))
+          ;; 2. Output DLP blocks secret-bearing template contents before spawning.
+          (setq callback-msg nil)
+          (let ((ellama-tools-dlp-enabled t)
+                (ellama-tools-dlp-mode 'enforce)
+                (ellama-tools-dlp-scan-env-exact-secrets nil)
+                (ellama-tools-dlp-output-default-action 'block)
+                (ellama-tools-dlp-regex-rules
+                 '((:id "secret-tok"
+                        :pattern "SUPER_SECRET_TOKEN"
+                        :directions (output)))))
+            (cl-letf (((symbol-function 'ellama-new-session)
+                       (lambda (&rest _args) (setq started t))))
+              (ellama-tools-task-from-template-tool
+               (lambda (msg) (setq callback-msg msg))
+               "secret.md" root arguments "explorer")
+              (should-not started)
+              (should (string-match-p "DLP block" callback-msg)))))
+      (delete-directory root t))))
+
+(ert-deftest test-ellama-tools-for-role-does-not-escalate-parent-tools ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((read-tool (llm-make-tool :function #'ignore :name "read_file" :description "r"))
+         (write-tool (llm-make-tool :function #'ignore :name "write_file" :description "w"))
+         (shell-tool (llm-make-tool :function #'ignore :name "shell_command" :description "s"))
+         (ellama-tools-available (list read-tool write-tool shell-tool))
+         (ellama-tools-enabled (list read-tool))
+         (ellama--current-session nil)
+         (ellama-tools--current-session nil))
+    (should (equal (mapcar #'llm-tool-name (ellama-tools--for-role "coder"))
+                   '("read_file")))
+    (should (equal (mapcar #'llm-tool-name (ellama-tools--for-role "general"))
+                   '("read_file")))
+    (should-not (member "shell_command"
+                        (plist-get (cdr (assoc "explorer" ellama-tools-subagent-roles))
+                                   :tools)))))
+
+(ert-deftest test-ellama-tools-provider-for-role-nil-does-not-loop ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-provider 'fallback-provider)
+        (ellama-coding-provider nil))
+    (should (eq (ellama-tools--provider-for-role "coder") 'fallback-provider))
+    (should (eq (ellama-tools--provider-for-role "bash") 'fallback-provider))))
+
+(ert-deftest test-ellama-tools-confirm-allowed-isolated-per-buffer ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-allow-all nil)
+        (ellama-tools-allowed nil)
+        (fn (lambda () "ok"))
+        (buf-a (generate-new-buffer " *ellama-confirm-a*"))
+        (buf-b (generate-new-buffer " *ellama-confirm-b*"))
+        prompts)
+    (unwind-protect
+        (cl-letf (((symbol-function 'read-char-choice)
+                   (lambda (prompt _choices)
+                     (push prompt prompts)
+                     (if (= (length prompts) 1) ?a ?n))))
+          (with-current-buffer buf-a
+            (should (equal (ellama-tools--confirm-call fn "demo") "ok"))
+            ;; Second call in same buffer uses buffer-local approval.
+            (should (equal (ellama-tools--confirm-call fn "demo") "ok")))
+          (with-current-buffer buf-b
+            ;; Different buffer must still prompt and not inherit buf-a approval.
+            (should (equal (ellama-tools--confirm-call fn "demo")
+                           "Forbidden by the user")))
+          (should (= (length prompts) 2)))
+      (kill-buffer buf-a)
+      (kill-buffer buf-b))))
+
+(ert-deftest test-ellama-tools-audit-sink-failure-does-not-downgrade-block ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((noninteractive nil)
+        (ellama-tools-dlp-enabled t)
+        (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-scan-env-exact-secrets nil)
+        (ellama-tools-dlp-log-targets '(memory file))
+        (ellama-tools-dlp-regex-rules
+         '((:id "ir-test-block"
+                :pattern "DROP DATABASE"
+                :directions (input)
+                :risk-class irreversible
+                :confidence high
+                :action block)))
+        (ellama-tools-confirm-allowed (make-hash-table))
+        (ellama-tools-allow-all t)
+        (ellama-tools-allowed nil)
+        prompt-called
+        tool-called)
+    (let* ((tool-plist `(:function ,(lambda (_arg)
+                                      (setq tool-called t)
+                                      "ok")
+                                   :name "query"
+                                   :category "mcp-db"
+                                   :args ((:name "arg" :type string))))
+           (wrapped-func
+            (plist-get (ellama-tools-wrap-with-confirm tool-plist) :function))
+           result)
+      (cl-letf (((symbol-function 'ellama-tools-dlp--record-incident-file)
+                 (lambda (_event)
+                   (error "Disk full")))
+                ((symbol-function 'read-char-choice)
+                 (lambda (&rest _args)
+                   (setq prompt-called t)
+                   ?y)))
+        (setq result (funcall wrapped-func "DROP DATABASE prod"))
+        (should-not tool-called)
+        (should-not prompt-called)
+        (should (string-match-p "DLP blocked" result))))))
+
+(ert-deftest test-ellama-tools-read-before-write-failed-edit-does-not-mark-read ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((file (make-temp-file "ellama-rbw-fail-edit-"))
+         (session (make-ellama-session :id "rbw-fail-edit"))
+         (ellama--current-session session)
+         (ellama-tools--current-session nil)
+         (ellama-tools-read-before-write-enabled t))
+    (unwind-protect
+        (progn
+          (write-region "real content" nil file nil 'silent)
+          (let ((edit-res (ellama-test--wait-tool-result
+                           #'ellama-tools-edit-file-tool file "no-match" "x")))
+            (should (string-match-p "old content was not found" edit-res)))
+          (let ((write-res (ellama-test--wait-tool-result
+                            #'ellama-tools-write-file-tool file "overwrite")))
+            (should (string-match-p "Write refused" write-res))))
+      (when-let* ((buffer (get-file-buffer file)))
+        (kill-buffer buffer))
+      (when (file-exists-p file)
+        (delete-file file)))))
+
+(ert-deftest test-ellama-tools-directory-tree-skips-denied-subdir-and-symlink-cycle ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((root (make-temp-file "ellama-dirtree-sec-" t))
+         (pub (expand-file-name "public" root))
+         (sec (expand-file-name "secret" root))
+         (loop-link (expand-file-name "loop" pub)))
+    (unwind-protect
+        (progn
+          (make-directory pub)
+          (make-directory sec)
+          (with-temp-file (expand-file-name "ok.txt" pub) (insert "hi"))
+          (with-temp-file (expand-file-name "hidden.txt" sec) (insert "secret"))
+          (make-symbolic-link root loop-link)
+          (cl-letf (((symbol-function 'ellama-tools--tool-check-file-access)
+                     (lambda (path _op)
+                       (when (string-prefix-p (file-truename sec)
+                                              (file-truename path))
+                         "Access denied"))))
+            (let ((tree (ellama-tools-directory-tree-tool root 5)))
+              (should (string-match-p "ok.txt" tree))
+              (should-not (string-match-p "secret" tree))
+              (should-not (string-match-p "hidden.txt" tree)))))
+      (delete-directory root t))))
+
+(ert-deftest test-ellama-tools-remove-multiple-unexpected-closers-preserves-code ()
+  (ellama-test--ensure-local-ellama-tools)
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(defun a () 1))\n(defun b () 2))\n")
+    (let ((removed (ellama-tools--remove-unexpected-closers-in-buffer)))
+      (should (= removed 2))
+      (should (equal (buffer-string) "(defun a () 1)\n(defun b () 2)\n")))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

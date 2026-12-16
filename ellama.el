@@ -3445,13 +3445,15 @@ Returns the full path to AGENTS.md if found, or nil if not found."
          found-path)
     ;; Walk up from current directory to project root
     (while (and (not found-path)
+                current-dir
                 (or (string= current-dir project-root)
                     (string> current-dir project-root)))
       (let ((agents-path (expand-file-name "AGENTS.md" current-dir)))
         (when (file-exists-p agents-path)
           (setq found-path agents-path)))
-      ;; Move to parent directory
-      (setq current-dir (file-name-directory (expand-file-name ".." current-dir))))
+      ;; Move to parent directory; stop at filesystem root to avoid infinite loop
+      (let ((parent (file-name-directory (directory-file-name current-dir))))
+        (setq current-dir (unless (equal parent current-dir) parent))))
     found-path))
 
 (defun ellama-get-agents-md ()
@@ -3764,21 +3766,25 @@ ERRCB is an error callback.
 PROMPT is the active prompt.
 RETRY-FN is called to retry the request.
 REQUEST-CONTEXT is request context."
-  (lambda (err-type msg)
-    (with-current-buffer buffer
-      (if (and retry-fn
-               prompt
-               (ellama--tool-call-error-p err-type))
-          (progn
-            (ellama--append-tool-error-to-prompt prompt msg)
-            (funcall retry-fn))
-        (if ellama-undo-on-error
-            (cancel-change-group ellama--change-group)
-          (accept-change-group ellama--change-group))
-        (when ellama-spinner-enabled
-          (spinner-stop))
-        (ellama--deactivate-current-request request-context)
-        (funcall errcb msg)))))
+  (let ((tool-error-retries 0)
+        (max-tool-error-retries 3))
+    (lambda (err-type msg)
+      (with-current-buffer buffer
+        (if (and retry-fn
+                 prompt
+                 (ellama--tool-call-error-p err-type)
+                 (< tool-error-retries max-tool-error-retries))
+            (progn
+              (setq tool-error-retries (1+ tool-error-retries))
+              (ellama--append-tool-error-to-prompt prompt msg)
+              (funcall retry-fn))
+          (if ellama-undo-on-error
+              (cancel-change-group ellama--change-group)
+            (accept-change-group ellama--change-group))
+          (when ellama-spinner-enabled
+            (spinner-stop))
+          (ellama--deactivate-current-request request-context)
+          (funcall errcb msg))))))
 
 (defun ellama--run-done-callback (donecb text)
   "Call DONECB with TEXT."
