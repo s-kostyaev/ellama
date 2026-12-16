@@ -1199,7 +1199,7 @@
                       :column 1
                       :nearby "(defun a ()"
                       :balance (:opens ((:char ?\( :line 1 :column 1))
-                                :unexpected nil))
+                                       :unexpected nil))
               '(:valid t) '(:valid t)
               '(:valid nil :check check-parens :line 1 :column 1 :error "Unmatched"))))
     (should (string-match-p "Hint: try adding: )" msg))))
