@@ -1,4 +1,4 @@
-This is ellama.info, produced by makeinfo version 7.2 from ellama.texi.
+This is ellama.info, produced by makeinfo version 7.1 from ellama.texi.
 
 Copyright (C) 2023-2026 Free Software Foundation, Inc.
 
@@ -202,6 +202,7 @@ Agent Skills
 * Directory Structure::
 * Creating a Skill::
 * How It Works::
+
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -1314,16 +1315,21 @@ File: ellama.info,  Node: Task Tool Subagents,  Next: Plan-and-Act Agent Loop,  
 4.6 Task Tool Subagents
 =======================
 
-Ellama provides two tools for delegating work to an asynchronous
-sub-agent.  Use ‘task’ with a free-form prompt and ‘task_from_template’
-with a prompt template.  Keeping these call shapes separate makes both
-arguments and validation errors easier for local models to follow.
+Ellama provides three tools for working with asynchronous sub-agents.
+Use ‘task’ with a free-form prompt, ‘task_from_template’ with a prompt
+template, and ‘follow_up_task’ to send a follow-up question or extra
+task to an existing sub-agent session.  Keeping these call shapes
+separate makes both arguments and validation errors easier for local
+models to follow.
 
-Both tools return control to the parent model immediately.  The
+All three tools return control to the parent model immediately.  The
 sub-agent reports its final result by calling the injected
-‘report_result’ tool.  If it finishes a turn without reporting a result,
-Ellama sends ‘ellama-tools-subagent-continue-prompt’ until the task is
-complete or ‘ellama-tools-subagent-default-max-steps’ is reached.
+‘report_result’ tool.  Ellama prepends ‘Subagent session_id: <id>’ to
+every returned sub-agent result so the main agent can reference that
+session later.  If a sub-agent finishes a turn without reporting a
+result, Ellama sends ‘ellama-tools-subagent-continue-prompt’ until the
+task is complete or ‘ellama-tools-subagent-default-max-steps’ is
+reached.
 
 Each sub-agent runs in its own Ellama session.  When
 ‘ellama-display-session-buffer-on-generation’ is non-nil, Ellama
@@ -1394,6 +1400,23 @@ Template resolution is intentionally scoped:
 This keeps large prompts out of the main agent context while still
 letting skills bundle reusable task prompts next to their ‘SKILL.md’
 files.
+
+Use ‘follow_up_task’ to ask a follow-up question, clarify requirements,
+or assign another step to an existing sub-agent without losing its
+conversation context:
+
+     {
+       "session_id": "subagent-session-id",
+       "description": "Check error handling in the parser too and report what you find."
+     }
+
+‘follow_up_task’ resets the sub-agent's step counter, loop state, and
+‘report_result’ callback, then starts a fresh agentic loop inside the
+same sub-agent session so it must finish the new request and report a
+new result.  If the sub-agent is still finishing its closing turn right
+after ‘report_result’, Ellama queues the follow-up and starts it as soon
+as that turn finishes.  A parent session can only follow up sub-agents
+it started, and sub-agents cannot call ‘follow_up_task’ themselves.
 
 
 File: ellama.info,  Node: Plan-and-Act Agent Loop,  Next: Edit Tool Shell Hooks,  Prev: Task Tool Subagents,  Up: Configuration
@@ -3110,81 +3133,81 @@ recommend releasing these examples in parallel under your choice of free
 software license, such as the GNU General Public License, to permit
 their use in free software.
 
+
 
 Tag Table:
 Node: Top2548
-Node: Installation6949
-Node: Commands10017
-Node: Core Chat and Agent Setup10359
-Node: Ask and Media Input11634
-Node: Text Writing and Transformation13974
-Node: Code16237
-Node: Providers and Models17341
-Node: Sessions18287
-Node: Context18930
-Node: Chat Translation20837
-Node: Blueprints and Community Prompts21141
-Node: Tools and DLP21713
-Node: Keymap22927
-Node: Configuration26486
-Node: Option Reference27081
-Node: Core Behavior and Providers27610
-Node: Sessions and Naming29220
-Node: Task Providers and Media32363
-Node: Display Context and Reasoning33296
-Node: Blueprints Prompts and Conversion36399
-Node: Tool Prompts and Edit Behavior37700
-Node: DLP and Irreversible Actions38527
-Node: Transient Menus Community Prompts and Diagnostics39642
-Node: Tool Access and Sandboxing41072
-Node: Task Templates Blueprints and Skills44960
-Node: Agent and Subagent Loops46339
-Node: Session Provider Keys47798
-Node: Session Compaction49243
-Node: Image Input52293
-Node: Audio Input54608
-Node: macOS microphone permission57276
-Node: Task Tool Subagents59437
-Node: Plan-and-Act Agent Loop63343
-Node: Edit Tool Shell Hooks65924
-Node: DLP for Tool Input/Output68217
-Node: How Ellama handles findings76001
-Node: The irreversible-action decision model77359
-Node: File overwrites and backups80532
-Node: Moving files to the trash83063
-Node: SRT Filesystem Policy for Tools92335
-Node: Context Management98006
-Node: Transient Menus for Context Management99074
-Node: Managing the Context101148
-Node: Considerations101923
-Node: Minor modes102250
-Node: ellama-context-header-line-mode102762
-Node: ellama-context-header-line-global-mode103380
-Node: ellama-context-mode-line-mode103784
-Node: ellama-context-mode-line-global-mode104363
-Node: ellama-session-header-line-mode104757
-Node: ellama-session-mode-line-mode105261
-Node: Using Blueprints105688
-Node: Key Components106084
-Node: Creating and Managing106443
-Node: Blueprint Files107081
-Node: Variables107500
-Node: Keymap and Mode107836
-Node: Transient Menus108360
-Node: Running Blueprints Programmatically108874
-Node: MCP Integration109428
-Node: Agent Skills111222
-Node: Directory Structure111621
-Node: Creating a Skill112601
-Node: How It Works112991
-Node: Acknowledgments113397
-Node: Contributions114083
-Node: GNU Free Documentation License114608
+Node: Installation6950
+Node: Commands10018
+Node: Core Chat and Agent Setup10360
+Node: Ask and Media Input11635
+Node: Text Writing and Transformation13975
+Node: Code16238
+Node: Providers and Models17342
+Node: Sessions18288
+Node: Context18931
+Node: Chat Translation20838
+Node: Blueprints and Community Prompts21142
+Node: Tools and DLP21714
+Node: Keymap22928
+Node: Configuration26487
+Node: Option Reference27082
+Node: Core Behavior and Providers27611
+Node: Sessions and Naming29221
+Node: Task Providers and Media32364
+Node: Display Context and Reasoning33297
+Node: Blueprints Prompts and Conversion36400
+Node: Tool Prompts and Edit Behavior37701
+Node: DLP and Irreversible Actions38528
+Node: Transient Menus Community Prompts and Diagnostics39643
+Node: Tool Access and Sandboxing41073
+Node: Task Templates Blueprints and Skills44961
+Node: Agent and Subagent Loops46340
+Node: Session Provider Keys47799
+Node: Session Compaction49244
+Node: Image Input52294
+Node: Audio Input54609
+Node: macOS microphone permission57277
+Node: Task Tool Subagents59438
+Node: Plan-and-Act Agent Loop64411
+Node: Edit Tool Shell Hooks66992
+Node: DLP for Tool Input/Output69285
+Node: How Ellama handles findings77069
+Node: The irreversible-action decision model78427
+Node: File overwrites and backups81600
+Node: Moving files to the trash84131
+Node: SRT Filesystem Policy for Tools93403
+Node: Context Management99074
+Node: Transient Menus for Context Management100142
+Node: Managing the Context102216
+Node: Considerations102991
+Node: Minor modes103318
+Node: ellama-context-header-line-mode103830
+Node: ellama-context-header-line-global-mode104448
+Node: ellama-context-mode-line-mode104852
+Node: ellama-context-mode-line-global-mode105431
+Node: ellama-session-header-line-mode105825
+Node: ellama-session-mode-line-mode106329
+Node: Using Blueprints106756
+Node: Key Components107152
+Node: Creating and Managing107511
+Node: Blueprint Files108149
+Node: Variables108568
+Node: Keymap and Mode108904
+Node: Transient Menus109428
+Node: Running Blueprints Programmatically109942
+Node: MCP Integration110496
+Node: Agent Skills112290
+Node: Directory Structure112689
+Node: Creating a Skill113669
+Node: How It Works114059
+Node: Acknowledgments114465
+Node: Contributions115151
+Node: GNU Free Documentation License115676
 
 End Tag Table
 
 
 Local Variables:
 coding: utf-8
-Info-documentlanguage: en
 End:

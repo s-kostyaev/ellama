@@ -5130,6 +5130,342 @@ END_ELLAMA_AGENT_STATE"))
                      callback-msg))))
       (delete-directory root t))))
 
+(ert-deftest test-ellama-tools-follow-up-task-schema-and-subagent-exclusion ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((follow-up
+          (seq-find
+           (lambda (tool)
+             (string= (llm-tool-name tool) "follow_up_task"))
+           ellama-tools-available))
+         (args (and follow-up (llm-tool-args follow-up))))
+    (should follow-up)
+    (should (llm-tool-async follow-up))
+    (should (equal (mapcar (lambda (arg) (plist-get arg :name)) args)
+                   '("session_id" "description")))
+    (should-not (seq-some (lambda (arg) (plist-get arg :optional)) args))
+    (should (ellama-tools--subagent-task-tool-p follow-up))))
+
+(ert-deftest test-ellama-tools-start-task-includes-session-id-in-result ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((worker (make-ellama-session :id "worker-meta-1"))
+         (worker-buffer (generate-new-buffer " *ellama-worker-meta*"))
+         (ellama--current-session-id "parent-meta")
+         (ellama-tools-subagent-roles
+          '(("explorer" :system "Explore." :tools nil :max-steps 1)))
+         captured-tools
+         callback-msg)
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama-tools--provider-for-role)
+                   (lambda (_role) 'provider))
+                  ((symbol-function 'ellama-tools--for-role)
+                   (lambda (_role) nil))
+                  ((symbol-function 'ellama-new-session)
+                   (lambda (_provider _prompt _ephemeral) worker))
+                  ((symbol-function 'ellama-get-session-buffer)
+                   (lambda (id)
+                     (and (equal id "worker-meta-1") worker-buffer)))
+                  ((symbol-function 'ellama-stream)
+                   (lambda (_prompt &rest args)
+                     (setq captured-tools (plist-get args :tools))))
+                  ((symbol-function 'message)
+                   (lambda (&rest _args) nil)))
+          (should
+           (null
+            (ellama-tools-task-tool
+             (lambda (msg) (setq callback-msg msg))
+             "Inspect parser"
+             "explorer")))
+          (should (equal (llm-tool-name (car captured-tools))
+                         "report_result"))
+          (funcall (llm-tool-function (car captured-tools)) "Found 2 issues")
+          (should
+           (equal callback-msg
+                  "Subagent session_id: worker-meta-1\n\nFound 2 issues")))
+      (when (buffer-live-p worker-buffer)
+        (kill-buffer worker-buffer)))))
+
+(ert-deftest test-ellama-tools-follow-up-task-runs-new-loop-in-existing-session ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((worker-buffer (generate-new-buffer " *ellama-worker-followup*"))
+         (dummy-tool (llm-make-tool
+                      :function (lambda () "ok")
+                      :name "read_file"
+                      :description "Read file."))
+         (old-callback-called nil)
+         (worker
+          (make-ellama-session
+           :id "worker-fu-1"
+           :extra (list :subagent t
+                        :parent-session "parent-fu"
+                        :role "explorer"
+                        :subagent-tools (list dummy-tool)
+                        :tools (list dummy-tool)
+                        :result-callback (lambda (_r)
+                                           (setq old-callback-called t))
+                        :task-completed t
+                        :step-count 4
+                        :consecutive-error-count 1
+                        :max-steps 5
+                        :tool-loop-state (list :tool-history '((:name "x"))
+                                               :loop-detected t)
+                        :system "Explore system.")))
+         (ellama--current-session-id "parent-fu")
+         (ellama-tools-subagent-continue-prompt "Continue and report.")
+         stream-calls
+         follow-up-result)
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama--active-session-by-id)
+                   (lambda (id)
+                     (and (equal id "worker-fu-1") worker)))
+                  ((symbol-function 'ellama--active-session-by-uid)
+                   (lambda (_uid) nil))
+                  ((symbol-function 'ellama--session-request-active-p)
+                   (lambda (_session &optional _buf) nil))
+                  ((symbol-function 'ellama-get-session-buffer)
+                   (lambda (id)
+                     (and (equal id "worker-fu-1") worker-buffer)))
+                  ((symbol-function 'ellama-stream)
+                   (lambda (prompt &rest args)
+                     (push (cons prompt args) stream-calls)))
+                  ((symbol-function 'message)
+                   (lambda (&rest _args) nil)))
+          (should
+           (null
+            (ellama-tools-follow-up-task-tool
+             (lambda (msg) (setq follow-up-result msg))
+             "worker-fu-1"
+             "Check error handling in parser.el too.")))
+          (should (= (length stream-calls) 1))
+          (let* ((first-call (car stream-calls))
+                 (first-prompt (car first-call))
+                 (first-args (cdr first-call))
+                 (first-tools (plist-get first-args :tools))
+                 (on-done (plist-get first-args :on-done))
+                 (extra (ellama-session-extra worker)))
+            (should (string-match-p "Check error handling in parser\\.el too\\."
+                                    first-prompt))
+            (should (string-match-p "report_result" first-prompt))
+            (should (eq (plist-get first-args :session) worker))
+            (should (eq (plist-get first-args :buffer) worker-buffer))
+            (should (equal (plist-get first-args :system) "Explore system."))
+            (should (equal (mapcar #'llm-tool-name first-tools)
+                           '("report_result" "read_file")))
+            (should-not (plist-get extra :task-completed))
+            (should (= (plist-get extra :step-count) 0))
+            (should (= (plist-get extra :consecutive-error-count) 0))
+            (should (= (plist-get extra :max-steps) 5))
+            (should-not (plist-get (plist-get extra :tool-loop-state)
+                                   :tool-history))
+            ;; Without calling report_result, on-done forces another loop step.
+            (funcall on-done "Still checking...")
+            (should (= (length stream-calls) 2))
+            (should (equal (caar stream-calls) "Continue and report."))
+            (should (= (plist-get (ellama-session-extra worker) :step-count) 1))
+            ;; Calling report_result completes the follow-up and formats id.
+            (funcall (llm-tool-function (car first-tools))
+                     "Error handling is solid.")
+            (should (plist-get (ellama-session-extra worker) :task-completed))
+            (should-not old-callback-called)
+            (should
+             (equal follow-up-result
+                    "Subagent session_id: worker-fu-1\n\nError handling is solid."))))
+      (when (buffer-live-p worker-buffer)
+        (kill-buffer worker-buffer)))))
+
+(ert-deftest test-ellama-tools-follow-up-task-queues-while-closing-turn-active ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((worker-buffer (generate-new-buffer " *ellama-worker-queue*"))
+         (worker
+          (make-ellama-session
+           :id "worker-q-1"
+           :extra (list :subagent t
+                        :parent-session "parent-q"
+                        :role "explorer"
+                        :task-completed t
+                        :system "Explore.")))
+         (ellama--current-session-id "parent-q")
+         (request-active t)
+         stream-calls
+         first-callback-msg
+         second-callback-msg)
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama--active-session-by-id)
+                   (lambda (id)
+                     (and (equal id "worker-q-1") worker)))
+                  ((symbol-function 'ellama--active-session-by-uid)
+                   (lambda (_uid) nil))
+                  ((symbol-function 'ellama--session-request-active-p)
+                   (lambda (_session &optional _buf) request-active))
+                  ((symbol-function 'ellama-get-session-buffer)
+                   (lambda (id)
+                     (and (equal id "worker-q-1") worker-buffer)))
+                  ((symbol-function 'ellama-stream)
+                   (lambda (prompt &rest args)
+                     (push (cons prompt args) stream-calls)))
+                  ((symbol-function 'message)
+                   (lambda (&rest _args) nil)))
+          ;; First follow-up queues while closing turn is active.
+          (should
+           (null
+            (ellama-tools-follow-up-task-tool
+             (lambda (msg) (setq first-callback-msg msg))
+             "worker-q-1"
+             "Summarize edge cases.")))
+          (should (null stream-calls))
+          (should (plist-get (ellama-session-extra worker) :pending-follow-up))
+          ;; A second concurrent follow-up is rejected while one is pending.
+          (should
+           (null
+            (ellama-tools-follow-up-task-tool
+             (lambda (msg) (setq second-callback-msg msg))
+             "worker-q-1"
+             "Another follow-up.")))
+          (should (string-match-p "already has a pending follow-up"
+                                  second-callback-msg))
+          ;; Closing turn finishes -> loop handler drains queued follow-up.
+          (setq request-active nil)
+          (ellama--subagent-loop-handler "Done." worker worker-buffer)
+          (should (= (length stream-calls) 1))
+          (should-not (plist-get (ellama-session-extra worker)
+                                 :pending-follow-up))
+          (should-not (plist-get (ellama-session-extra worker)
+                                 :task-completed))
+          (let ((report-tool (car (plist-get (cdar stream-calls) :tools))))
+            (funcall (llm-tool-function report-tool) "3 edge cases")
+            (should
+             (equal first-callback-msg
+                    "Subagent session_id: worker-q-1\n\n3 edge cases"))))
+      (when (buffer-live-p worker-buffer)
+        (kill-buffer worker-buffer)))))
+
+(ert-deftest test-ellama-tools-follow-up-task-drains-queue-after-closing-error ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((worker-buffer (generate-new-buffer " *ellama-worker-qerr*"))
+         (worker
+          (make-ellama-session
+           :id "worker-qerr-1"
+           :extra (list :subagent t
+                        :parent-session "parent-qerr"
+                        :role "explorer"
+                        :task-completed t
+                        :system "Explore.")))
+         (ellama--current-session-id "parent-qerr")
+         (request-active t)
+         stream-calls
+         compacted)
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama--active-session-by-id)
+                   (lambda (id)
+                     (and (equal id "worker-qerr-1") worker)))
+                  ((symbol-function 'ellama--active-session-by-uid)
+                   (lambda (_uid) nil))
+                  ((symbol-function 'ellama--session-request-active-p)
+                   (lambda (_session &optional _buf) request-active))
+                  ((symbol-function 'ellama-get-session-buffer)
+                   (lambda (id)
+                     (and (equal id "worker-qerr-1") worker-buffer)))
+                  ((symbol-function 'ellama-tools--compact-and-continue-subagent)
+                   (lambda (_session) (setq compacted t)))
+                  ((symbol-function 'ellama-stream)
+                   (lambda (prompt &rest args)
+                     (push (cons prompt args) stream-calls)))
+                  ((symbol-function 'message)
+                   (lambda (&rest _args) nil)))
+          (ellama-tools-follow-up-task-tool
+           #'ignore "worker-qerr-1" "Follow-up after closing error.")
+          (setq request-active nil)
+          (funcall (ellama-tools--make-subagent-error-callback worker)
+                   "transient closing error")
+          (should-not compacted)
+          (should (= (length stream-calls) 1)))
+      (when (buffer-live-p worker-buffer)
+        (kill-buffer worker-buffer)))))
+
+(ert-deftest test-ellama-tools-follow-up-task-validation-and-safety-guards ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((worker-buffer (generate-new-buffer " *ellama-worker-guard*"))
+         (regular-session (make-ellama-session :id "chat-1" :extra nil))
+         (other-parent-worker
+          (make-ellama-session
+           :id "worker-other"
+           :extra (list :subagent t
+                        :parent-session "parent-B"
+                        :task-completed t)))
+         (running-worker
+          (make-ellama-session
+           :id "worker-running"
+           :extra (list :subagent t
+                        :parent-session "parent-A"
+                        :task-completed nil)))
+         (dead-buf-worker
+          (make-ellama-session
+           :id "worker-dead"
+           :extra (list :subagent t
+                        :parent-session "parent-A"
+                        :task-completed t)))
+         (stream-fail-worker
+          (make-ellama-session
+           :id "worker-fail"
+           :extra (list :subagent t
+                        :parent-session "parent-A"
+                        :task-completed t
+                        :step-count 2)))
+         (ellama--current-session-id "parent-A")
+         (call-tool
+          (lambda (sid desc)
+            (let (msg)
+              (ellama-tools-follow-up-task-tool
+               (lambda (res) (setq msg res))
+               sid desc)
+              msg))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama--active-session-by-id)
+                   (lambda (id)
+                     (pcase id
+                       ("chat-1" regular-session)
+                       ("worker-other" other-parent-worker)
+                       ("worker-running" running-worker)
+                       ("worker-dead" dead-buf-worker)
+                       ("worker-fail" stream-fail-worker)
+                       (_ nil))))
+                  ((symbol-function 'ellama--active-session-by-uid)
+                   (lambda (_uid) nil))
+                  ((symbol-function 'ellama--session-request-active-p)
+                   (lambda (_session &optional _buf) nil))
+                  ((symbol-function 'ellama-get-session-buffer)
+                   (lambda (id)
+                     (unless (equal id "worker-dead")
+                       worker-buffer)))
+                  ((symbol-function 'ellama-stream)
+                   (lambda (&rest _args)
+                     (error "Stream boom")))
+                  ((symbol-function 'message)
+                   (lambda (&rest _args) nil)))
+          (should (string-match-p "session_id must be a non-empty string"
+                                  (funcall call-tool "" "Do more")))
+          (should (string-match-p "description must be a non-empty string"
+                                  (funcall call-tool "worker-fail" "   ")))
+          (should (string-match-p "was not found"
+                                  (funcall call-tool "missing-id" "Do more")))
+          (should (string-match-p "not a subagent session"
+                                  (funcall call-tool "chat-1" "Do more")))
+          (should (string-match-p "different parent session"
+                                  (funcall call-tool "worker-other" "Do more")))
+          (should (string-match-p "buffer is no longer active"
+                                  (funcall call-tool "worker-dead" "Do more")))
+          (should (string-match-p "still running its previous task"
+                                  (funcall call-tool "worker-running" "Do more")))
+          ;; Stream failure restores previous extra so session is not wedged.
+          (should (string-match-p "Stream boom"
+                                  (funcall call-tool "worker-fail" "Do more")))
+          (should (plist-get (ellama-session-extra stream-fail-worker)
+                             :task-completed))
+          (should (= (plist-get (ellama-session-extra stream-fail-worker)
+                                :step-count)
+                     2)))
+      (when (buffer-live-p worker-buffer)
+        (kill-buffer worker-buffer)))))
+
 (ert-deftest test-ellama-tools-tool-scan-metadata-for-mcp ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((metadata (ellama-tools--tool-scan-metadata

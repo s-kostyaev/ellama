@@ -45,6 +45,10 @@
 (declare-function ellama-session-extra "ellama" (session))
 (declare-function ellama-session-id "ellama" (session))
 (declare-function ellama--session-uid "ellama" (session))
+(declare-function ellama--active-session-by-id "ellama" (id))
+(declare-function ellama--active-session-by-uid "ellama" (uid))
+(declare-function ellama--session-request-active-p
+                  "ellama" (session &optional buffer))
 (declare-function ellama-session-provider "ellama" (session))
 (declare-function ellama-get-session-buffer "ellama" (id))
 (declare-function ellama-get-nick-prefix-for-mode "ellama" ())
@@ -474,8 +478,8 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
   :group 'ellama)
 
 (defun ellama-tools--subagent-task-tool-p (tool)
-  "Return non-nil when TOOL can spawn a sub-agent."
-  (member (llm-tool-name tool) '("task" "task_from_template")))
+  "Return non-nil when TOOL can spawn or continue a sub-agent."
+  (member (llm-tool-name tool) '("task" "task_from_template" "follow_up_task")))
 
 (defun ellama-tools--parent-allowed-tool-names ()
   "Return tool names allowed by the active parent session, or nil if unbounded."
@@ -7050,9 +7054,27 @@ Return insertion point for sub-agent response."
         (ellama--scroll buffer (point))
         (point)))))
 
+(defun ellama-tools--format-subagent-result (session result)
+  "Format sub-agent RESULT with SESSION id metadata for follow-up calls."
+  (let* ((session-id (and (ellama-session-p session)
+                          (ellama-session-id session)))
+         (text (cond
+                ((stringp result) result)
+                ((null result) "")
+                (t (format "%s" result)))))
+    (if (and (stringp session-id) (not (string-empty-p session-id)))
+        (format "Subagent session_id: %s\n\n%s" session-id text)
+      text)))
+
+(defun ellama-tools--make-subagent-result-callback (callback session)
+  "Return callback wrapping CALLBACK with SESSION id metadata."
+  (lambda (result)
+    (funcall callback
+             (ellama-tools--format-subagent-result session result))))
+
 (defun ellama-tools--make-report-result-tool (callback session)
   "Make report_result tool dynamically for SESSION.
-CALLBACK will be used to report result asyncronously."
+CALLBACK will be used to report result asynchronously."
   `(:function
     (lambda (result)
       (let* ((extra (ellama-session-extra ,session))
@@ -7060,11 +7082,11 @@ CALLBACK will be used to report result asyncronously."
         (unless done
           (ellama-tools--set-session-extra
            ,session
-           (plist-put extra :task-completed t))
+           (plist-put (copy-sequence extra) :task-completed t))
           (funcall ,callback result)))
       "Result received. Task completed.")
     :name "report_result"
-    :description "Report final result and terminate the task."
+    :description "Report final result and terminate the current task."
     :args ((:name "result" :type string))))
 
 (defun ellama-tools--subagent-loop-state ()
@@ -7230,7 +7252,8 @@ different arguments.  If no different useful action exists, call \
   (format
    "%s\n\nINSTRUCTIONS:\n\
 Work step-by-step. Use tools when needed.\n\
-When the task is COMPLETE you MUST call `report_result` exactly once."
+When the current task or follow-up task is COMPLETE you MUST call \
+`report_result` once with the final result."
    (or system-msg "")))
 
 (defun ellama-tools--subagent-buffer (session &optional buffer)
@@ -7268,7 +7291,8 @@ ERROR-CB is called on non-tool LLM errors to track consecutive failures."
      ((not (ellama-session-p session))
       (message "Subagent session is not available."))
      (done
-      (message "Subagent finished."))
+      (message "Subagent finished.")
+      (ellama-tools--drain-pending-follow-up session))
      ((>= steps max)
       (ellama-tools--set-session-extra
        session
@@ -7340,20 +7364,28 @@ and restarts the loop."
   (let ((session session))
     (lambda (err)
       (let* ((extra (ellama-session-extra session))
+             (done (plist-get extra :task-completed))
              (count (or (plist-get extra :consecutive-error-count) 0))
              (new-count (1+ count))
              (message (ellama-tools--agent-error-message err)))
-        (message "Subagent error: %s (consecutive: %d)"
-                 message new-count)
-        (if (>= new-count 2)
+        (if done
             (progn
-              (message "Compacting subagent session after repeated errors...")
-              (ellama-tools--set-session-extra
-               session (plist-put extra :consecutive-error-count new-count))
-              (ellama-tools--compact-and-continue-subagent session))
-          (ellama-tools--set-session-extra
-           session (plist-put extra :consecutive-error-count new-count))
-          (ellama-tools--continue-subagent-after-error session))))))
+              (message "Subagent closing turn error after completion: %s"
+                       message)
+              (ellama-tools--drain-pending-follow-up session))
+          (message "Subagent error: %s (consecutive: %d)"
+                   message new-count)
+          (if (>= new-count 2)
+              (progn
+                (message "Compacting subagent session after repeated errors...")
+                (ellama-tools--set-session-extra
+                 session (plist-put (copy-sequence extra)
+                                    :consecutive-error-count new-count))
+                (ellama-tools--compact-and-continue-subagent session))
+            (ellama-tools--set-session-extra
+             session (plist-put (copy-sequence extra)
+                                :consecutive-error-count new-count))
+            (ellama-tools--continue-subagent-after-error session)))))))
 
 (defun ellama-tools--task-role (role)
   "Return ROLE when it names a configured sub-agent role.
@@ -7383,10 +7415,17 @@ ROLE is included in the retry example."
       "{\n  \"description\": \"...\",\n  \"role\": %S\n}")
      role)))
 
+(defun ellama-tools--current-parent-session-id ()
+  "Return current parent session ID when available."
+  (or (when-let* ((session (ellama-tools--active-session))
+                  ((ellama-session-p session)))
+        (ellama-session-id session))
+      ellama--current-session-id))
+
 (defun ellama-tools--start-task (callback description role-key)
   "Start a sub-agent for DESCRIPTION and call CALLBACK with its result.
 ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
-  (let* ((parent-id ellama--current-session-id)
+  (let* ((parent-id (ellama-tools--current-parent-session-id))
 
          (provider (ellama-tools--provider-for-role role-key))
          (role-cfg   (cdr (assoc role-key ellama-tools-subagent-roles)))
@@ -7408,11 +7447,15 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
          (subagent-tools
           (ellama-tools--wrap-subagent-tools role-tools worker))
 
+         ;; ---- result callback with session_id metadata ----
+         (result-callback
+          (ellama-tools--make-subagent-result-callback callback worker))
+
          ;; ---- dynamic report_result tool ----
          (report-tool
           (apply #'llm-make-tool
                  (ellama-tools--make-report-result-tool
-                  callback worker)))
+                  result-callback worker)))
 
          ;; IMPORTANT: report tool must be first (termination tool priority)
          (all-tools (cons report-tool subagent-tools)))
@@ -7425,10 +7468,12 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
      worker
      (ellama-tools--session-extra-with
       worker
+      :subagent t
       :parent-session parent-id
       :role role-key
       :tools all-tools
-      :result-callback callback
+      :subagent-tools subagent-tools
+      :result-callback result-callback
       :task-completed nil
       :step-count 0
       :consecutive-error-count 0
@@ -7459,6 +7504,220 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
              (ellama-session-id worker)
              role-key)
     nil))
+
+(defun ellama-tools--follow-up-task-session-id (session-id)
+  "Return validated non-empty SESSION-ID for `follow_up_task'."
+  (if (and (stringp session-id)
+           (not (string-empty-p (string-trim session-id))))
+      (string-trim session-id)
+    (error
+     (concat
+      "Follow-up task validation failed. No subagent was continued.\n\n"
+      "The session_id must be a non-empty string returned by a previous "
+      "subagent result.\n\n"
+      "Retry the follow_up_task call using this shape:\n"
+      "{\n  \"session_id\": \"...\",\n  \"description\": \"...\"\n}"))))
+
+(defun ellama-tools--follow-up-task-description (description session-id)
+  "Return validated non-empty follow-up DESCRIPTION for SESSION-ID."
+  (if (and (stringp description)
+           (not (string-empty-p (string-trim description))))
+      description
+    (error
+     (concat
+      "Follow-up task validation failed. No subagent was continued.\n\n"
+      "The description must be a non-empty string.\n\n"
+      "Retry the follow_up_task call using this shape:\n"
+      "{\n  \"session_id\": %S,\n  \"description\": \"...\"\n}")
+     session-id)))
+
+(defun ellama-tools--follow-up-prompt (description)
+  "Format follow-up DESCRIPTION so the subagent completes and reports it."
+  (format
+   "Follow-up task from the main agent:\n\n%s\n\n\
+Complete this follow-up task using the existing session context and tools, \
+then call `report_result` with the new result."
+   description))
+
+(defun ellama-tools--resolve-subagent-session (session-id)
+  "Resolve active sub-agent session and live buffer for SESSION-ID.
+Signal an actionable error when the session cannot accept a follow-up."
+  (let* ((worker (or (and (fboundp 'ellama--active-session-by-id)
+                          (ellama--active-session-by-id session-id))
+                     (and (fboundp 'ellama--active-session-by-uid)
+                          (ellama--active-session-by-uid session-id))))
+         (extra (and (ellama-session-p worker)
+                     (ellama-session-extra worker)))
+         (worker-buffer (and (ellama-session-p worker)
+                             (ellama-tools--subagent-buffer worker)))
+         (parent-id (ellama-tools--current-parent-session-id))
+         (worker-parent (and (plistp extra)
+                             (plist-get extra :parent-session))))
+    (cond
+     ((not (ellama-session-p worker))
+      (error
+       (concat
+        "Follow-up task failed: subagent session %S was not found.\n"
+        "Next action: verify `session_id` from the prior subagent output, "
+        "or start a fresh subagent with `task`.")
+       session-id))
+     ((not (and (plistp extra)
+                (or (plist-get extra :subagent)
+                    (plist-get extra :role))))
+      (error
+       (concat
+        "Follow-up task refused: session %S is not a subagent session.\n"
+        "Next action: pass a `session_id` returned by `task`, "
+        "`task_from_template`, or `follow_up_task`.")
+       session-id))
+     ((and parent-id worker-parent (not (equal parent-id worker-parent)))
+      (error
+       (concat
+        "Follow-up task refused: subagent session %S belongs to a different "
+        "parent session.\n"
+        "Next action: only follow up subagents started by this session, "
+        "or start a new subagent with `task`.")
+       session-id))
+     ((not (buffer-live-p worker-buffer))
+      (error
+       (concat
+        "Follow-up task failed: subagent session %S buffer is no longer active.\n"
+        "Next action: start a fresh subagent with `task`.")
+       session-id))
+     ((not (plist-get extra :task-completed))
+      (error
+       (concat
+        "Follow-up task refused: subagent session %S is still running its "
+        "previous task.\n"
+        "Next action: wait for the subagent to report its result before "
+        "sending a follow-up.")
+       session-id))
+     ((plist-get extra :pending-follow-up)
+      (error
+       (concat
+        "Follow-up task refused: subagent session %S already has a pending "
+        "follow-up.\n"
+        "Next action: wait for the pending follow-up to report its result "
+        "before sending another follow-up.")
+       session-id))
+     (t
+      (cons worker worker-buffer)))))
+
+(defun ellama-tools--start-follow-up (worker callback description)
+  "Start a new agent loop on completed sub-agent WORKER for DESCRIPTION.
+CALLBACK is called once with the formatted new result."
+  (let* ((session-id (ellama-session-id worker))
+         (worker-buffer (ellama-tools--subagent-buffer worker)))
+    (unless (buffer-live-p worker-buffer)
+      (error
+       (concat
+        "Follow-up task failed: subagent session %S buffer is no longer active.\n"
+        "Next action: start a fresh subagent with `task`.")
+       session-id))
+    (let* ((previous-extra
+            (plist-put (copy-sequence (ellama-session-extra worker))
+                       :pending-follow-up nil))
+           (subagent-system (or (plist-get previous-extra :system)
+                                (ellama-tools--subagent-system-message nil)))
+           (subagent-tools
+            (or (plist-get previous-extra :subagent-tools)
+                (cl-remove-if
+                 (lambda (tool)
+                   (and (llm-tool-p tool)
+                        (equal (llm-tool-name tool) "report_result")))
+                 (plist-get previous-extra :tools))))
+           (result-callback
+            (ellama-tools--make-subagent-result-callback callback worker))
+           (report-tool
+            (apply #'llm-make-tool
+                   (ellama-tools--make-report-result-tool
+                    result-callback worker)))
+           (all-tools (cons report-tool subagent-tools))
+           (steps-limit (or (plist-get previous-extra :max-steps)
+                            ellama-tools-subagent-default-max-steps))
+           (prompt (ellama-tools--follow-up-prompt description))
+           (worker-point (ellama-tools--insert-subagent-prompt
+                          worker-buffer prompt)))
+      (ellama-tools--set-session-extra
+       worker
+       (ellama-tools--session-extra-with
+        worker
+        :subagent t
+        :tools all-tools
+        :subagent-tools subagent-tools
+        :result-callback result-callback
+        :task-completed nil
+        :pending-follow-up nil
+        :step-count 0
+        :consecutive-error-count 0
+        :max-steps steps-limit
+        :tool-loop-state (ellama-tools--subagent-loop-state)
+        :system subagent-system))
+      (condition-case err
+          (ellama-stream
+           prompt
+           :buffer worker-buffer
+           :point worker-point
+           :session worker
+           :on-error (ellama-tools--make-subagent-error-callback worker)
+           :on-done (ellama-tools--make-subagent-loop-handler
+                     worker worker-buffer subagent-system)
+           :tools all-tools
+           :system subagent-system)
+        (error
+         (ellama-tools--set-session-extra worker previous-extra)
+         (signal (car err) (cdr err))))
+      (message "Subtask follow-up started (session %s). Waiting for result via callback."
+               session-id)
+      nil)))
+
+(defun ellama-tools--drain-pending-follow-up (session)
+  "Start any queued follow-up task waiting on completed SESSION."
+  (when-let* (((ellama-session-p session))
+              (extra (ellama-session-extra session))
+              (pending (plist-get extra :pending-follow-up)))
+    (ellama-tools--set-session-extra
+     session
+     (plist-put (copy-sequence extra) :pending-follow-up nil))
+    (let ((callback (plist-get pending :callback))
+          (description (plist-get pending :description)))
+      (condition-case err
+          (ellama-tools--start-follow-up session callback description)
+        (error
+         (when (functionp callback)
+           (funcall callback (error-message-string err))))))))
+
+(defun ellama-tools--follow-up-task (callback session-id description)
+  "Continue an existing sub-agent SESSION-ID with follow-up DESCRIPTION.
+CALLBACK is called once with the formatted new result."
+  (let* ((resolved (ellama-tools--resolve-subagent-session session-id))
+         (worker (car resolved))
+         (worker-buffer (cdr resolved)))
+    (if (and (fboundp 'ellama--session-request-active-p)
+             (ellama--session-request-active-p worker worker-buffer))
+        (progn
+          (ellama-tools--set-session-extra
+           worker
+           (ellama-tools--session-extra-with
+            worker
+            :pending-follow-up (list :callback callback
+                                     :description description)))
+          (message "Subtask follow-up queued (session %s). Waiting for closing turn."
+                   (ellama-session-id worker))
+          nil)
+      (ellama-tools--start-follow-up worker callback description))))
+
+(defun ellama-tools-follow-up-task-tool (callback session-id description)
+  "Send follow-up DESCRIPTION to existing sub-agent SESSION-ID asynchronously.
+CALLBACK is called once with the result string."
+  (condition-case err
+      (let* ((valid-id (ellama-tools--follow-up-task-session-id session-id))
+             (valid-desc (ellama-tools--follow-up-task-description
+                          description valid-id)))
+        (ellama-tools--follow-up-task callback valid-id valid-desc))
+    (error
+     (funcall callback (error-message-string err))
+     nil)))
 
 (defun ellama-tools-task-tool
     (callback description role &optional template template-base arguments)
@@ -7501,7 +7760,9 @@ result string."
              :name "task"
              :async t
              :description "Delegate a free-form task to a sub-agent.
-Pass a self-contained description and one of the listed roles.  Use
+Pass a self-contained description and one of the listed roles.  The result
+includes the sub-agent's `session_id`, which can be passed to `follow_up_task`
+for follow-up questions or extra work in the same context.  Use
 task_from_template instead when a skill specifies a prompt template."
              :args ((:name "description" :type string
                            :description "Self-contained task prompt for the sub-agent.")
@@ -7516,8 +7777,9 @@ task_from_template instead when a skill specifies a prompt template."
              :async t
              :description "Delegate a task rendered from a prompt template.
 Use this only when instructions specify a template and its arguments.  Keys in
-arguments must exactly match the template placeholders.  If validation fails,
-retry using the returned call shape."
+arguments must exactly match the template placeholders.  The result includes
+the sub-agent's `session_id` for `follow_up_task`.  If validation fails, retry
+using the returned call shape."
              :args ((:name "template" :type string
                            :description "Template name or relative path.")
                     (:name "template_base" :type string
@@ -7528,6 +7790,19 @@ retry using the returned call shape."
                            :description "Configured sub-agent role."
                            :enum ,(seq--into-vector
                                    (mapcar #'car ellama-tools-subagent-roles))))))
+
+(ellama-tools-define-tool
+ '(:function ellama-tools-follow-up-task-tool
+             :name "follow_up_task"
+             :async t
+             :description "Send a follow-up question, clarification, or additional task to an existing sub-agent session.
+Pass the `session_id` returned by a prior `task`, `task_from_template`, or
+`follow_up_task` result.  The sub-agent keeps its prior conversation context
+and starts a new agentic loop that finishes by calling `report_result`."
+             :args ((:name "session_id" :type string
+                           :description "Sub-agent session ID from a previous task result.")
+                    (:name "description" :type string
+                           :description "Follow-up question, clarification, or next task for the sub-agent."))))
 
 (provide 'ellama-tools)
 ;;; ellama-tools.el ends here
