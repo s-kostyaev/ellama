@@ -1207,11 +1207,12 @@ When IGNORE-DOCSTRINGS is non-nil, ignore defun docstring wording."
 
 (defun ellama-eval--answer-checks (answer regexps)
   "Return regexp check entries for ANSWER and REGEXPS."
-  (mapcar
-   (lambda (regexp)
-     (list :regexp regexp
-           :matched (and answer (string-match-p regexp answer))))
-   regexps))
+  (let ((clean-answer (ellama-tools--strip-subagent-result-metadata answer)))
+    (mapcar
+     (lambda (regexp)
+       (list :regexp regexp
+             :matched (and clean-answer (string-match-p regexp clean-answer))))
+     regexps)))
 
 (defun ellama-eval--checks-pass-p (entries)
   "Return non-nil when validation ENTRIES match."
@@ -1493,7 +1494,8 @@ EXPECTED-FILES and SYNTAX-FILES define the relative file paths to check."
   "Finalize STATE with RUN-STATUS and optional TASK-RESULT."
   (when (eq (ellama-eval--run-state-status state) 'pending)
     (when task-result
-      (setf (ellama-eval--run-state-result state) task-result))
+      (setf (ellama-eval--run-state-result state)
+            (ellama-tools--strip-subagent-result-metadata task-result)))
     (setf (ellama-eval--run-state-status state) run-status)
     (unless (eq run-status 'completed)
       (ellama-eval--cancel-worker-request state))

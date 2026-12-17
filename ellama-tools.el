@@ -72,6 +72,7 @@
 (defvar ellama-user-nick)
 (defvar ellama--current-session)
 (defvar ellama--current-session-id)
+(defvar ellama--current-session-uid)
 (defvar auto-revert-mode)
 
 (defvar ellama-tools-available nil
@@ -7054,17 +7055,37 @@ Return insertion point for sub-agent response."
         (ellama--scroll buffer (point))
         (point)))))
 
+(defun ellama-tools--subagent-session-id (session)
+  "Return stable identifier for sub-agent SESSION.
+Prefer the runtime session uid, falling back to the display session id."
+  (when (ellama-session-p session)
+    (let* ((extra (ellama-session-extra session))
+           (uid (or (and (fboundp 'ellama--session-uid)
+                         (ellama--session-uid session))
+                    (and (plistp extra) (plist-get extra :uid))))
+           (id (ellama-session-id session)))
+      (cond
+       ((and (stringp uid) (not (string-empty-p uid))) uid)
+       ((and (stringp id) (not (string-empty-p id))) id)
+       (t nil)))))
+
 (defun ellama-tools--format-subagent-result (session result)
-  "Format sub-agent RESULT with SESSION id metadata for follow-up calls."
-  (let* ((session-id (and (ellama-session-p session)
-                          (ellama-session-id session)))
+  "Format sub-agent RESULT with SESSION uid metadata for follow-up calls."
+  (let* ((session-id (ellama-tools--subagent-session-id session))
          (text (cond
                 ((stringp result) result)
                 ((null result) "")
                 (t (format "%s" result)))))
-    (if (and (stringp session-id) (not (string-empty-p session-id)))
+    (if session-id
         (format "Subagent session_id: %s\n\n%s" session-id text)
       text)))
+
+(defun ellama-tools--strip-subagent-result-metadata (result)
+  "Return sub-agent RESULT without leading `Subagent session_id:' metadata."
+  (if (and (stringp result)
+           (string-match "\\`Subagent session_id: [^\n]+\n\n" result))
+      (substring result (match-end 0))
+    result))
 
 (defun ellama-tools--make-subagent-result-callback (callback session)
   "Return callback wrapping CALLBACK with SESSION id metadata."
@@ -7415,12 +7436,29 @@ ROLE is included in the retry example."
       "{\n  \"description\": \"...\",\n  \"role\": %S\n}")
      role)))
 
+(defun ellama-tools--current-parent-session-ids ()
+  "Return list of active parent session identifiers (uid and display id)."
+  (let* ((session (ellama-tools--active-session))
+         (extra (and (ellama-session-p session)
+                     (ellama-session-extra session)))
+         (uid (or (and (ellama-session-p session)
+                       (fboundp 'ellama--session-uid)
+                       (ellama--session-uid session))
+                  (and (plistp extra) (plist-get extra :uid))
+                  (and (boundp 'ellama--current-session-uid)
+                       ellama--current-session-uid)))
+         (id (or (and (ellama-session-p session)
+                      (ellama-session-id session))
+                 ellama--current-session-id)))
+    (delete-dups
+     (cl-remove-if-not
+      (lambda (value)
+        (and (stringp value) (not (string-empty-p value))))
+      (list uid id)))))
+
 (defun ellama-tools--current-parent-session-id ()
-  "Return current parent session ID when available."
-  (or (when-let* ((session (ellama-tools--active-session))
-                  ((ellama-session-p session)))
-        (ellama-session-id session))
-      ellama--current-session-id))
+  "Return current parent session identifier when available."
+  (car (ellama-tools--current-parent-session-ids)))
 
 (defun ellama-tools--start-task (callback description role-key)
   "Start a sub-agent for DESCRIPTION and call CALLBACK with its result.
@@ -7437,8 +7475,7 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
 
          ;; ---- create ephemeral worker session ----
          (worker (ellama-new-session provider description t))
-         (worker-buffer (ellama-get-session-buffer
-                         (ellama-session-id worker)))
+         (worker-buffer (ellama-tools--subagent-buffer worker))
          (worker-point (ellama-tools--insert-subagent-prompt
                         worker-buffer description))
 
@@ -7542,15 +7579,15 @@ then call `report_result` with the new result."
 (defun ellama-tools--resolve-subagent-session (session-id)
   "Resolve active sub-agent session and live buffer for SESSION-ID.
 Signal an actionable error when the session cannot accept a follow-up."
-  (let* ((worker (or (and (fboundp 'ellama--active-session-by-id)
-                          (ellama--active-session-by-id session-id))
-                     (and (fboundp 'ellama--active-session-by-uid)
-                          (ellama--active-session-by-uid session-id))))
+  (let* ((worker (or (and (fboundp 'ellama--active-session-by-uid)
+                          (ellama--active-session-by-uid session-id))
+                     (and (fboundp 'ellama--active-session-by-id)
+                          (ellama--active-session-by-id session-id))))
          (extra (and (ellama-session-p worker)
                      (ellama-session-extra worker)))
          (worker-buffer (and (ellama-session-p worker)
                              (ellama-tools--subagent-buffer worker)))
-         (parent-id (ellama-tools--current-parent-session-id))
+         (parent-ids (ellama-tools--current-parent-session-ids))
          (worker-parent (and (plistp extra)
                              (plist-get extra :parent-session))))
     (cond
@@ -7570,7 +7607,7 @@ Signal an actionable error when the session cannot accept a follow-up."
         "Next action: pass a `session_id` returned by `task`, "
         "`task_from_template`, or `follow_up_task`.")
        session-id))
-     ((and parent-id worker-parent (not (equal parent-id worker-parent)))
+     ((and parent-ids worker-parent (not (member worker-parent parent-ids)))
       (error
        (concat
         "Follow-up task refused: subagent session %S belongs to a different "
@@ -7606,7 +7643,7 @@ Signal an actionable error when the session cannot accept a follow-up."
 (defun ellama-tools--start-follow-up (worker callback description)
   "Start a new agent loop on completed sub-agent WORKER for DESCRIPTION.
 CALLBACK is called once with the formatted new result."
-  (let* ((session-id (ellama-session-id worker))
+  (let* ((session-id (ellama-tools--subagent-session-id worker))
          (worker-buffer (ellama-tools--subagent-buffer worker)))
     (unless (buffer-live-p worker-buffer)
       (error
@@ -7703,7 +7740,7 @@ CALLBACK is called once with the formatted new result."
             :pending-follow-up (list :callback callback
                                      :description description)))
           (message "Subtask follow-up queued (session %s). Waiting for closing turn."
-                   (ellama-session-id worker))
+                   (ellama-tools--subagent-session-id worker))
           nil)
       (ellama-tools--start-follow-up worker callback description))))
 

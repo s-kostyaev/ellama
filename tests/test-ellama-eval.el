@@ -280,6 +280,26 @@
         (should
          (= (plist-get result :tool-call-count) 0))))))
 
+(ert-deftest test-ellama-eval-run-case-strips-subagent-session-id-metadata ()
+  (let ((case
+         '(:id "explore-anchored"
+               :suite explore
+               :prompt "Answer with the function name only."
+               :files (("tools.el" . "(defun ellama-eval-provider-for-role () nil)\n"))
+               :answer-regexps ("\\`ellama-eval-provider-for-role\\'"))))
+    (cl-letf (((symbol-function 'ellama-tools-task-tool)
+               (lambda (callback &optional _description _role
+                                 _template _template-base _arguments)
+                 (funcall
+                  callback
+                  "Subagent session_id: a1b2c3d4e5f6\n\nellama-eval-provider-for-role")
+                 nil)))
+      (let ((result (ellama-eval-run-case case 'baseline)))
+        (should (eq (plist-get result :status) 'passed))
+        (should (plist-get result :success))
+        (should (equal (plist-get result :report-result)
+                       "ellama-eval-provider-for-role"))))))
+
 (ert-deftest test-ellama-eval-run-case-can-ignore-docstring-wording ()
   (let ((case
          '(:id "docstring-case"
