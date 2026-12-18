@@ -1171,7 +1171,7 @@ Key settings:
   check.  When nil, it falls back to the extraction provider, then the default
   provider.
 - ~ellama-tools-dlp-llm-directions~: Directions where the LLM detector may run
-  (~input~, ~output~, or both).
+  (~input~, ~output~, ~prompt~, or any combination).
 - ~ellama-tools-dlp-llm-max-scan-size~: Maximum bytes eligible for the LLM
   detector.  Payloads above this limit are skipped for the LLM pass.
 - ~ellama-tools-dlp-llm-tool-allowlist~: Optional list of tool names allowed to
@@ -1179,6 +1179,17 @@ Key settings:
 - ~ellama-tools-dlp-llm-run-policy~: Run the LLM detector only when
   deterministic findings are empty (~clean-only~) or on every non-blocked scan
   (~always-unless-blocked~).
+- ~ellama-tools-dlp-decision-provider~: Optional ~llm-decide~ provider (for
+  example via ~llm-typesafe~) for the Stage-2 DLP decision-model sieve.  When
+  set, Ellama carries forward Stage-1 deterministic redactions and asks focused
+  ~split_or~ boolean questions on the residual text, escalating to ~block~ only
+  when unredacted personal data, secrets, or exfiltration instructions remain.
+- ~ellama-tools-dlp-decision-threshold~: Minimum probability (default ~0.5~,
+  inclusive) at which a Stage-2 DLP sieve question triggers a finding.
+- ~ellama-tools-dlp-decision-directions~: Scan directions eligible for the
+  Stage-2 DLP decision-model sieve (default ~(input output prompt)~).
+- ~ellama-tools-dlp-decision-max-scan-size~: Maximum residual payload size in
+  bytes sent to ~ellama-tools-dlp-decision-provider~ (default ~32768~).
 - ~ellama-tools-dlp-max-scan-size~: Maximum bytes scanned per input/output
   payload (default 5 MiB; larger payloads are truncated for scanning).
 - ~ellama-tools-dlp-input-default-action~: Default action for input findings in
@@ -1307,6 +1318,18 @@ model installed. Set the URL and model to match your server.
 #+BEGIN_SRC emacs-lisp
   (require 'llm-typesafe)
   (setopt ellama-tools-irreversible-decision-provider
+          (make-llm-typesafe-compatible
+           :url "http://127.0.0.1:11434/v1/systemone"
+           :model "pplx-decider-flash"))
+#+END_SRC
+
+You can also assign a System One ~llm-decide~ provider to
+~ellama-tools-dlp-decision-provider~ to run a two-stage DLP sieve on residual
+text after Stage-1 regex/validator redaction:
+
+#+BEGIN_SRC emacs-lisp
+  (require 'llm-typesafe)
+  (setopt ellama-tools-dlp-decision-provider
           (make-llm-typesafe-compatible
            :url "http://127.0.0.1:11434/v1/systemone"
            :model "pplx-decider-flash"))

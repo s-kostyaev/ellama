@@ -20,7 +20,9 @@
 ;; Allow running the offline DLP evaluator even in minimal Emacs installs
 ;; where the optional `llm' package is not present.
 (unless (locate-library "llm")
-  (provide 'llm))
+  (provide 'llm)
+  (cl-defstruct llm-question-bool name instructions true-description false-description)
+  (cl-defstruct llm-decision-bool confidence))
 
 (require 'ellama-tools-dlp)
 
@@ -86,6 +88,8 @@
          (simulate-error (eq (gethash "simulate_error" case) t))
          (llm-stub (let ((raw (gethash "llm_stub" case)))
                      (and (stringp raw) raw)))
+         (decision-stub (let ((raw (gethash "decision_stub" case)))
+                          (and (stringp raw) raw)))
          (env-map (gethash "env" case))
          (process-environment (copy-sequence process-environment))
          (ellama-tools-dlp-enabled t)
@@ -106,6 +110,8 @@
          (ellama-tools-dlp-llm-check-enabled (not (null llm-stub)))
          (ellama-tools-dlp-llm-provider (when llm-stub 'eval-stub-provider))
          (ellama-tools-dlp-llm-directions '(input output prompt))
+         (ellama-tools-dlp-decision-provider (when decision-stub 'eval-stub-decision-provider))
+         (ellama-tools-dlp-decision-directions '(input output prompt))
          (ellama-tools-dlp-max-scan-size
           (if (integerp max-scan) max-scan ellama-tools-dlp-max-scan-size)))
     (when (hash-table-p env-map)
@@ -127,6 +133,23 @@
                     (cl-letf (((symbol-function 'ellama-tools-dlp--prepare-payload)
                                (lambda (_text _ctx)
                                  (error "Simulated detector failure"))))
+                      (ellama-tools-dlp--scan-text payload ctx)))
+                   (decision-stub
+                    (cl-letf (((symbol-function 'llm-decide)
+                               (lambda (_provider _questions _state)
+                                 (pcase decision-stub
+                                   ("pii_hit"
+                                    (list (cons 'personal_data (make-llm-decision-bool :confidence 0.95))
+                                          (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.04))
+                                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.02))))
+                                   ("clean"
+                                    (list (cons 'personal_data (make-llm-decision-bool :confidence 0.03))
+                                          (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))
+                                   ("error"
+                                    (error "Stub decision provider failure"))
+                                   (_
+                                    nil)))))
                       (ellama-tools-dlp--scan-text payload ctx)))
                    (llm-stub
                     (cl-letf (((symbol-function 'llm-make-chat-prompt)
@@ -154,6 +177,7 @@
                                (plist-get scan1 :findings))))
                (run-pass2 (and (not simulate-error)
                                (not llm-stub)
+                               (not decision-stub)
                                (memq direction '(output prompt))
                                (memq action1 '(allow redact))))
                (scan2

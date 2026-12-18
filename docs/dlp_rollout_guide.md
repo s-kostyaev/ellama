@@ -389,8 +389,20 @@ fail-closed handling for cloud sessions in one call:
 (ellama-tools-dlp-enable-privacy-profile)
 ```
 
-For the offline data-leakage evaluation suite, checked invariants, and known
-limitations, see [eval/dlp/README.md](../eval/dlp/README.md).
+To also catch unstructured PII, prose/encoded secrets, and indirect
+exfiltration instructions after Stage-1 redaction without paying full chat-LLM
+latency, attach a local System One `llm-decide` model to the Stage-2 sieve:
+
+```elisp
+(require 'llm-typesafe)
+(setopt ellama-tools-dlp-decision-provider
+        (make-llm-typesafe-compatible
+         :url "http://127.0.0.1:11434/v1/systemone"
+         :model "pplx-decider-flash"))
+```
+
+For the offline data-leakage evaluation suite, live sieve ablations, checked
+invariants, and known limitations, see [eval/dlp/README.md](../eval/dlp/README.md).
 
 ## Safety Notes
 

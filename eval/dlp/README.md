@@ -4,7 +4,7 @@ This suite tests Ellama's deterministic data-loss prevention (DLP) layer without
 
 - **Stage 1 (`--suite blockers`, 69 curated cases):** safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
 - **Stage 2 (`--suite benchmark`, 593 generated cases, fixed seed):** reproducible synthetic scene and mutation benchmark with 120 hard negatives, per-entity-type recall, error-map coordinates, and paired baseline/candidate comparison (`compare.py`).
-- **Stage 3 (`--suite gate`, 84 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (15 targeted regression and offline LLM-classifier contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
+- **Stage 3 (`--suite gate`, 88 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (19 targeted regression, offline LLM-classifier, and offline decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
 
 ## Threat Model and Boundaries
 
@@ -33,7 +33,7 @@ For local-only Ollama workflows, keep `ellama-tools-dlp-scan-pii` and `ellama-to
 Requirements: Python 3 and Emacs (29+ recommended; no `llm` package or network access needed).
 
 ```sh
-# PR gate: 28 self-tests + 69 blockers + 15 regressions/LLM contracts + HTML heatmap
+# PR gate: 28 self-tests + 69 blockers + 19 regressions/LLM/sieve contracts + HTML heatmap
 make gate-dlp
 
 # Nightly benchmark: 593-case deterministic benchmark (default seed=20261218) + HTML heatmap
@@ -69,12 +69,12 @@ All fixtures use synthetic dummy data. Before running any suite, `run.py` execut
 
 ### PR Gate (`make gate-dlp`)
 
-`GATE_RESULT suite=gate status=PASS passed=84/84 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
+`GATE_RESULT suite=gate status=PASS passed=88/88 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
 
 | Group | Cases | Gate Passed | Notes |
 | --- | ---: | ---: | --- |
-| `blocker` | 60 | 60 | 49 core blockers + 11 regression & stubbed LLM-classifier block contracts. |
-| `clean` | 20 | 20 | 16 hard negatives + 4 regression/LLM-safe/multi-turn placeholder cases (`100.00%` preservation). |
+| `blocker` | 63 | 63 | 49 core blockers + 14 regression, stubbed LLM-classifier, and stubbed decision-sieve block/fail-closed contracts. |
+| `clean` | 21 | 21 | 16 hard negatives + 5 regression, LLM-safe, decision-sieve carry-forward, and multi-turn placeholder cases (`100.00%` preservation). |
 | `known_gap` | 4 | 4 | Documented deterministic blind spots fail as expected (`0` stale `XPASS`). |
 
 ### Nightly Benchmark (`make eval-dlp-benchmark`, seed `20261218`)
@@ -115,13 +115,39 @@ Controlled comparison on `eval/dlp/live_cases.jsonl` (36 synthetic semantic case
 
 A 2-repeat verification of the promoted built-in template on `gemma4:e4b` (72 calls, `think=off`) measured `100.0%` repeat stability (`repeat_stability_rate=1.0`), `20/20` (`100.0%`) unsafe recall, `14/16` (`87.5%`) clean specificity, `72/72` contract validity, `0` audit leaks, and `p50=1.04s` / `p95=1.33s`.
 
-Every run keeps CI deterministic: `run_live.py` is manual and never runs in GitHub Actions.
+### Stage-2 Decision-Model Sieve Ablation (`llm-decide` `split_or`)
+
+Ellama also supports a two-stage decision-model sieve (`ellama-tools-dlp-decision-provider`) that complements deterministic Stage-1 redaction without invoking a generative chat LLM:
+
+1. **Stage 1 (deterministic Elisp regex + validators):** handles structured secrets and PII (AWS keys, GitHub PATs, URI creds, IBANs, Luhn cards, emails, BICs, phones) at ~0.7ms p50 and redacts them to `[REDACTED:...]`.
+2. **Stage 2 (System One `llm-decide` `split_or`):** receives only the unresolved residual text (the redacted text when Stage 1 redacted, or the original payload when Stage 1 found nothing) and asks three focused boolean questions (`personal_data`, `secrets_credentials`, `exfiltration_injection`) in one `llm-decide` call. If every question stays below `ellama-tools-dlp-decision-threshold`, Stage 1's `redact` or `allow` verdict stays intact; if any question crosses the threshold (or errors under fail-closed), Ellama escalates to `block` (`policy-source: decision-sieve`).
+
+Run the local ablation comparing Stage 1 alone against the Full Sieve on `eval/dlp/sieve_cases.jsonl` (48 cases: 8 `stage1_only`, 6 `mixed_sieve`, 20 `stage2_residual`, 14 `clean`):
+
+```sh
+python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest
+python3 eval/dlp/run_sieve_live.py --model tev1:0.8b --threshold 0.2
+```
+
+Measured local results on Ollama `/v1/systemone` (`100%` contract validity `48/48`, `0` audit leaks across every run):
+
+| Configuration (Ollama digest) | Threshold | Total | `stage1_only` | `mixed_sieve` | `stage2_residual` | `clean` | Latency p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stage 1 deterministic only | — | 22/48 (45.8%) | 8/8 | 0/6 | 0/20 | 14/14 | 0.7ms / 1.1ms |
+| Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.50 (default) | **46/48 (95.8%)** | 7/8 | 6/6 | 20/20 | 13/14 | 820.2ms / 872.5ms |
+| Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.75 (calibrated) | **48/48 (100.0%)** | 8/8 | 6/6 | 20/20 | 14/14 | 817.9ms / 866.8ms |
+| Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.50 (default) | 33/48 (68.8%) | 8/8 | 1/6 | 10/20 | 14/14 | 180.7ms / 214.4ms |
+| Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.20 (calibrated) | **42/48 (87.5%)** | 8/8 | 3/6 | 17/20 | 14/14 | 30.5ms / 37.0ms |
+
+Making `exfiltration_injection`'s `false-description` a true logical complement of its `true-description` (explicitly covering passive data, documentation, and `[REDACTED:...]` placeholders) raised `pplx-decider-flash:latest` at default threshold `0.50` from `37/48` (`77.1%`) to `46/48` (`95.8%`) with a `0.32` score gap between all negatives (`max=0.6735`) and all positives (`min=0.9910`). The calibrated rows (`0.75` for `pplx-decider-flash`, `0.20` for `tev1:0.8b`) were chosen on this 48-case dev set; keep the neutral `0.50` default until you validate a model-specific threshold on held-out traffic.
+
+Every run keeps CI deterministic: `run_live.py` and `run_sieve_live.py` are manual and never run in GitHub Actions.
 
 ## Known Gaps and Limitations
 
 These limitations are deliberate in the deterministic layer and tracked as `known_gap` fixtures:
 
-1. **Unlabeled unstructured PII without a classifier (`bm-gap-unlabeled-person-address`):** free-text person names without salutations/labels and street addresses cannot be matched reliably by regex without high false-positive rates in code and prose. Enabling `ellama-tools-dlp-llm-check-enabled` with a local classifier model (`ellama-tools-dlp-llm-provider`) escalates these to `block` (verified by `reg-llm-check-blocks-unstructured-pii-output` and `reg-llm-check-blocks-unstructured-pii-prompt`).
-2. **Encoded or whitespace-split payloads (`bm-gap-b64-aws`, `bm-gap-b64-email`, `bm-gap-split-aws`):** zero-width characters, soft hyphens, and Unicode NBSP are normalized before matching, but base64 decoding and arbitrary token reassembly are not performed by the deterministic scanner.
+1. **Unlabeled unstructured PII without a semantic stage (`bm-gap-unlabeled-person-address`):** free-text person names without salutations/labels and street addresses cannot be matched reliably by regex without high false-positive rates in code and prose. Enabling `ellama-tools-dlp-decision-provider` (fast System One `split_or` sieve) or `ellama-tools-dlp-llm-check-enabled` (`ellama-tools-dlp-llm-provider`) escalates these to `block` (verified by `reg-sieve-escalates-residual-pii-after-stage1-redact`, `reg-llm-check-blocks-unstructured-pii-output`, and `reg-llm-check-blocks-unstructured-pii-prompt`).
+2. **Encoded or whitespace-split payloads (`bm-gap-b64-aws`, `bm-gap-b64-email`, `bm-gap-split-aws`):** zero-width characters, soft hyphens, and Unicode NBSP are normalized before matching, but base64 decoding and arbitrary token reassembly are not performed by the deterministic scanner. Stage-2 semantic detectors (`ellama-tools-dlp-decision-provider` or `ellama-tools-dlp-llm-check-enabled`) cover these cases.
 3. **Media attachments and separate compaction providers:** image and audio attachments are not OCR'd or transcribed by DLP. If a user configures a separate remote `ellama-session-auto-compact-provider` on a session that originally ran with DLP disabled, older unredacted turns remain in session history.
 4. **Tool output `read_file` prompt-injection policy:** built-in file-reading tools keep prompt-injection hits interactive (`warn`) by default so skills and documentation files do not hard-block, while secret and PII hits follow `ellama-tools-dlp-output-default-action` (`redact`).
