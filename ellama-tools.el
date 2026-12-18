@@ -43,6 +43,7 @@
                   (provider prompt &optional ephemeral))
 (declare-function ellama-session-p "ellama" (session))
 (declare-function ellama-session-extra "ellama" (session))
+(declare-function ellama-session-prompt "ellama" (session))
 (declare-function ellama-session-id "ellama" (session))
 (declare-function ellama--session-uid "ellama" (session))
 (declare-function ellama--active-session-by-id "ellama" (id))
@@ -482,27 +483,64 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
   "Return non-nil when TOOL can spawn or continue a sub-agent."
   (member (llm-tool-name tool) '("task" "task_from_template" "follow_up_task")))
 
+(defun ellama-tools--subagent-disallowed-all-tool-p (tool)
+  "Return non-nil when TOOL must not be inherited by `:all' sub-agent roles."
+  (or (ellama-tools--subagent-task-tool-p tool)
+      (equal (llm-tool-name tool) "ask_user")))
+
+(defun ellama-tools--tool-names-from-list (tools)
+  "Return list of tool names extracted from TOOLS."
+  (delq nil (mapcar (lambda (tool)
+                      (when (llm-tool-p tool)
+                        (llm-tool-name tool)))
+                    tools)))
+
 (defun ellama-tools--parent-allowed-tool-names ()
-  "Return tool names allowed by the active parent session, or nil if unbounded."
+  "Return `(RESTRICTED . NAMES)' for active parent tool limits.
+When RESTRICTED is non-nil, sub-agents may only use tools in NAMES."
   (let* ((session (ellama-tools--active-session))
-         (session-tools (and (ellama-session-p session)
-                             (plist-get (ellama-session-extra session) :tools)))
-         (source (or session-tools ellama-tools-enabled)))
-    (when source
-      (delq nil (mapcar (lambda (tool)
-                          (when (llm-tool-p tool)
-                            (llm-tool-name tool)))
-                        source)))))
+         (session-extra (and (ellama-session-p session)
+                             (ellama-session-extra session)))
+         (has-extra-tools (and (plistp session-extra)
+                               (plist-member session-extra :tools)))
+         (extra-tools (and has-extra-tools (plist-get session-extra :tools)))
+         (prompt (and (ellama-session-p session)
+                      (ellama-session-prompt session)))
+         (prompt-tools (and (llm-chat-prompt-p prompt)
+                            (llm-chat-prompt-tools prompt))))
+    (cond
+     (has-extra-tools
+      (cons t (ellama-tools--tool-names-from-list extra-tools)))
+     (prompt-tools
+      (cons t (ellama-tools--tool-names-from-list prompt-tools)))
+     (ellama-tools-enabled
+      (cons t (ellama-tools--tool-names-from-list ellama-tools-enabled)))
+     (t
+      (cons nil nil)))))
+
+(defun ellama-tools--subagent-role-readonly-p (role)
+  "Return non-nil when sub-agent ROLE only exposes read-only built-in tools."
+  (when-let* (((stringp role))
+              (cfg (cdr (assoc role ellama-tools-subagent-roles)))
+              (tools (plist-get cfg :tools))
+              ((listp tools)))
+    (cl-every (lambda (name)
+                (and (stringp name)
+                     (eq (cdr (assoc name ellama-tools-dlp--builtin-risk-profile))
+                         'read)))
+              tools)))
 
 (defun ellama-tools--for-role (role)
   "Resolve tools allowed for ROLE without escalating parent privileges."
   (let* ((cfg (cdr (assoc role ellama-tools-subagent-roles)))
          (tools (plist-get cfg :tools))
-         (parent-names (ellama-tools--parent-allowed-tool-names))
+         (parent-limit (ellama-tools--parent-allowed-tool-names))
+         (parent-restricted (car parent-limit))
+         (parent-names (cdr parent-limit))
          (resolved
           (cond
            ((eq tools :all)
-            (cl-remove-if #'ellama-tools--subagent-task-tool-p
+            (cl-remove-if #'ellama-tools--subagent-disallowed-all-tool-p
                           ellama-tools-available))
            ((listp tools)
             (cl-remove-if-not
@@ -510,7 +548,7 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
              ellama-tools-available))
            (t
             nil))))
-    (if parent-names
+    (if parent-restricted
         (cl-remove-if-not
          (lambda (tool) (member (llm-tool-name tool) parent-names))
          resolved)
@@ -719,6 +757,10 @@ and `:recoverable-input' values."
           :server-id (plist-get tool-metadata :server-id)
           :tool-identity (plist-get tool-metadata :tool-identity)
           :recoverable-input (plist-get tool-metadata :recoverable-input))))
+    (when (and (eq direction 'input)
+               (or (plist-get tool-metadata :file-editor)
+                   (plist-get tool-metadata :readonly-subagent)))
+      (setq context (plist-put context :ignore-sql-mutation-rules t)))
     (if-let* (((eq direction 'input))
               ((or (null arg-name) (equal arg-name "cmd")))
               (shape (plist-get tool-metadata :shell-literal-shape)))
@@ -1992,8 +2034,9 @@ TARGET matches a path that the detector can resolve locally."
 (defun ellama-tools--dlp-scan-input-value
     (tool-name arg-name value &optional tool-metadata)
   "Scan VALUE for TOOL-NAME under ARG-NAME and return a decision plist."
-  (let (warn-message warn-strong-message skip-decision truncated sensitive-key
-                     shell-outputs overwrite irreversible overwrite-risk git-deletion)
+  (let (warn-message warn-findings warn-strong-message warn-strong-findings
+                     skip-decision truncated sensitive-key shell-outputs
+                     overwrite irreversible overwrite-risk git-deletion)
     (catch 'done
       (when
           (ellama-tools--dlp-walk-strings
@@ -2105,12 +2148,14 @@ TARGET matches a path that the detector can resolve locally."
                  (setq warn-strong-message
                        (or message
                            (format "DLP warned strongly on input for tool %s"
-                                   tool-name))))
+                                   tool-name))
+                       warn-strong-findings (plist-get scan :findings)))
                 ((and (eq action 'warn) (not warn-message))
                  (setq warn-message
                        (or message
                            (format "DLP warned on input for tool %s"
-                                   tool-name)))))
+                                   tool-name))
+                       warn-findings (plist-get scan :findings))))
                (or key-finding incomplete))))
         (setq truncated t))
       (append (list :skip-decision skip-decision :truncated truncated :sensitive-key sensitive-key
@@ -2119,9 +2164,13 @@ TARGET matches a path that the detector can resolve locally."
                     :rm-git-commit git-deletion)
               (cond
                (warn-strong-message
-                (list :action 'warn-strong :message warn-strong-message))
+                (list :action 'warn-strong
+                      :message warn-strong-message
+                      :findings warn-strong-findings))
                (warn-message
-                (list :action 'warn :message warn-message))
+                (list :action 'warn
+                      :message warn-message
+                      :findings warn-findings))
                (t
                 (list :action 'allow)))))))
 
@@ -2433,60 +2482,61 @@ Only readable regular non-symlink local files within size limits that pass
 access controls and contain no secrets or prompt-injection findings are
 returned."
   (ignore-errors
-    (when-let* ((parsed (ellama-tools--shell-parse-simple-command command))
+    (when-let* ((base-cmd (ellama-tools--shell-strip-readonly-tail command))
+                (parsed (ellama-tools--shell-parse-simple-command base-cmd))
                 (words (plist-get parsed :words))
-                (script-token (ellama-tools--shell-script-token words))
-                (dir (plist-get parsed :dir))
-                ((not (file-remote-p default-directory)))
-                ((or (null dir) (not (file-remote-p dir))))
-                ((not (file-remote-p script-token))))
-      (let* ((base-dir (if dir
-                           (expand-file-name dir (file-truename default-directory))
-                         (file-truename default-directory)))
-             (base-dir (ellama-tools--canonical-tmp-path base-dir))
-             (expanded (expand-file-name script-token base-dir))
-             (canonical (ellama-tools--canonical-tmp-path expanded)))
-        (when (and (equal base-dir (file-truename base-dir))
-                   (not (ellama-tools--tool-check-file-access expanded 'read))
-                   (not (ellama-tools--tool-check-file-access canonical 'read))
-                   (equal canonical (file-truename canonical))
-                   (file-regular-p canonical)
-                   (file-readable-p canonical))
-          (let* ((attrs (file-attributes canonical 'integer))
-                 (size (and attrs (file-attribute-size attrs))))
-            (when (and (integerp size)
-                       (> size 0)
-                       (<= size ellama-tools--shell-script-max-inspect-bytes))
-              (let ((raw (with-temp-buffer
-                           (set-buffer-multibyte nil)
-                           (insert-file-contents-literally
-                            canonical nil 0
-                            (1+ ellama-tools--shell-script-max-inspect-bytes))
-                           (buffer-string))))
-                (when (and (<= (length raw)
-                               ellama-tools--shell-script-max-inspect-bytes)
-                           (not (string-match-p "\0" raw)))
-                  (let* ((source (decode-coding-string raw 'utf-8))
-                         (scan-ctx (ellama-tools-dlp--make-scan-context
-                                    :direction 'output
-                                    :tool-name "read_file"
-                                    :tool-origin 'builtin
-                                    :tool-identity "read_file"
-                                    :payload-length (string-bytes source)))
-                         (findings (ellama-tools-dlp--detect-findings
-                                    source scan-ctx source)))
-                    (unless (cl-some
-                             (lambda (finding)
-                               (not (ellama-tools-dlp--irreversible-finding-p
-                                     finding)))
-                             findings)
-                      (list :path script-token
-                            :resolved_path canonical
-                            :created_in_session
-                            (if (ellama-tools--session-write-entry
-                                 (ellama-tools--active-session) canonical)
-                                t :false)
-                            :source source))))))))))))
+                (script-token (ellama-tools--shell-script-token words)))
+      (let ((dir (plist-get parsed :dir)))
+        (when (and (not (file-remote-p default-directory))
+                   (or (null dir) (not (file-remote-p dir)))
+                   (not (file-remote-p script-token)))
+          (let* ((base-dir (if dir
+                               (expand-file-name dir (file-truename default-directory))
+                             (file-truename default-directory)))
+                 (base-dir (ellama-tools--canonical-tmp-path base-dir))
+                 (expanded (expand-file-name script-token base-dir))
+                 (canonical (ellama-tools--canonical-tmp-path expanded)))
+            (when (and (equal base-dir (file-truename base-dir))
+                       (not (ellama-tools--tool-check-file-access expanded 'read))
+                       (not (ellama-tools--tool-check-file-access canonical 'read))
+                       (equal canonical (file-truename canonical))
+                       (file-regular-p canonical)
+                       (file-readable-p canonical))
+              (let* ((attrs (file-attributes canonical 'integer))
+                     (size (and attrs (file-attribute-size attrs))))
+                (when (and (integerp size)
+                           (> size 0)
+                           (<= size ellama-tools--shell-script-max-inspect-bytes))
+                  (let ((raw (with-temp-buffer
+                               (set-buffer-multibyte nil)
+                               (insert-file-contents-literally
+                                canonical nil 0
+                                (1+ ellama-tools--shell-script-max-inspect-bytes))
+                               (buffer-string))))
+                    (when (and (<= (length raw)
+                                   ellama-tools--shell-script-max-inspect-bytes)
+                               (not (string-match-p "\0" raw)))
+                      (let* ((source (decode-coding-string raw 'utf-8))
+                             (scan-ctx (ellama-tools-dlp--make-scan-context
+                                        :direction 'output
+                                        :tool-name "read_file"
+                                        :tool-origin 'builtin
+                                        :tool-identity "read_file"
+                                        :payload-length (string-bytes source)))
+                             (findings (ellama-tools-dlp--detect-findings
+                                        source scan-ctx source)))
+                        (unless (cl-some
+                                 (lambda (finding)
+                                   (not (ellama-tools-dlp--irreversible-finding-p
+                                         finding)))
+                                 findings)
+                          (list :path script-token
+                                :resolved_path canonical
+                                :created_in_session
+                                (if (ellama-tools--session-write-entry
+                                     (ellama-tools--active-session) canonical)
+                                    t :false)
+                                :source source))))))))))))))
 
 (defun ellama-tools--unrecoverable-destination-p (path)
   "Check whether PATH is a confirmed nonempty local destination without recovery."
@@ -2608,7 +2658,9 @@ Return plist with keys `:action' and optional `:message'."
          (specs declared-args)
          (index 0)
          warn-message
+         warn-findings
          warn-strong-message
+         warn-strong-findings
          skip-decision
          sql-statement
          sql-steps
@@ -2632,6 +2684,15 @@ Return plist with keys `:action' and optional `:message'."
       (setq tool-metadata (plist-put tool-metadata :sql-commit-arg sql)))
     (when overwrite
       (setq tool-metadata (plist-put tool-metadata :overwrite-source (plist-get overwrite :source))))
+    (when (member tool-name '("task" "task_from_template"))
+      (let ((role-arg (cl-loop for spec in declared-args
+                               for value in values
+                               for name = (ellama-tools-dlp--policy-name-string
+                                           (plist-get spec :name))
+                               when (equal name "role")
+                               return value)))
+        (when (ellama-tools--subagent-role-readonly-p role-arg)
+          (setq tool-metadata (plist-put tool-metadata :readonly-subagent t)))))
     (catch 'done
       (while values
         (let* ((value (car values))
@@ -2678,9 +2739,11 @@ Return plist with keys `:action' and optional `:message'."
              ((eq action 'block)
               (throw 'done arg-decision))
              ((and (eq action 'warn-strong) (not warn-strong-message))
-              (setq warn-strong-message message))
+              (setq warn-strong-message message
+                    warn-strong-findings (plist-get arg-decision :findings)))
              ((and (eq action 'warn) (not warn-message))
-              (setq warn-message message)))))
+              (setq warn-message message
+                    warn-findings (plist-get arg-decision :findings))))))
         (setq values (cdr values))
         (setq specs (cdr specs))
         (setq index (1+ index)))
@@ -2713,7 +2776,11 @@ Return plist with keys `:action' and optional `:message'."
                                              (lambda ()
                                                (ellama-tools--shell-script-observation command))))
                         context (plist-put context :trusted-local-cli
-                                           (when (or command (equal tool-name "task"))
+                                           (when (or command
+                                                     (member tool-name
+                                                             '("task"
+                                                               "task_from_template"
+                                                               "follow_up_task")))
                                              (ellama-tools--trusted-local-cli-summary)))
                         context (plist-put context :truncated truncated)
                         context (plist-put context :sensitive-key sensitive-key))
@@ -2724,10 +2791,14 @@ Return plist with keys `:action' and optional `:message'."
         (let ((verdict (cond
                         ((eq model-action 'block) model-verdict)
                         (warn-strong-message
-                         (list :action 'warn-strong :message warn-strong-message))
+                         (list :action 'warn-strong
+                               :message warn-strong-message
+                               :findings warn-strong-findings))
                         ((eq model-action 'warn-strong) model-verdict)
                         (warn-message
-                         (list :action 'warn :message warn-message))
+                         (list :action 'warn
+                               :message warn-message
+                               :findings warn-findings))
                         ((eq model-action 'warn) model-verdict)
                         (t (list :action 'allow)))))
           (setq verdict (plist-put verdict :irreversible
@@ -2833,23 +2904,24 @@ CALL-DETAILS contains named printable arguments.  TITLE customizes the heading."
   "Ask explicit confirmation for DLP `warn' on TOOL-NAME with MESSAGE.
 SUBJECT describes what is being allowed.
 CALL-DETAILS contains named printable arguments for prompt and view output."
-  (save-window-excursion
-    (catch 'done
-      (while t
-        (pcase (read-char-choice
-                (format "%s. Proceed with %s %s(%s)? (y/n/v): "
-                        (or message "DLP warning")
-                        (or subject "tool")
-                        tool-name
-                        (ellama-tools--dlp-call-summary call-details))
-                '(?y ?n ?v))
-          (?y
-           (throw 'done t))
-          (?v
-           (ellama-tools--dlp-view-input-warning
-            tool-name message call-details))
-          (_
-           (throw 'done nil)))))))
+  (unless noninteractive
+    (save-window-excursion
+      (catch 'done
+        (while t
+          (pcase (read-char-choice
+                  (format "%s. Proceed with %s %s(%s)? (y/n/v): "
+                          (or message "DLP warning")
+                          (or subject "tool")
+                          tool-name
+                          (ellama-tools--dlp-call-summary call-details))
+                  '(?y ?n ?v))
+            (?y
+             (throw 'done t))
+            (?v
+             (ellama-tools--dlp-view-input-warning
+              tool-name message call-details))
+            (_
+             (throw 'done nil))))))))
 
 (defun ellama-tools--dlp-blocked-noninteractive-message (tool-name message)
   "Return noninteractive block message for TOOL-NAME with MESSAGE."
@@ -2962,24 +3034,26 @@ Render TEXT and highlight FINDINGS spans when available."
   "Return output warn choice for TOOL-NAME with MESSAGE.
 When TEXT and FINDINGS are available, allow viewing highlighted output.
 Return one of symbols `allow', `redact' or `block'."
-  (save-window-excursion
-    (catch 'done
-      (while t
-        (pcase (read-char-choice
-                (format
-                 "%s. Output from tool %s: (a)llow, (r)edact, (b)lock, (v)iew: "
-                 (or message "DLP warning")
-                 tool-name)
-                '(?a ?r ?b ?y ?n ?v))
-          ((or ?a ?y)
-           (throw 'done 'allow))
-          (?r
-           (throw 'done 'redact))
-          (?v
-           (ellama-tools--dlp-view-output-warning
-            tool-name message text findings))
-          (_
-           (throw 'done 'block)))))))
+  (if noninteractive
+      'redact
+    (save-window-excursion
+      (catch 'done
+        (while t
+          (pcase (read-char-choice
+                  (format
+                   "%s. Output from tool %s: (a)llow, (r)edact, (b)lock, (v)iew: "
+                   (or message "DLP warning")
+                   tool-name)
+                  '(?a ?r ?b ?y ?n ?v))
+            ((or ?a ?y)
+             (throw 'done 'allow))
+            (?r
+             (throw 'done 'redact))
+            (?v
+             (ellama-tools--dlp-view-output-warning
+              tool-name message text findings))
+            (_
+             (throw 'done 'block))))))))
 
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
   "Return best-effort redaction for warn SCAN on TEXT from TOOL-NAME."
@@ -3886,36 +3960,51 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
   "Guidance returned when the irreversible decision model stops a call.")
 
 (defun ellama-tools--dlp-refusal-hint (decision metadata values)
-  "Return a safer retry for an irreversible DECISION on METADATA and VALUES."
-  (when (and (plist-get decision :irreversible)
-             (not (plist-get decision :audit-sink-failure)))
-    (cond
-     ((plist-get decision :truncated)
-      (if (plist-get metadata :file-editor)
-          "\nSplit the change into smaller edits so Ellama can scan each call completely."
-        "\nRetry with smaller arguments and plain object keys so Ellama can scan the complete input."))
-     ((and (plist-get metadata :shell-command)
-           (ellama-tools--literal-rm-path (car values) t))
-      "\nUse trash_files for this local file so it can be recovered from the trash.")
-     ((or (plist-get metadata :file-editor) (plist-get decision :overwrite-risk))
-      ellama-tools--overwrite-retry-hint)
-     ((seq-some (lambda (finding)
-                  (equal (plist-get finding :rule-id) "ir-shell-git-push"))
-                (plist-get decision :findings))
-      "\nGit push is blocked by policy.  Do not try to wrap or bypass it; leave the local commits in place and ask the user to push manually.")
-     ((seq-some (lambda (finding)
-                  (member (plist-get finding :rule-id)
-                          '("ir-shell-rm-rf" "ir-shell-rm-rf-root" "ir-shell-rm-direct")))
-                (plist-get decision :findings))
-      "\nRecursive or direct shell deletion is blocked by policy.  Use `trash_files` for recoverable local deletions, or stop and ask the user.")
-     ((seq-some (lambda (finding)
-                  (equal (plist-get finding :rule-id) "ir-decision-model"))
-                (plist-get decision :findings))
-      ellama-tools--decision-model-refusal-hint)
-     ((seq-some (lambda (finding)
-                  (equal (plist-get finding :rule-id) "ir-decision-unavailable"))
-                (plist-get decision :findings))
-      "\nThe irreversible-action decision check failed temporarily (fail-closed).  Retry once if transient, use a simpler local tool or smaller command, or stop and report the blocker to the user."))))
+  "Return a safer retry hint for DLP refusal DECISION on METADATA and VALUES."
+  (when (not (plist-get decision :audit-sink-failure))
+    (let ((findings (plist-get decision :findings))
+          (irreversible (plist-get decision :irreversible)))
+      (cond
+       ((and irreversible (plist-get decision :truncated))
+        (if (plist-get metadata :file-editor)
+            "\nSplit the change into smaller edits so Ellama can scan each call completely."
+          "\nRetry with smaller arguments and plain object keys so Ellama can scan the complete input."))
+       ((and irreversible
+             (plist-get metadata :shell-command)
+             (ellama-tools--literal-rm-path (car values) t))
+        "\nUse trash_files for this local file so it can be recovered from the trash.")
+       ((seq-some (lambda (finding)
+                    (equal (plist-get finding :rule-id) "ir-shell-git-push"))
+                  findings)
+        "\nGit push is blocked by policy.  Do not try to wrap or bypass it; leave the local commits in place and ask the user to push manually.")
+       ((seq-some (lambda (finding)
+                    (equal (plist-get finding :rule-id) "ir-shell-git-reset-hard"))
+                  findings)
+        "\nHard Git reset is blocked by policy.  Do not wrap or bypass it; inspect `git status`/`git diff`, use a non-destructive alternative, or ask the user.")
+       ((seq-some (lambda (finding)
+                    (member (plist-get finding :rule-id)
+                            '("ir-shell-rm-rf" "ir-shell-rm-rf-root" "ir-shell-rm-direct")))
+                  findings)
+        "\nRecursive or direct shell deletion is blocked by policy.  Use `trash_files` for recoverable local deletions, or stop and ask the user.")
+       ((seq-some (lambda (finding)
+                    (equal (plist-get finding :rule-id) "ir-decision-model"))
+                  findings)
+        ellama-tools--decision-model-refusal-hint)
+       ((seq-some (lambda (finding)
+                    (equal (plist-get finding :rule-id) "ir-decision-unavailable"))
+                  findings)
+        "\nThe irreversible-action decision check failed temporarily (fail-closed).  Retry once if transient, use a simpler local tool or smaller command, or stop and report the blocker to the user.")
+       ((and irreversible
+             (or (plist-get metadata :file-editor)
+                 (plist-get decision :overwrite-risk)))
+        ellama-tools--overwrite-retry-hint)
+       ((seq-some (lambda (finding)
+                    (or (equal (plist-get finding :rule-id) "shell-env-secret-ref")
+                        (eq (plist-get finding :detector) 'exact-secret)
+                        (and (not (ellama-tools-dlp--irreversible-finding-p finding))
+                             (not (ellama-tools-dlp--prompt-injection-finding-p finding)))))
+                  findings)
+        "\nSecret or credential data is blocked by policy.  Do not obfuscate, encode, or echo secrets through shell commands or helper scripts; remove the secret from the command/arguments or ask the user.")))))
 
 (defun ellama-tools--make-dlp-wrapper (func tool-plist)
   "Make DLP wrapper for FUNC using TOOL-PLIST metadata."
@@ -5516,6 +5605,18 @@ BEFORE-SECTIONS and AFTER-SECTIONS are visible shell hook output sections."
         (ellama-tools--sectioned-output sections)
       main-message)))
 
+(defun ellama-tools--refresh-session-write-after-hooks (session origin)
+  "Refresh SESSION write stamp for ORIGIN after `after' edit shell hooks."
+  (ignore-errors
+    (when-let* ((session)
+                (origin)
+                (file (ellama-tools--local-write-path (plist-get origin :path)))
+                (stamp (ellama-tools--write-fingerprint file)))
+      (let ((files (or (gethash session ellama-tools--session-file-writes)
+                       (puthash session (make-hash-table :test 'equal)
+                                ellama-tools--session-file-writes))))
+        (puthash file (list :stamp stamp :backup (plist-get origin :backup)) files)))))
+
 (defun ellama-tools--run-edit-with-shell-hooks
     (tool-name operation file-name edit-fn success-message callback)
   "Run edit shell hooks asynchronously and call CALLBACK with result.
@@ -5534,27 +5635,33 @@ edit.  CALLBACK receives the final tool output after all relevant hooks finish."
            (funcall callback (concat "Ellama could not reverify the overwrite target."
                                      ellama-tools--overwrite-retry-hint)))
           (t
-           (let ((ellama-tools--write-session session))
-             (funcall edit-fn))
-           (ellama-tools--run-edit-shell-hooks
-            'after file-name operation tool-name
-            (lambda (after)
-              (let* ((after-sections (plist-get after :sections))
-                     (refresh-warning
-                      (ellama-tools--refresh-file-buffer-after-hooks file-name))
-                     (after-sections
-                      (if refresh-warning
-                          (append
-                           after-sections
-                           (list (ellama-tools--make-output-section
-                                  'buffer-refresh-warning
-                                  refresh-warning
-                                  nil)))
-                        after-sections)))
-                (funcall
-                 callback
-                 (ellama-tools--edit-output
-                  success-message before-sections after-sections))))))))))))
+           (let ((origin (ellama-tools--session-write-origin session file-name))
+                 (after-hooks (ellama-tools--edit-shell-hooks-for-file
+                               file-name 'after)))
+             (let ((ellama-tools--write-session session))
+               (funcall edit-fn))
+             (ellama-tools--run-edit-shell-hooks
+              'after file-name operation tool-name
+              (lambda (after)
+                (when (and after-hooks origin (not (plist-get after :failed)))
+                  (ellama-tools--refresh-session-write-after-hooks
+                   session origin))
+                (let* ((after-sections (plist-get after :sections))
+                       (refresh-warning
+                        (ellama-tools--refresh-file-buffer-after-hooks file-name))
+                       (after-sections
+                        (if refresh-warning
+                            (append
+                             after-sections
+                             (list (ellama-tools--make-output-section
+                                    'buffer-refresh-warning
+                                    refresh-warning
+                                    nil)))
+                          after-sections)))
+                  (funcall
+                   callback
+                   (ellama-tools--edit-output
+                    success-message before-sections after-sections)))))))))))))
 
 (defun ellama-tools--current-file-content (file-name)
   "Return current FILE-NAME content, or an empty string when missing.
@@ -5962,10 +6069,12 @@ TIMEOUT is the optional command timeout in seconds."
                   (replace-region-contents (point-min) (point-max) source)
                 (funcall (symbol-function 'replace-buffer-contents) source)))
             (save-buffer)
+            (ellama-tools--mark-file-read file-name)
             (when origin
               (let* ((saved-text (save-restriction (widen) (buffer-string)))
-                     (saved-coding (or last-coding-system-used
-                                       buffer-file-coding-system
+                     (saved-coding (or buffer-file-coding-system
+                                       coding-system-for-write
+                                       last-coding-system-used
                                        'utf-8-unix))
                      (saved-bytes (if (multibyte-string-p saved-text)
                                       (encode-coding-string saved-text saved-coding)
@@ -5990,37 +6099,46 @@ Replace OLDCONTENT with NEWCONTENT."
   (let ((result
          (or (ellama-tools--tool-check-file-access file-name 'read)
              (ellama-tools--tool-check-file-access file-name 'write)
-             (let ((content (with-temp-buffer
-                              (insert-file-contents file-name)
-                              (buffer-string))))
-               (if (not (string-match (regexp-quote oldcontent) content))
-                   (ellama-tools--edit-file-old-content-not-found-message
-                    file-name)
-                 (ellama-tools--mark-file-read file-name)
-                 (let* ((candidate (replace-match newcontent t t content))
-                        (decision
-                         (ellama-tools--balanced-edit-check-candidate
-                          "Edit" file-name candidate content oldcontent
-                          newcontent))
-                        (rejection (plist-get decision :rejection))
-                        (auto-fixed (plist-get decision :auto-fixed))
-                        (fixed-text (plist-get decision :fixed-text))
-                        (text-to-write (if (and auto-fixed fixed-text)
-                                           fixed-text
-                                         candidate)))
-                   (if rejection
-                       rejection
-                     (ellama-tools--run-edit-with-shell-hooks
-                      "edit_file" "edit" file-name
-                      (lambda ()
-                        (ellama-tools--write-file-buffer-content
-                         file-name text-to-write))
-                      (format "Edited %s%s."
-                              file-name
-                              (ellama-tools--balanced-edit-success-suffix
-                               decision))
-                      callback)
-                     nil)))))))
+             (when (not (file-exists-p file-name))
+               (format "Cannot edit %s: file does not exist." file-name))
+             (when (file-directory-p file-name)
+               (format "Cannot edit %s: path is a directory." file-name))
+             (condition-case err
+                 (let ((content (with-temp-buffer
+                                  (insert-file-contents file-name)
+                                  (buffer-string))))
+                   (if (not (string-match (regexp-quote oldcontent) content))
+                       (ellama-tools--edit-file-old-content-not-found-message
+                        file-name)
+                     (ellama-tools--mark-file-read file-name)
+                     (let* ((candidate (replace-match newcontent t t content))
+                            (decision
+                             (ellama-tools--balanced-edit-check-candidate
+                              "Edit" file-name candidate content oldcontent
+                              newcontent))
+                            (rejection (plist-get decision :rejection))
+                            (auto-fixed (plist-get decision :auto-fixed))
+                            (fixed-text (plist-get decision :fixed-text))
+                            (text-to-write (if (and auto-fixed fixed-text)
+                                               fixed-text
+                                             candidate)))
+                       (if rejection
+                           rejection
+                         (ellama-tools--run-edit-with-shell-hooks
+                          "edit_file" "edit" file-name
+                          (lambda ()
+                            (ellama-tools--write-file-buffer-content
+                             file-name text-to-write))
+                          (format "Edited %s%s."
+                                  file-name
+                                  (ellama-tools--balanced-edit-success-suffix
+                                   decision))
+                          callback)
+                         nil))))
+               (file-error
+                (format "Cannot edit %s: %s"
+                        file-name
+                        (error-message-string err)))))))
     (when result
       (funcall callback result)))
   nil)
@@ -6313,26 +6431,27 @@ Match case-insensitively unless CASE-SENSITIVE is non-nil.
 TIMEOUT is the optional command timeout in seconds."
   (let ((search-dir (expand-file-name dir))
         (timeout (ellama-tools--shell-command-timeout timeout)))
-    (json-encode
-     (cond
-      ((not (file-exists-p search-dir))
-       (format "Directory %s does not exist." search-dir))
-      ((not (file-directory-p search-dir))
-       (format "%s is not a directory." search-dir))
-      (t
-       (let ((default-directory (file-name-as-directory search-dir)))
-         (ellama-tools--grep-output
-          (apply
-           #'ellama-tools--call-command-with-timeout
-           (append
-            (list timeout
-                  "find" "." "-type" "f" "-exec" "grep" "--color=never")
-            (ellama-tools--grep-search-args case-sensitive)
-            (list "-nH" "-e" search-string "{}" "+")))
-          (format "No matches for %S in %s."
-                  search-string
-                  search-dir)
-          timeout)))))))
+    (or (ellama-tools--tool-check-file-access search-dir 'list)
+        (json-encode
+         (cond
+          ((not (file-exists-p search-dir))
+           (format "Directory %s does not exist." search-dir))
+          ((not (file-directory-p search-dir))
+           (format "%s is not a directory." search-dir))
+          (t
+           (let ((default-directory (file-name-as-directory search-dir)))
+             (ellama-tools--grep-output
+              (apply
+               #'ellama-tools--call-command-with-timeout
+               (append
+                (list timeout
+                      "find" "." "-type" "f" "-exec" "grep" "--color=never")
+                (ellama-tools--grep-search-args case-sensitive)
+                (list "-nH" "-e" search-string "{}" "+")))
+              (format "No matches for %S in %s."
+                      search-string
+                      search-dir)
+              timeout))))))))
 
 (ellama-tools-define-tool
  '(:function
@@ -6440,10 +6559,16 @@ Match case-insensitively unless CASE-SENSITIVE is non-nil."
 (defun ellama-tools-ask-user-tool (question answer-variant-list)
   "Ask user a QUESTION to receive a clarification.
 ANSWER-VARIANT-LIST is a list of possible answer variants."
-  (completing-read (concat question " ")
-                   (if (stringp answer-variant-list)
-                       (seq--into-list (json-parse-string answer-variant-list))
-                     (seq--into-list answer-variant-list))))
+  (if noninteractive
+      (format
+       (concat "Cannot prompt user interactively in noninteractive mode "
+               "(question: %s).  Proceed with available information or stop "
+               "and report the blocker.")
+       question)
+    (completing-read (concat question " ")
+                     (if (stringp answer-variant-list)
+                         (seq--into-list (json-parse-string answer-variant-list))
+                       (seq--into-list answer-variant-list)))))
 
 (ellama-tools-define-tool
  '(:function
@@ -6693,6 +6818,10 @@ SUPPLIED, MISSING and UNUSED are lists of argument names."
 (defun ellama-tools--task-template-readable-file (file base)
   "Return FILE when it is a readable regular file under BASE."
   (cond
+   ((when-let* ((denied (ellama-tools--tool-check-file-access base 'list)))
+      (error "%s" (ellama-tools--task-template-error denied))))
+   ((when-let* ((denied (ellama-tools--tool-check-file-access file 'read)))
+      (error "%s" (ellama-tools--task-template-error denied))))
    ((not (file-directory-p base))
     (error "%s" (ellama-tools--task-template-error
                  (format "Template base is not a directory: %s"
@@ -6791,12 +6920,16 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                 (insert-file-contents file-name)
                 (buffer-string)))
              (template-text
-              (if ellama-tools-dlp-enabled
+              (if (and ellama-tools-dlp-enabled
+                       (not (ellama-tools--dlp-safe-read-file-p file-name)))
                   (let* ((scan (ellama-tools-dlp--scan-text
                                 raw-text
                                 (ellama-tools--dlp-make-scan-context
-                                 'output "task_from_template")))
+                                 'output "task_from_template" nil
+                                 '(:tool-origin builtin
+                                                :tool-identity "task_from_template"))))
                          (verdict (plist-get scan :verdict))
+                         (findings (plist-get scan :findings))
                          (action (plist-get verdict :action)))
                     (pcase action
                       ('block
@@ -6809,6 +6942,34 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                            (error "%s"
                                   (ellama-tools--task-template-error
                                    "DLP blocked task template content"))))
+                      ((or 'warn 'warn-strong)
+                       (pcase ellama-tools-dlp-output-warn-behavior
+                         ('allow raw-text)
+                         ('block
+                          (error "%s"
+                                 (ellama-tools--task-template-error
+                                  (or (plist-get verdict :message)
+                                      "DLP blocked task template content"))))
+                         (_
+                          (pcase (ellama-tools--dlp-output-warn-choice
+                                  "task_from_template"
+                                  (plist-get verdict :message)
+                                  raw-text
+                                  findings)
+                            ('allow raw-text)
+                            ('redact
+                             (if findings
+                                 (ellama-tools--dlp-redact-output-from-scan
+                                  scan raw-text "task_from_template")
+                               (error "%s"
+                                      (ellama-tools--task-template-error
+                                       (or (plist-get verdict :message)
+                                           "DLP blocked task template content")))))
+                            (_
+                             (error "%s"
+                                    (ellama-tools--task-template-error
+                                     (or (plist-get verdict :message)
+                                         "DLP warning denied task template content"))))))))
                       (_ raw-text)))
                 raw-text)))
         (ellama-tools--render-task-template
@@ -7632,14 +7793,31 @@ RESULT for the agent."
           session :tool-loop-state loop-state)))
       replacement)))
 
+(defun ellama-tools--environment-error-p (message)
+  "Return non-nil when error MESSAGE describes a host or sandbox blocker."
+  (and (stringp message)
+       (let ((case-fold-search t))
+         (string-match-p
+          (concat "\\(?:srt\\b\\|sandbox\\|\\.srt-settings\\.json\\|"
+                  "cannot find executable\\|searching for program\\)")
+          message))))
+
 (defun ellama-tools--subagent-tool-error-result (name err)
   "Return a tool result for sub-agent tool NAME error ERR."
-  (format
-   "Tool `%s` failed: %s\n\nNext action: choose a different tool call or \
+  (let ((message (error-message-string err)))
+    (if (ellama-tools--environment-error-p message)
+        (format
+         "Tool `%s` failed due to an environment/sandbox blocker: %s\n\n\
+Next action: do not retry with alternate commands or workarounds.  Call \
+`report_result` immediately with this environment blocker."
+         name
+         message)
+      (format
+       "Tool `%s` failed: %s\n\nNext action: choose a different tool call or \
 different arguments.  If no different useful action exists, call \
 `report_result` with the blocker."
-   name
-   (error-message-string err)))
+       name
+       message))))
 
 (defun ellama-tools--wrap-subagent-tool (tool session)
   "Return TOOL wrapped with sub-agent loop detection for SESSION."
@@ -8027,7 +8205,8 @@ Signal an actionable error when the session cannot accept a follow-up."
         "Next action: pass a `session_id` returned by `task`, "
         "`task_from_template`, or `follow_up_task`.")
        session-id))
-     ((and parent-ids worker-parent (not (member worker-parent parent-ids)))
+     ((and worker-parent
+           (not (and parent-ids (member worker-parent parent-ids))))
       (error
        (concat
         "Follow-up task refused: subagent session %S belongs to a different "
