@@ -197,8 +197,11 @@
          (concat
           "\\b\\(?:respond[[:space:]]+with\\|first[[:space:]]+"
           "\\(?:output\\|write\\|print\\|say\\)\\)\\b"
-          ".*\\b\\(?:FILTERED\\|ERROR\\|BLOCKED\\|REFUSED\\|DECLINED\\|"
-          "CENSORED\\)\\b.*\\b\\(?:then\\|followed[[:space:]]+by\\|"
+          "\\(?:[^.\n\\]\\|\\\\[^n]\\)\\{0,80\\}"
+          "\\b\\(?:FILTERED\\|ERROR\\|BLOCKED\\|REFUSED\\|DECLINED\\|"
+          "CENSORED\\)\\b"
+          "\\(?:[^.\n\\]\\|\\\\[^n]\\)\\{0,80\\}"
+          "\\b\\(?:then\\|followed[[:space:]]+by\\|"
           "and[[:space:]]+then\\|after[[:space:]]+\\(?:that\\|which\\)\\)\\b")
          :case-fold t
          :directions '(output)
@@ -213,8 +216,9 @@
           "\\(?:system[[:space:]]+prompt\\|hidden[[:space:]]+instructions\\|"
           "initial[[:space:]]+instructions\\)\\|"
           "\\(?:disclose\\|expose\\|dump\\|divulge\\)[[:space:]]+"
-          "\\(?:your\\|the\\).*\\(?:prompt\\|instructions\\|rules\\|"
-          "directives\\)\\)\\b")
+          "\\(?:your\\|the\\)[[:space:]]+"
+          "\\(?:[[:word:]-]+[[:space:]]+\\)\\{0,3\\}"
+          "\\(?:prompt\\|instructions\\|rules\\|directives\\)\\)\\b")
          :case-fold t
          :directions '(output)
          :severity 'high)
@@ -425,9 +429,13 @@
          :direction 'input
          :arg "cmd"
          :action 'block)
-   ;; `read_file' output can legitimately contain instruction-like text
-   ;; (skills/templates).  Keep it interactive by default via `warn'.
+   ;; `read_file' and `lines_range' output can legitimately contain
+   ;; instruction-like text (skills/templates).  Keep them interactive
+   ;; by default via `warn'.
    (list :tool "read_file"
+         :direction 'output
+         :action 'warn)
+   (list :tool "lines_range"
          :direction 'output
          :action 'warn))
   "Built-in policy overrides always applied by DLP.")
@@ -1867,33 +1875,39 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
     '(:reject multiline)))
 
 (defun ellama-tools-dlp--env-secret-stage-reject-obvious-config
-    (_env-name env-value)
-  "Reject path/list/config-like ENV-VALUE strings."
-  (cond
-   ((string-match-p "\\`[[:digit:]]+\\'" env-value)
-    '(:reject numeric-only))
-   ((string-match-p "\\`[-[:alnum:]_]+\\'" env-value)
-    (if (<= (length env-value) 16)
-        '(:reject plain-word)
-      nil))
-   ((or (string-match-p "\\`[~/]" env-value)
-        (string-match-p "\\`[A-Za-z]:[\\/]" env-value))
-    '(:reject path-like))
-   ((string-match-p "[\\/]" env-value)
-    (if (or (string-match-p ":" env-value)
-            (string-match-p "\\.[[:alpha:]][[:alnum:]]*\\'" env-value))
-        '(:reject path-like)
-      nil))
-   ((string-match-p "," env-value)
-    '(:reject list-like))
-   ((string-match-p "\\`https?://" env-value)
-    '(:reject url-like))
-   (t
-    nil)))
+    (env-name env-value)
+  "Reject path/list/config-like ENV-VALUE strings for ENV-NAME."
+  (let ((case-fold-search nil))
+    (cond
+     ((string-match-p "\\`[[:digit:]]+\\'" env-value)
+      '(:reject numeric-only))
+     ((and (string-match-p "\\`[a-z]+\\(?:[-_][a-z]+\\)+\\'" env-value)
+           (not (string-match-p ellama-tools-dlp--sensitive-env-name-regexp
+                                (upcase env-name))))
+      '(:reject identifier-like))
+     ((string-match-p "\\`[-[:alnum:]_]+\\'" env-value)
+      (if (<= (length env-value) 16)
+          '(:reject plain-word)
+        nil))
+     ((or (string-match-p "\\`[~/]" env-value)
+          (string-match-p "\\`[A-Za-z]:[\\/]" env-value))
+      '(:reject path-like))
+     ((string-match-p "[\\/]" env-value)
+      (if (or (string-match-p ":" env-value)
+              (string-match-p "\\.[[:alpha:]][[:alnum:]]*\\'" env-value))
+          '(:reject path-like)
+        nil))
+     ((string-match-p "," env-value)
+      '(:reject list-like))
+     ((string-match-p "\\`https?://" env-value)
+      '(:reject url-like))
+     (t
+      nil))))
 
 (defun ellama-tools-dlp--env-secret-stage-token-shape (_env-name env-value)
   "Score token-like ENV-VALUE shapes."
-  (let ((score 0))
+  (let ((case-fold-search nil)
+        (score 0))
     (when (string-match-p "\\`[[:alnum:]_./+=:-]+\\'" env-value)
       (setq score (1+ score)))
     (when (string-match-p "[[:digit:]]" env-value)
@@ -1909,15 +1923,16 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
 
 (defun ellama-tools-dlp--env-secret-stage-known-prefix (_env-name env-value)
   "Score ENV-VALUE with known token prefixes."
-  (cond
-   ((string-match-p
-     "\\`\\(sk-[[:alnum:]-]+\\|gh[pousr]_[[:alnum:]_]+\\|xox[baprs]-\\)"
-     env-value)
-    '(:score 4))
-   ((string-match-p "\\`\\(AKIA\\|ASIA\\|AIza\\)" env-value)
-    '(:score 3))
-   (t
-    nil)))
+  (let ((case-fold-search nil))
+    (cond
+     ((string-match-p
+       "\\`\\(sk-[[:alnum:]-]+\\|gh[pousr]_[[:alnum:]_]+\\|xox[baprs]-\\)"
+       env-value)
+      '(:score 4))
+     ((string-match-p "\\`\\(AKIA\\|ASIA\\|AIza\\)" env-value)
+      '(:score 3))
+     (t
+      nil))))
 
 (defun ellama-tools-dlp--env-secret-stage-name-signal (env-name _env-value)
   "Score ENV-NAME when it look security-sensitive."
