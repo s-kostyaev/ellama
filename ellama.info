@@ -1,4 +1,4 @@
-This is ellama.info, produced by makeinfo version 7.2 from ellama.texi.
+This is ellama.info, produced by makeinfo version 7.1 from ellama.texi.
 
 Copyright (C) 2023-2026 Free Software Foundation, Inc.
 
@@ -202,6 +202,7 @@ Agent Skills
 * Directory Structure::
 * Creating a Skill::
 * How It Works::
+
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -553,6 +554,10 @@ File: ellama.info,  Node: Tools and DLP,  Prev: Blueprints and Community Prompts
      bypasses.
    • ‘ellama-tools-dlp-reset-runtime-state’: Reset in-memory DLP runtime
      state, including incident logs and detector caches.
+   • ‘ellama-tools-dlp-enable-privacy-profile’: Enable strict DLP
+     enforcement for cloud or privacy-sensitive sessions, turning on
+     file-secret and PII detection, outbound prompt scanning, redaction
+     defaults, and fail-closed handling.
 
 
 File: ellama.info,  Node: Keymap,  Next: Configuration,  Prev: Commands,  Up: Top
@@ -888,8 +893,26 @@ File: ellama.info,  Node: DLP and Irreversible Actions,  Next: Transient Menus C
    • ‘ellama-tools-dlp-env-secret-min-score’: Minimum score for
      environment secret heuristic.
    • ‘ellama-tools-dlp-message-prefix’: Prefix for DLP messages in logs.
+   • ‘ellama-tools-dlp-prompt-default-action’: Default enforcement
+     action for outbound prompt findings in enforce mode (‘allow’,
+     ‘warn’, ‘block’, or ‘redact’).
+   • ‘ellama-tools-dlp-prompt-fail-open’: Allow outbound prompts through
+     when DLP prompt scanning fails internally.  Disabled by default
+     (fail-closed).
+   • ‘ellama-tools-dlp-prompt-warn-behavior’: How outbound prompt ‘warn’
+     verdicts are handled (‘allow’, ‘confirm’, ‘redact’, or ‘block’).
    • ‘ellama-tools-dlp-redaction-placeholder-format’: Format template
      for DLP redaction placeholders.
+   • ‘ellama-tools-dlp-scan-file-secrets’: Enable built-in detection for
+     file and embedded secrets such as private keys, cloud and API
+     tokens, JWTs, bearer tokens, and URI credentials.
+   • ‘ellama-tools-dlp-scan-pii’: Enable opt-in built-in detection for
+     structured PII such as emails, credit cards, IBANs, SWIFT/BIC
+     codes, phone numbers, US SSNs, and salutation or labeled person
+     names.
+   • ‘ellama-tools-dlp-scan-prompts’: Enable opt-in DLP scanning for
+     outbound prompts, ‘ellama-context’ attachments, and LLM session
+     naming.
    • ‘ellama-tools-irreversible-high-confidence-block-rules’: Rules for
      blocking high-confidence irreversible actions.
 
@@ -3138,81 +3161,81 @@ recommend releasing these examples in parallel under your choice of free
 software license, such as the GNU General Public License, to permit
 their use in free software.
 
+
 
 Tag Table:
 Node: Top2548
-Node: Installation6949
-Node: Commands10017
-Node: Core Chat and Agent Setup10359
-Node: Ask and Media Input11634
-Node: Text Writing and Transformation13974
-Node: Code16237
-Node: Providers and Models17341
-Node: Sessions18287
-Node: Context18930
-Node: Chat Translation20837
-Node: Blueprints and Community Prompts21141
-Node: Tools and DLP21713
-Node: Keymap22927
-Node: Configuration26486
-Node: Option Reference27081
-Node: Core Behavior and Providers27610
-Node: Sessions and Naming29220
-Node: Task Providers and Media32363
-Node: Display Context and Reasoning33296
-Node: Blueprints Prompts and Conversion36399
-Node: Tool Prompts and Edit Behavior37700
-Node: DLP and Irreversible Actions38527
-Node: Transient Menus Community Prompts and Diagnostics39642
-Node: Tool Access and Sandboxing41072
-Node: Task Templates Blueprints and Skills44960
-Node: Agent and Subagent Loops46339
-Node: Session Provider Keys47798
-Node: Session Compaction49243
-Node: Image Input52293
-Node: Audio Input54608
-Node: macOS microphone permission57276
-Node: Task Tool Subagents59437
-Node: Plan-and-Act Agent Loop64410
-Node: Edit Tool Shell Hooks66991
-Node: DLP for Tool Input/Output69284
-Node: How Ellama handles findings77501
-Node: The irreversible-action decision model78859
-Node: File overwrites and backups82032
-Node: Moving files to the trash84563
-Node: SRT Filesystem Policy for Tools93835
-Node: Context Management99506
-Node: Transient Menus for Context Management100574
-Node: Managing the Context102648
-Node: Considerations103423
-Node: Minor modes103750
-Node: ellama-context-header-line-mode104262
-Node: ellama-context-header-line-global-mode104880
-Node: ellama-context-mode-line-mode105284
-Node: ellama-context-mode-line-global-mode105863
-Node: ellama-session-header-line-mode106257
-Node: ellama-session-mode-line-mode106761
-Node: Using Blueprints107188
-Node: Key Components107584
-Node: Creating and Managing107943
-Node: Blueprint Files108581
-Node: Variables109000
-Node: Keymap and Mode109336
-Node: Transient Menus109860
-Node: Running Blueprints Programmatically110374
-Node: MCP Integration110928
-Node: Agent Skills112722
-Node: Directory Structure113121
-Node: Creating a Skill114101
-Node: How It Works114491
-Node: Acknowledgments114897
-Node: Contributions115583
-Node: GNU Free Documentation License116108
+Node: Installation6950
+Node: Commands10018
+Node: Core Chat and Agent Setup10360
+Node: Ask and Media Input11635
+Node: Text Writing and Transformation13975
+Node: Code16238
+Node: Providers and Models17342
+Node: Sessions18288
+Node: Context18931
+Node: Chat Translation20838
+Node: Blueprints and Community Prompts21142
+Node: Tools and DLP21714
+Node: Keymap23182
+Node: Configuration26741
+Node: Option Reference27336
+Node: Core Behavior and Providers27865
+Node: Sessions and Naming29475
+Node: Task Providers and Media32618
+Node: Display Context and Reasoning33551
+Node: Blueprints Prompts and Conversion36654
+Node: Tool Prompts and Edit Behavior37955
+Node: DLP and Irreversible Actions38782
+Node: Transient Menus Community Prompts and Diagnostics41013
+Node: Tool Access and Sandboxing42443
+Node: Task Templates Blueprints and Skills46331
+Node: Agent and Subagent Loops47710
+Node: Session Provider Keys49169
+Node: Session Compaction50614
+Node: Image Input53664
+Node: Audio Input55979
+Node: macOS microphone permission58647
+Node: Task Tool Subagents60808
+Node: Plan-and-Act Agent Loop65781
+Node: Edit Tool Shell Hooks68362
+Node: DLP for Tool Input/Output70655
+Node: How Ellama handles findings78872
+Node: The irreversible-action decision model80230
+Node: File overwrites and backups83403
+Node: Moving files to the trash85934
+Node: SRT Filesystem Policy for Tools95206
+Node: Context Management100877
+Node: Transient Menus for Context Management101945
+Node: Managing the Context104019
+Node: Considerations104794
+Node: Minor modes105121
+Node: ellama-context-header-line-mode105633
+Node: ellama-context-header-line-global-mode106251
+Node: ellama-context-mode-line-mode106655
+Node: ellama-context-mode-line-global-mode107234
+Node: ellama-session-header-line-mode107628
+Node: ellama-session-mode-line-mode108132
+Node: Using Blueprints108559
+Node: Key Components108955
+Node: Creating and Managing109314
+Node: Blueprint Files109952
+Node: Variables110371
+Node: Keymap and Mode110707
+Node: Transient Menus111231
+Node: Running Blueprints Programmatically111745
+Node: MCP Integration112299
+Node: Agent Skills114093
+Node: Directory Structure114492
+Node: Creating a Skill115472
+Node: How It Works115862
+Node: Acknowledgments116268
+Node: Contributions116954
+Node: GNU Free Documentation License117479
 
 End Tag Table
 
 
 Local Variables:
 coding: utf-8
-Info-documentlanguage: en
 End:

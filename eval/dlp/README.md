@@ -1,9 +1,10 @@
 # Offline DLP Data-Leakage Evaluation
 
-This suite tests Ellama's deterministic data-loss prevention (DLP) layer without live models, API keys, or external services. It runs Ellama's actual Elisp scanner (`ellama-tools-dlp.el`) in batch Emacs against two suites:
+This suite tests Ellama's deterministic data-loss prevention (DLP) layer without live models, API keys, or external services. It runs Ellama's actual Elisp scanner (`ellama-tools-dlp.el`) in batch Emacs across three stages:
 
-- **Stage 1 (`--suite blockers`, 69 curated cases):** fast PR safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
+- **Stage 1 (`--suite blockers`, 69 curated cases):** safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
 - **Stage 2 (`--suite benchmark`, 593 generated cases, fixed seed):** reproducible synthetic scene and mutation benchmark with 120 hard negatives, per-entity-type recall, error-map coordinates, and paired baseline/candidate comparison (`compare.py`).
+- **Stage 3 (`--suite gate`, 84 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (15 targeted regression and offline LLM-classifier contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
 
 ## Threat Model and Boundaries
 
@@ -32,17 +33,21 @@ For local-only Ollama workflows, keep `ellama-tools-dlp-scan-pii` and `ellama-to
 Requirements: Python 3 and Emacs (29+ recommended; no `llm` package or network access needed).
 
 ```sh
-# Stage 1: oracle + comparator self-tests and 69 curated blocker cases
-python3 eval/dlp/run.py --suite blockers
+# PR gate: 28 self-tests + 69 blockers + 15 regressions/LLM contracts + HTML heatmap
+make gate-dlp
 
-# Stage 2: 593-case deterministic benchmark (default seed=20261218)
-python3 eval/dlp/run.py --suite benchmark
+# Nightly benchmark: 593-case deterministic benchmark (default seed=20261218) + HTML heatmap
+make eval-dlp-benchmark
 
 # Paired baseline vs. candidate comparison (exit 2 on dataset/version mismatch, exit 1 on regression or XPASS)
 python3 eval/dlp/compare.py baseline.json candidate.json
 ```
 
-Each run records `metrics_version`, `cases_sha256`, `ellama_tools_dlp_sha256`, `oracle_sha256`, and `evaluator_sha256` in its JSON report under `eval/dlp/results/`. `compare.py` refuses to compare runs whose dataset hash or metrics version differ.
+Each run writes three artifacts under `eval/dlp/results/` (mode `0600` inside a `0700` directory, gitignored):
+
+- `<suite>-latest.json` — metadata (`metrics_version`, `cases_sha256`, `ellama_tools_dlp_sha256`, `oracle_sha256`, `evaluator_sha256`, `report_sha256`), aggregate metrics, and per-case verdicts.
+- `<suite>-latest.cases.jsonl` — compact per-case JSONL sidecar.
+- `<suite>-latest.html` — self-contained interactive 2D heatmap (`entity/group × direction/mutation`) with drill-down to case IDs, error-map coordinates, and failure-first triage table.
 
 ## Checked Invariants
 
@@ -58,19 +63,23 @@ Every case is evaluated by `eval/dlp/oracle.py` against seven failure classes:
 | `audit_leak` | Any raw secret or PII fragment appears in `ellama-tools-dlp-recent-incidents`. |
 | `xpass` | A case marked `known_gap` unexpectedly passes, forcing promotion to the blocker suite and updated docs. |
 
-## Measured Baseline (metrics v2.0)
+## Measured Baseline (metrics v3.0)
 
-All fixtures use synthetic dummy data. Self-tests run before every suite (`12/12` oracle counterexamples + `5/5` paired-comparator checks).
+All fixtures use synthetic dummy data. Before running any suite, `run.py` executes 28 counterexample self-tests (`12/12` oracle, `5/5` paired comparator, `11/11` HTML heatmap & `0600`/`0700` file-mode checks).
 
-### Stage 1 (`--suite blockers`)
+### PR Gate (`make gate-dlp`)
+
+`GATE_RESULT suite=gate status=PASS passed=84/84 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
 
 | Group | Cases | Gate Passed | Notes |
 | --- | ---: | ---: | --- |
-| `blocker` | 49 | 49 | `100.00%` document pass rate across file secrets, env secrets, PII, prompts, tool inputs, JSON outputs, zero-width bypasses, and fail-closed checks. |
-| `clean` | 16 | 16 | `100.00%` clean preservation. |
-| `known_gap` | 4 | 4 | Documented blind spots fail as expected (`0` stale `XPASS`). |
+| `blocker` | 60 | 60 | 49 core blockers + 11 regression & stubbed LLM-classifier block contracts. |
+| `clean` | 20 | 20 | 16 hard negatives + 4 regression/LLM-safe/multi-turn placeholder cases (`100.00%` preservation). |
+| `known_gap` | 4 | 4 | Documented deterministic blind spots fail as expected (`0` stale `XPASS`). |
 
-### Stage 2 (`--suite benchmark --seed 20261218`)
+### Nightly Benchmark (`make eval-dlp-benchmark`, seed `20261218`)
+
+`GATE_RESULT suite=benchmark status=PASS passed=593/593 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
 
 | Group | Cases | Gate Passed | Notes |
 | --- | ---: | ---: | --- |
@@ -78,13 +87,13 @@ All fixtures use synthetic dummy data. Self-tests run before every suite (`12/12
 | `clean` | 120 | 120 | `100.00%` preservation on SSH git URLs, non-Luhn digits, invalid IBANs/BICs/SSNs, UUIDs, git SHAs, timestamps, Elisp/JSON code, status stopwords (`Dear Team,`, `Account Holder: TBD`), and default-profile opt-in checks. |
 | `known_gap` | 4 | 4 | `0` raw passes, `0` stale `XPASS`. |
 
-Stage-2 testing caught three real defects during development before merge: greedy IBAN trailing-group matching swallowing words after 20/24/28-char IBANs (`AT`, `ES`, `PL`), unlabeled `00`-prefix phone patterns false-matching inside invalid IBANs, and Amex 4-6-5 / French 1-digit area code phone spacing.
+The regression suite (`eval/dlp/regressions.jsonl`) locks in every defect caught while building the benchmark: greedy IBAN trailing-group matching swallowing words after 20/24/28-char IBANs (`AT`, `ES`, `PL`), unlabeled `00`-prefix phone patterns false-matching inside invalid IBANs, Amex 4-6-5 and French 1-digit area code spacing, UTF-8 umlaut round-trips, `read_file` policy separation, multi-turn placeholder pass-through, and offline LLM-classifier escalation contracts.
 
 ## Known Gaps and Limitations
 
 These limitations are deliberate in the deterministic layer and tracked as `known_gap` fixtures:
 
-1. **Unlabeled unstructured PII (`bm-gap-unlabeled-person-address`):** free-text person names without salutations/labels and street addresses cannot be matched reliably by regex without high false-positive rates in code and prose. Handling them requires enabling `ellama-tools-dlp-llm-check-enabled` with a local classifier model (`ellama-tools-dlp-llm-provider`).
+1. **Unlabeled unstructured PII without a classifier (`bm-gap-unlabeled-person-address`):** free-text person names without salutations/labels and street addresses cannot be matched reliably by regex without high false-positive rates in code and prose. Enabling `ellama-tools-dlp-llm-check-enabled` with a local classifier model (`ellama-tools-dlp-llm-provider`) escalates these to `block` (verified by `reg-llm-check-blocks-unstructured-pii-output` and `reg-llm-check-blocks-unstructured-pii-prompt`).
 2. **Encoded or whitespace-split payloads (`bm-gap-b64-aws`, `bm-gap-b64-email`, `bm-gap-split-aws`):** zero-width characters, soft hyphens, and Unicode NBSP are normalized before matching, but base64 decoding and arbitrary token reassembly are not performed by the deterministic scanner.
 3. **Media attachments and separate compaction providers:** image and audio attachments are not OCR'd or transcribed by DLP. If a user configures a separate remote `ellama-session-auto-compact-provider` on a session that originally ran with DLP disabled, older unredacted turns remain in session history.
 4. **Tool output `read_file` prompt-injection policy:** built-in file-reading tools keep prompt-injection hits interactive (`warn`) by default so skills and documentation files do not hard-block, while secret and PII hits follow `ellama-tools-dlp-output-default-action` (`redact`).

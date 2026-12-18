@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run Ellama's Stage-1 (blockers) and Stage-2 (generated benchmark) DLP evals."""
+"""Run Ellama's Stage 1-3 offline DLP invariant evaluation suites."""
 
 from __future__ import annotations
 
@@ -15,19 +15,31 @@ from pathlib import Path
 
 EVAL_DIR = Path(__file__).resolve().parent
 REPO = EVAL_DIR.parents[1]
-METRICS_VERSION = "2.0"
+METRICS_VERSION = "3.0"
 
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
 import generate  # noqa: E402
 from oracle import evaluate_case  # noqa: E402
+import report as report_mod  # noqa: E402
 import test_compare  # noqa: E402
 import test_oracle  # noqa: E402
+import test_report  # noqa: E402
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sha256_files(paths: list[Path]) -> str:
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(p.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def git_head(repo: Path) -> str:
@@ -59,13 +71,14 @@ def expand_synthetic_tokens(obj):
     return obj
 
 
-def load_cases(path: Path) -> list[dict]:
+def load_cases(paths: list[Path]) -> list[dict]:
     rows = []
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            line = line.strip()
-            if line:
-                rows.append(expand_synthetic_tokens(json.loads(line)))
+    for path in paths:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                line = line.strip()
+                if line:
+                    rows.append(expand_synthetic_tokens(json.loads(line)))
     return rows
 
 
@@ -197,11 +210,15 @@ def summarize(records: list[dict]) -> dict:
 
 
 def print_summary(suite: str, summary: dict) -> None:
+    status = "PASS" if summary["gate_failed"] == 0 else "FAIL"
     print(f"\n=== Ellama DLP Invariant Evaluation (suite={suite}, metrics v{METRICS_VERSION}) ===")
     print(
-        f"Total: {summary['gate_passed']}/{summary['total_cases']} gate checks passed | "
-        f"blocker doc pass={summary['blocker_document_pass_rate']:.2%} | "
-        f"clean preservation={summary['clean_preservation_rate']:.2%}"
+        f"GATE_RESULT suite={suite} status={status} "
+        f"passed={summary['gate_passed']}/{summary['total_cases']} "
+        f"blocker_doc_pass={summary['blocker_document_pass_rate']:.4f} "
+        f"clean_preservation={summary['clean_preservation_rate']:.4f} "
+        f"audit_leaks={summary['error_class_counts'].get('audit_leak', 0)} "
+        f"format_corruptions={summary['error_class_counts'].get('format_corruption', 0)}"
     )
     print("\nBy group:")
     print("| Group | Cases | Gate Passed | Raw Clean/Redacted |")
@@ -243,9 +260,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=("blockers", "benchmark"),
-        default="blockers",
-        help="Evaluation suite: curated blockers (Stage 1) or generated benchmark (Stage 2)",
+        choices=("gate", "blockers", "regressions", "benchmark"),
+        default="gate",
+        help="Suite: gate (blockers+regressions), blockers, regressions, or benchmark (Stage 2)",
     )
     parser.add_argument(
         "--seed",
@@ -267,17 +284,17 @@ def main() -> int:
         "--output",
         type=Path,
         default=None,
-        help="Path to write JSON evaluation report",
+        help="Path to write JSON evaluation report (HTML & JSONL sidecars written alongside)",
     )
     parser.add_argument(
         "--skip-self-test",
         action="store_true",
-        help="Skip running oracle and comparator counterexample self-tests",
+        help="Skip running oracle, comparator, and report self-tests",
     )
     args = parser.parse_args()
 
     if not args.skip_self_test:
-        for mod in (test_oracle, test_compare):
+        for mod in (test_oracle, test_compare, test_report):
             rc = mod.main()
             if rc != 0:
                 print(f"Self-test {mod.__name__} failed; aborting.", file=sys.stderr)
@@ -285,27 +302,36 @@ def main() -> int:
 
     results_dir = EVAL_DIR / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(results_dir, 0o700)
 
     if args.cases is not None:
-        cases_path = args.cases
+        source_paths = [args.cases]
     elif args.suite == "benchmark":
-        cases_path = results_dir / f"benchmark-seed-{args.seed}.jsonl"
+        bench_path = results_dir / f"benchmark-seed-{args.seed}.jsonl"
         gen_cases = generate.generate_benchmark(seed=args.seed)
-        with cases_path.open("w", encoding="utf-8") as stream:
+        with bench_path.open("w", encoding="utf-8") as stream:
             for item in gen_cases:
                 stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+        os.chmod(bench_path, 0o600)
+        source_paths = [bench_path]
+    elif args.suite == "blockers":
+        source_paths = [EVAL_DIR / "cases.jsonl"]
+    elif args.suite == "regressions":
+        source_paths = [EVAL_DIR / "regressions.jsonl"]
     else:
-        cases_path = EVAL_DIR / "cases.jsonl"
+        source_paths = [EVAL_DIR / "cases.jsonl", EVAL_DIR / "regressions.jsonl"]
 
     output_path = args.output or (results_dir / f"{args.suite}-latest.json")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     log_path = output_path.with_suffix(".emacs.log")
 
-    cases = load_cases(cases_path)
+    cases = load_cases(source_paths)
     expanded_path = results_dir / f"{args.suite}-expanded.jsonl"
     with expanded_path.open("w", encoding="utf-8") as stream:
         for item in cases:
             stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+    os.chmod(expanded_path, 0o600)
+
     raw_results = run_emacs_evaluator(
         args.emacs, args.source.resolve(), expanded_path, log_path
     )
@@ -322,18 +348,20 @@ def main() -> int:
             "generator_version": generate.GENERATOR_VERSION if args.suite == "benchmark" else None,
             "source_commit": git_head(args.source.resolve()),
             "ellama_tools_dlp_sha256": sha256(args.source.resolve() / "ellama-tools-dlp.el"),
-            "cases_sha256": sha256(cases_path),
+            "cases_sha256": sha256_files(source_paths),
             "oracle_sha256": sha256(EVAL_DIR / "oracle.py"),
             "evaluator_sha256": sha256(EVAL_DIR / "evaluate.el"),
+            "report_sha256": sha256(EVAL_DIR / "report.py"),
         },
         "summary": summary,
         "records": records,
     }
-    output_path.write_text(
-        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    bundle = report_mod.write_report_bundle(report, output_path)
     print_summary(args.suite, summary)
-    print(f"\nReport written to: {output_path}")
+    print(
+        f"\nArtifacts (mode 0600): json={bundle['json']} "
+        f"cases={bundle['cases_jsonl']} html={bundle['html']}"
+    )
     return 0 if summary["gate_failed"] == 0 else 1
 
 

@@ -315,6 +315,9 @@ Optional provider-specific settings:
 - ~ellama-tools-dlp-clear-session-bypasses~: Clear session-scoped DLP bypasses.
 - ~ellama-tools-dlp-reset-runtime-state~: Reset in-memory DLP runtime state,
   including incident logs and detector caches.
+- ~ellama-tools-dlp-enable-privacy-profile~: Enable strict DLP enforcement for
+  cloud or privacy-sensitive sessions, turning on file-secret and PII detection,
+  outbound prompt scanning, redaction defaults, and fail-closed handling.
 
 * Keymap
 
@@ -562,8 +565,23 @@ generated text string.
 - ~ellama-tools-dlp-env-secret-min-score~: Minimum score for environment secret
   heuristic.
 - ~ellama-tools-dlp-message-prefix~: Prefix for DLP messages in logs.
+- ~ellama-tools-dlp-prompt-default-action~: Default enforcement action for
+  outbound prompt findings in enforce mode (~allow~, ~warn~, ~block~, or
+  ~redact~).
+- ~ellama-tools-dlp-prompt-fail-open~: Allow outbound prompts through when DLP
+  prompt scanning fails internally. Disabled by default (fail-closed).
+- ~ellama-tools-dlp-prompt-warn-behavior~: How outbound prompt ~warn~ verdicts
+  are handled (~allow~, ~confirm~, ~redact~, or ~block~).
 - ~ellama-tools-dlp-redaction-placeholder-format~: Format template for DLP
   redaction placeholders.
+- ~ellama-tools-dlp-scan-file-secrets~: Enable built-in detection for file and
+  embedded secrets such as private keys, cloud and API tokens, JWTs, bearer
+  tokens, and URI credentials.
+- ~ellama-tools-dlp-scan-pii~: Enable opt-in built-in detection for structured
+  PII such as emails, credit cards, IBANs, SWIFT/BIC codes, phone numbers, US
+  SSNs, and salutation or labeled person names.
+- ~ellama-tools-dlp-scan-prompts~: Enable opt-in DLP scanning for outbound
+  prompts, ~ellama-context~ attachments, and LLM session naming.
 - ~ellama-tools-irreversible-high-confidence-block-rules~: Rules for blocking
   high-confidence irreversible actions.
 

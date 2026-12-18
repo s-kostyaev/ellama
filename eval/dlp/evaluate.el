@@ -84,6 +84,8 @@
          (privacy-p (equal profile "privacy"))
          (max-scan (gethash "max_scan_size" case))
          (simulate-error (eq (gethash "simulate_error" case) t))
+         (llm-stub (let ((raw (gethash "llm_stub" case)))
+                     (and (stringp raw) raw)))
          (env-map (gethash "env" case))
          (process-environment (copy-sequence process-environment))
          (ellama-tools-dlp-enabled t)
@@ -101,7 +103,9 @@
          (ellama-tools-dlp-log-targets '(memory))
          (ellama-tools-dlp-regex-rules nil)
          (ellama-tools-dlp-policy-overrides nil)
-         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-llm-check-enabled (not (null llm-stub)))
+         (ellama-tools-dlp-llm-provider (when llm-stub 'eval-stub-provider))
+         (ellama-tools-dlp-llm-directions '(input output prompt))
          (ellama-tools-dlp-max-scan-size
           (if (integerp max-scan) max-scan ellama-tools-dlp-max-scan-size)))
     (when (hash-table-p env-map)
@@ -116,19 +120,40 @@
                          :arg-name arg-name
                          :payload-length (string-bytes text)
                          :truncated nil))
-               (scan1
-                (if simulate-error
+               (run-scan
+                (lambda (payload ctx)
+                  (cond
+                   (simulate-error
                     (cl-letf (((symbol-function 'ellama-tools-dlp--prepare-payload)
                                (lambda (_text _ctx)
                                  (error "Simulated detector failure"))))
-                      (ellama-tools-dlp--scan-text text context))
-                  (ellama-tools-dlp--scan-text text context)))
+                      (ellama-tools-dlp--scan-text payload ctx)))
+                   (llm-stub
+                    (cl-letf (((symbol-function 'llm-make-chat-prompt)
+                               (lambda (prompt &rest _args) prompt))
+                              ((symbol-function 'llm-chat)
+                               (lambda (_provider _prompt)
+                                 (pcase llm-stub
+                                   ("unsafe_pii"
+                                    "{\"unsafe\":true,\"category\":\"pii\",\"risk\":\"high\",\"reason\":\"Unstructured PII detected\"}")
+                                   ("safe"
+                                    "{\"unsafe\":false,\"category\":\"none\",\"risk\":\"none\",\"reason\":\"Benign content\"}")
+                                   ("invalid_json"
+                                    "{not-valid-json")
+                                   (_
+                                    (error "Stub provider unreachable"))))))
+                      (ellama-tools-dlp--scan-text payload ctx)))
+                   (t
+                    (ellama-tools-dlp--scan-text payload ctx)))))
+               (scan1 (funcall run-scan text context))
                (verdict1 (plist-get scan1 :verdict))
                (action1 (plist-get verdict1 :action))
                (output1 (ellama-eval-dlp--extract-output-text text verdict1))
                (findings1 (ellama-eval-dlp--finding-rule-ids
-                           (plist-get scan1 :findings)))
+                           (or (plist-get verdict1 :findings)
+                               (plist-get scan1 :findings))))
                (run-pass2 (and (not simulate-error)
+                               (not llm-stub)
                                (memq direction '(output prompt))
                                (memq action1 '(allow redact))))
                (scan2
@@ -157,8 +182,8 @@
           (puthash "action" (symbol-name action1) out)
           (puthash "output_text" output1 out)
           (puthash "findings" findings1 out)
-          (puthash "pass2_action" (and action2 (symbol-name action2)) out)
-          (puthash "pass2_output_text" output2 out)
+          (puthash "pass2_action" (or (and action2 (symbol-name action2)) :null) out)
+          (puthash "pass2_output_text" (or output2 :null) out)
           (puthash "pass2_findings" findings2 out)
           (puthash "audit_log" incidents out)
           out)
