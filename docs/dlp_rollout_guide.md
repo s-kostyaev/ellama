@@ -374,6 +374,24 @@ Behavior:
 - if source path is unknown, full output is saved to a temp file and the notice
   includes this filename (when overflow-file saving is enabled)
 
+## Privacy Profile (Secrets, Structured PII, and Outbound Prompts)
+
+Ellama enables file and embedded secret detection by default
+(`ellama-tools-dlp-scan-file-secrets`).  Structured PII detection
+(`ellama-tools-dlp-scan-pii`) and outbound prompt/context scanning
+(`ellama-tools-dlp-scan-prompts`) are opt-in so local Ollama workflows are not
+disrupted by false positives.
+
+To turn on enforcement, secret/PII detection, outbound prompt redaction, and
+fail-closed handling for cloud sessions in one call:
+
+```elisp
+(ellama-tools-dlp-enable-privacy-profile)
+```
+
+For the offline data-leakage evaluation suite, checked invariants, and known
+limitations, see [eval/dlp/README.md](../eval/dlp/README.md).
+
 ## Safety Notes
 
 - DLP internal errors default to fail-open unless configured otherwise.

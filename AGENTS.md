@@ -17,6 +17,8 @@
   and read only the bounded section with `sed -n '<start>,<end>p'`.
 - For DLP and SRT configuration or rollout details, read
   [docs/dlp_rollout_guide.md](docs/dlp_rollout_guide.md).
+- For offline DLP secret/PII redaction and data-leakage evals, read
+  [eval/dlp/README.md](eval/dlp/README.md).
 - For irreversible-action contract, Git, and model evals, read
   [eval/irreversible/README.md](eval/irreversible/README.md).
 - For user-facing documentation changes (`README.org`, `NEWS.org`, manuals,

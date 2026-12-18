@@ -310,6 +310,406 @@
    ellama-tools-dlp--default-prompt-injection-rules)
   "Built-in regex rules always applied by DLP.")
 
+(defconst ellama-tools-dlp--iban-lengths
+  '(("AD" . 24) ("AE" . 23) ("AL" . 28) ("AT" . 20) ("AZ" . 28)
+    ("BA" . 20) ("BE" . 16) ("BG" . 22) ("BH" . 22) ("BR" . 29)
+    ("BY" . 28) ("CH" . 21) ("CR" . 22) ("CY" . 28) ("CZ" . 24)
+    ("DE" . 22) ("DK" . 18) ("DO" . 28) ("EE" . 20) ("EG" . 29)
+    ("ES" . 24) ("FI" . 18) ("FO" . 18) ("FR" . 27) ("GB" . 22)
+    ("GE" . 22) ("GI" . 23) ("GL" . 18) ("GR" . 27) ("GT" . 28)
+    ("HR" . 21) ("HU" . 28) ("IE" . 22) ("IL" . 23) ("IQ" . 23)
+    ("IS" . 26) ("IT" . 27) ("JO" . 30) ("KW" . 30) ("KZ" . 20)
+    ("LB" . 28) ("LC" . 32) ("LI" . 21) ("LT" . 20) ("LU" . 20)
+    ("LV" . 21) ("LY" . 25) ("MC" . 27) ("MD" . 24) ("ME" . 22)
+    ("MK" . 19) ("MR" . 27) ("MT" . 31) ("MU" . 30) ("NL" . 18)
+    ("NO" . 15) ("PK" . 24) ("PL" . 28) ("PS" . 29) ("PT" . 25)
+    ("QA" . 29) ("RO" . 24) ("RS" . 22) ("SA" . 24) ("SC" . 31)
+    ("SE" . 24) ("SI" . 19) ("SK" . 24) ("SM" . 27) ("ST" . 25)
+    ("SV" . 28) ("TL" . 23) ("TN" . 24) ("TR" . 26) ("UA" . 29)
+    ("VA" . 22) ("VG" . 24) ("XK" . 20))
+  "Official ISO 13616 IBAN lengths by two-letter country code.")
+
+(defun ellama-tools-dlp--build-iban-pattern ()
+  "Build an exact-length IBAN regexp from `ellama-tools-dlp--iban-lengths'."
+  (let ((by-bban (make-hash-table :test 'eql))
+        groups)
+    (dolist (entry ellama-tools-dlp--iban-lengths)
+      (let ((bban (- (cdr entry) 4)))
+        (puthash bban (cons (car entry) (gethash bban by-bban)) by-bban)))
+    (maphash
+     (lambda (bban countries)
+       (push (format "\\(?:%s\\)[0-9]\\{2\\}\\(?:[ -]?[A-Z0-9]\\)\\{%d\\}"
+                     (mapconcat #'identity (sort (copy-sequence countries) #'string<) "\\|")
+                     bban)
+             groups))
+     by-bban)
+    (concat "\\(?:" (mapconcat #'identity (sort groups #'string<) "\\|") "\\)")))
+
+(defun ellama-tools-dlp--ascii-alnum-char-p (ch)
+  "Return non-nil when CH is an ASCII letter or digit."
+  (or (and (>= ch ?0) (<= ch ?9))
+      (and (>= ch ?A) (<= ch ?Z))
+      (and (>= ch ?a) (<= ch ?z))))
+
+(defun ellama-tools-dlp--token-boundary-p (text start end &optional extra-chars)
+  "Return non-nil when span START..END in TEXT has clean token boundaries.
+EXTRA-CHARS is a list of additional disallowed adjacent characters."
+  (let ((before (and (> start 0) (aref text (1- start))))
+        (after (and (< end (length text)) (aref text end))))
+    (and (or (null before)
+             (and (not (ellama-tools-dlp--ascii-alnum-char-p before))
+                  (not (memq before extra-chars))))
+         (or (null after)
+             (and (not (ellama-tools-dlp--ascii-alnum-char-p after))
+                  (not (memq after extra-chars)))))))
+
+(defun ellama-tools-dlp--luhn-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is a valid Luhn card."
+  (when (ellama-tools-dlp--token-boundary-p text start end '(?_ ?-))
+    (let* ((digits (replace-regexp-in-string "[ -]+" "" match-text))
+           (len (length digits)))
+      (when (and (>= len 13)
+                 (<= len 19)
+                 (string-match-p "\\`[0-9]+\\'" digits)
+                 ;; Reject all-identical digit runs such as 0000-0000-0000-0000.
+                 (not (string-match-p "\\`\\([0-9]\\)\\1+\\'" digits)))
+        (let ((sum 0)
+              (double nil)
+              (idx (1- len)))
+          (while (>= idx 0)
+            (let ((d (- (aref digits idx) ?0)))
+              (when double
+                (setq d (* d 2))
+                (when (> d 9)
+                  (setq d (- d 9))))
+              (setq sum (+ sum d)
+                    double (not double)
+                    idx (1- idx))))
+          (= (mod sum 10) 0))))))
+
+(defun ellama-tools-dlp--iban-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is a valid IBAN."
+  (when (ellama-tools-dlp--token-boundary-p text start end '(?_))
+    (let* ((clean (upcase (replace-regexp-in-string "[ -]+" "" match-text)))
+           (len (length clean))
+           (country (and (>= len 4) (substring clean 0 2)))
+           (expected (and country
+                          (cdr (assoc country ellama-tools-dlp--iban-lengths)))))
+      (when (and expected
+                 (= len expected)
+                 (string-match-p "\\`[A-Z]\\{2\\}[0-9]\\{2\\}[A-Z0-9]+\\'" clean))
+        (let ((rearranged (concat (substring clean 4) (substring clean 0 4)))
+              (rem 0))
+          (dotimes (idx (length rearranged))
+            (let ((ch (aref rearranged idx)))
+              (if (and (>= ch ?0) (<= ch ?9))
+                  (setq rem (mod (+ (* rem 10) (- ch ?0)) 97))
+                (let ((val (+ 10 (- ch ?A))))
+                  (setq rem (mod (+ (* rem 100) val) 97))))))
+          (= rem 1))))))
+
+(defun ellama-tools-dlp--jwt-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is a valid JWT."
+  (when (ellama-tools-dlp--token-boundary-p text start end '(?_ ?-))
+    (condition-case nil
+        (let* ((dot (string-match-p "\\." match-text))
+               (header-b64 (and dot (substring match-text 0 dot)))
+               (std (and header-b64
+                         (replace-regexp-in-string
+                          "_" "/"
+                          (replace-regexp-in-string "-" "+" header-b64 t t)
+                          t t)))
+               (pad (and std (mod (- 4 (mod (length std) 4)) 4)))
+               (padded (and std (concat std (make-string pad ?=))))
+               (decoded (and padded (base64-decode-string padded)))
+               (case-fold-search nil))
+          (and (stringp decoded)
+               (string-prefix-p "{" decoded)
+               (string-match-p "\"\\(?:alg\\|typ\\)\"" decoded)))
+      (error nil))))
+
+(defun ellama-tools-dlp--uri-creds-valid-p (match-text _text _start _end)
+  "Return non-nil when MATCH-TEXT contains embedded URI credentials."
+  (when (string-match "://\\([^:@]+\\):\\([^@]+\\)@\\'" match-text)
+    (let ((password (match-string 2 match-text)))
+      (and (>= (length password) 4)
+           (not (string-match-p "\\[REDACTED:" password))))))
+
+(defun ellama-tools-dlp--email-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is an email address."
+  (let ((before (and (> start 0) (aref text (1- start))))
+        (after (and (< end (length text)) (aref text end)))
+        (lower (downcase match-text)))
+    (and (or (null before)
+             (and (not (ellama-tools-dlp--ascii-alnum-char-p before))
+                  (not (memq before '(?. ?_ ?% ?+ ?- ?/)))))
+         (or (null after)
+             (and (not (ellama-tools-dlp--ascii-alnum-char-p after))
+                  (not (eq after ?@))))
+         ;; Exempt SCP-style SSH git URLs such as git@github.com:org/repo.git.
+         (not (and (string-prefix-p "git@" lower)
+                   (eq after ?:)))
+         (not (string-match-p "\\.\\." lower))
+         (let ((at (string-match-p "@" lower)))
+           (and at
+                (> at 0)
+                (not (eq (aref lower 0) ?.))
+                (not (eq (aref lower (1- at)) ?.)))))))
+
+(defun ellama-tools-dlp--phone-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is an intl phone."
+  (when (ellama-tools-dlp--token-boundary-p text start end '(?_ ?+))
+    (let* ((digits (replace-regexp-in-string "[^0-9]" "" match-text))
+           (len (length digits)))
+      (and (string-prefix-p "+" match-text)
+           (>= len 10)
+           (<= len 15)
+           (not (string-match-p "\\`\\([0-9]\\)\\1+\\'" digits))))))
+
+(defun ellama-tools-dlp--labeled-phone-valid-p (match-text text _start end)
+  "Return non-nil when MATCH-TEXT ending at END in TEXT is a labeled phone."
+  (let ((after (and (< end (length text)) (aref text end)))
+        (digits (replace-regexp-in-string "[^0-9]" "" match-text)))
+    (and (or (null after)
+             (not (ellama-tools-dlp--ascii-alnum-char-p after)))
+         (>= (length digits) 7)
+         (<= (length digits) 15)
+         (not (string-match-p "\\`\\([0-9]\\)\\1+\\'" digits))
+         (not (string-match-p "\\`[12][09][0-9]\\{2\\}-[01][0-9]-[0-3][0-9]\\'"
+                              match-text))
+         (not (string-match-p "\\[REDACTED:" match-text)))))
+
+(defconst ellama-tools-dlp--bic-countries
+  '("AD" "AE" "AT" "AU" "BE" "BG" "BR" "CA" "CH" "CY" "CZ" "DE" "DK" "EE"
+    "ES" "FI" "FR" "GB" "GR" "HK" "HR" "HU" "IE" "IL" "IN" "IS" "IT" "JP"
+    "LI" "LT" "LU" "LV" "MC" "MT" "NL" "NO" "NZ" "PL" "PT" "RO" "SE" "SG"
+    "SI" "SK" "TR" "UA" "US" "ZA")
+  "ISO 3166-1 country codes recognized by the built-in SWIFT/BIC validator.")
+
+(defun ellama-tools-dlp--bic-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is a valid SWIFT/BIC."
+  (when (ellama-tools-dlp--token-boundary-p text start end '(?_))
+    (let ((len (length match-text))
+          (case-fold-search nil))
+      (and (or (= len 8) (= len 11))
+           (string-match-p
+            "\\`[A-Z]\\{4\\}[A-Z]\\{2\\}[A-Z2-9][A-Z0-9]\\(?:[A-Z0-9]\\{3\\}\\)?\\'"
+            match-text)
+           (member (substring match-text 4 6) ellama-tools-dlp--bic-countries)))))
+
+(defun ellama-tools-dlp--obfuscated-email-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is an obfuscated email."
+  (let ((before (and (> start 0) (aref text (1- start))))
+        (after (and (< end (length text)) (aref text end))))
+    (and (or (null before)
+             (and (not (ellama-tools-dlp--ascii-alnum-char-p before))
+                  (not (memq before '(?. ?_ ?% ?+ ?- ?/)))))
+         (or (null after)
+             (not (ellama-tools-dlp--ascii-alnum-char-p after)))
+         (not (string-match-p "\\[REDACTED:" match-text)))))
+
+(defconst ellama-tools-dlp--person-name-stopwords
+  '("admin" "all" "author" "beispiel" "client" "customer" "damen" "example"
+    "firma" "geehrte" "geehrten" "geehrter" "herren" "herrn" "hier" "keine"
+    "kunde" "kundin" "madam" "muster" "n/a" "nicht" "noch" "none" "null"
+    "offen" "open" "pending" "please" "sehr" "sir" "support" "tbd" "team"
+    "test" "unbekannt" "unknown" "user")
+  "Lowercased status or generic words excluded from person-name matches.")
+
+(defconst ellama-tools-dlp--person-title-tokens
+  '("dr" "frau" "herr" "herrn" "mr" "mrs" "ms" "prof")
+  "Lowercased honorific prefixes stripped when validating person names.")
+
+(defun ellama-tools-dlp--person-name-valid-p (match-text text _start end)
+  "Return non-nil when MATCH-TEXT ending at END in TEXT is a person name."
+  (let ((after (and (< end (length text)) (aref text end))))
+    (when (and (or (null after)
+                   (not (ellama-tools-dlp--ascii-alnum-char-p after)))
+               (not (string-match-p "\\[REDACTED:" match-text))
+               (not (string-match-p "[0-9]" match-text)))
+      (let* ((tokens (split-string (string-trim match-text) "[ \t]+" t))
+             (core (cl-remove-if
+                    (lambda (tok)
+                      (member (string-trim-right (downcase tok) "\\.")
+                              ellama-tools-dlp--person-title-tokens))
+                    tokens)))
+        (and (>= (length core) 1)
+             (<= (length core) 4)
+             (cl-every
+              (lambda (tok)
+                (let ((clean (string-trim-right (downcase tok) "\\.")))
+                  (and (>= (length clean) 2)
+                       (not (member clean ellama-tools-dlp--person-name-stopwords)))))
+              core))))))
+
+(defun ellama-tools-dlp--us-ssn-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT at START..END in TEXT is a valid US SSN."
+  (when (ellama-tools-dlp--token-boundary-p text start end '(?_ ?- ?.))
+    (when (string-match "\\`\\([0-9]\\{3\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{4\\}\\)\\'"
+                        match-text)
+      (let ((area (string-to-number (match-string 1 match-text)))
+            (group (string-to-number (match-string 2 match-text)))
+            (serial (string-to-number (match-string 3 match-text))))
+        (and (> area 0)
+             (/= area 666)
+             (< area 900)
+             (> group 0)
+             (> serial 0))))))
+
+(defconst ellama-tools-dlp--default-file-secret-rules
+  (list
+   (list :id "secret-private-key"
+         :pattern
+         (concat
+          "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+          "[^\"]*?"
+          "-----END [A-Z0-9 ]*PRIVATE KEY-----")
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-aws-access-key"
+         :pattern "\\b\\(?:AKIA\\|ASIA\\)[0-9A-Z]\\{16\\}\\b"
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-github-token"
+         :pattern
+         (concat
+          "\\b\\(?:gh[pousr]_[A-Za-z0-9_]\\{36,\\}\\|"
+          "github_pat_[A-Za-z0-9_]\\{22,\\}\\)\\b")
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-anthropic-key"
+         :pattern "\\bsk-ant-[A-Za-z0-9_-]\\{20,\\}\\b"
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-openai-key"
+         :pattern "\\bsk-\\(?:proj-\\|live-\\|test-\\)?[A-Za-z0-9_-]\\{24,\\}\\b"
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-stripe-key"
+         :pattern "\\b[sr]k_live_[A-Za-z0-9]\\{20,\\}\\b"
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-slack-token"
+         :pattern "\\bxox[baprs]-[0-9A-Za-z-]\\{10,\\}\\b"
+         :case-fold nil
+         :severity 'high)
+   (list :id "secret-jwt"
+         :pattern
+         "eyJ[A-Za-z0-9_-]\\{10,\\}\\.eyJ[A-Za-z0-9_-]\\{10,\\}\\.[A-Za-z0-9_-]\\{10,\\}"
+         :case-fold nil
+         :validator 'ellama-tools-dlp--jwt-valid-p
+         :severity 'high)
+   (list :id "secret-uri-credentials"
+         :pattern
+         (concat
+          "\\b\\(?:https?\\|postgres\\(?:ql\\)?\\|mysql\\|mariadb\\|"
+          "mongodb\\(?:\\+srv\\)?\\|rediss?\\|amqps?\\|s?ftps?\\|"
+          "ldaps?\\|mssql\\|clickhouse\\)://"
+          "[^ \t\r\n\"'`<>/@:]+:[^ \t\r\n\"'`<>/@]+@")
+         :case-fold t
+         :validator 'ellama-tools-dlp--uri-creds-valid-p
+         :severity 'high)
+   (list :id "secret-bearer-token"
+         :pattern "\\bBearer[ \t]+[A-Za-z0-9._~+/=-]\\{20,\\}"
+         :case-fold nil
+         :severity 'high))
+  "Built-in regex rules for file and embedded secrets.")
+
+(defconst ellama-tools-dlp--default-pii-rules
+  (let ((name-word
+         "[A-ZÄÖÜÀ-ÖØ-ÞА-ЯЁ][a-zäöüßà-öø-ÿа-яё'’-]+"))
+    (list
+     (list :id "pii-email"
+           :pattern
+           (concat
+            "[A-Za-z0-9._%+-]+@"
+            "[A-Za-z0-9-]+\\(?:\\.[A-Za-z0-9-]+\\)*\\.[A-Za-z]\\{2,24\\}")
+           :case-fold nil
+           :validator 'ellama-tools-dlp--email-valid-p
+           :severity 'medium)
+     (list :id "pii-email-obfuscated"
+           :pattern
+           (concat
+            "[A-Za-z0-9._%+-]+[ \t]*\\(?:\\[at\\]\\|(at)\\)[ \t]*"
+            "[A-Za-z0-9-]+\\(?:[ \t]*\\(?:\\[dot\\]\\|(dot)\\|\\.\\)[ \t]*"
+            "[A-Za-z0-9-]+\\)*[ \t]*\\(?:\\[dot\\]\\|(dot)\\)[ \t]*"
+            "[A-Za-z]\\{2,24\\}")
+           :case-fold t
+           :validator 'ellama-tools-dlp--obfuscated-email-valid-p
+           :severity 'medium)
+     (list :id "pii-credit-card"
+           :pattern "[0-9]\\(?:[ -]?[0-9]\\)\\{12,18\\}"
+           :case-fold nil
+           :validator 'ellama-tools-dlp--luhn-valid-p
+           :severity 'high)
+     (list :id "pii-iban"
+           :pattern (ellama-tools-dlp--build-iban-pattern)
+           :case-fold t
+           :validator 'ellama-tools-dlp--iban-valid-p
+           :severity 'high)
+     (list :id "pii-bic-labeled"
+           :pattern
+           (concat
+            "\\b\\(?:SWIFT\\(?:[ /_-]*BIC\\)?\\|BIC\\(?:[ /_-]*SWIFT\\|[ /_-]*Code\\)?\\)"
+            "[ \t]*:?[ \t]*\\([A-Z]\\{6\\}[A-Z0-9]\\{2\\}\\(?:[A-Z0-9]\\{3\\}\\)?\\)\\b")
+           :case-fold nil
+           :match-group 1
+           :validator 'ellama-tools-dlp--bic-valid-p
+           :severity 'medium)
+     (list :id "pii-bic-iso11"
+           :pattern "[A-Z]\\{6\\}[A-Z2-9][A-Z0-9]\\(?:[0-9]\\{3\\}\\|XXX\\)"
+           :case-fold nil
+           :validator 'ellama-tools-dlp--bic-valid-p
+           :severity 'medium)
+     (list :id "pii-phone-labeled"
+           :pattern
+           (concat
+            "\\b\\(?:Phone\\(?:[ \t]+\\(?:No\\.?\\|Number\\)\\)?\\|"
+            "Tel\\.?\\(?:-?Nr\\.?\\)?\\|Telefon\\(?:nummer\\|-?Nr\\.?\\)?\\|"
+            "Telefax\\|Fax\\(?:-?Nr\\.?\\|nummer\\)?\\|"
+            "Mobile?\\(?:nummer\\|telefon\\)?\\)[ \t]*:?[ \t]*"
+            "\\(\\(?:\\(?:\\+\\|00\\)[1-9]\\|0\\)[0-9 \t()./-]*[0-9]\\)")
+           :case-fold t
+           :match-group 1
+           :validator 'ellama-tools-dlp--labeled-phone-valid-p
+           :severity 'medium)
+     (list :id "pii-phone-intl"
+           :pattern
+           "\\+[1-9][0-9]\\{0,2\\}\\(?:[ -.]?([0-9]\\{1,4\\})\\)?\\(?:[ -.]?[0-9]\\{1,5\\}\\)\\{2,5\\}"
+           :case-fold nil
+           :validator 'ellama-tools-dlp--phone-valid-p
+           :severity 'medium)
+     (list :id "pii-us-ssn"
+           :pattern "[0-9]\\{3\\}-[0-9]\\{2\\}-[0-9]\\{4\\}"
+           :case-fold nil
+           :validator 'ellama-tools-dlp--us-ssn-valid-p
+           :severity 'high)
+     (list :id "pii-person-salutation"
+           :pattern
+           (concat
+            "\\b\\(?:Dear[ \t]+\\(?:\\(?:Mr\\|Mrs\\|Ms\\|Dr\\)\\.[ \t]+\\)?\\|"
+            "\\(?:Herrn?\\|Frau\\|Mr\\.\\|Mrs\\.\\|Ms\\.\\)[ \t]+"
+            "\\(?:\\(?:Prof\\.[ \t]+\\)?Dr\\.[ \t]+\\)?\\)"
+            "\\(" name-word "\\(?:[ \t]+" name-word "\\)\\{0,3\\}\\)")
+           :case-fold nil
+           :match-group 1
+           :validator 'ellama-tools-dlp--person-name-valid-p
+           :severity 'medium)
+     (list :id "pii-person-labeled"
+           :pattern
+           (concat
+            "\\b\\(?:Account[ \t]+Holder\\|Cardholder\\|Full[ \t]+Name\\|"
+            "Contact[ \t]+Person\\|Kontoinhaber\\(?:in\\)?\\|"
+            "Karteninhaber\\(?:in\\)?\\|Vollständiger[ \t]+Name\\)"
+            "[ \t]*:[ \t]*"
+            "\\(\\(?:\\(?:Herrn?\\|Frau\\|Mr\\.\\|Mrs\\.\\|Ms\\.\\|Dr\\.\\)[ \t]+\\)?"
+            name-word "[ \t]+" name-word "\\(?:[ \t]+" name-word "\\)\\{0,2\\}\\)")
+           :case-fold nil
+           :match-group 1
+           :validator 'ellama-tools-dlp--person-name-valid-p
+           :severity 'medium)))
+  "Built-in opt-in regex rules for structured PII.")
+
 (defconst ellama-tools-dlp--default-irreversible-regex-rules
   (list
    (list :id "ir-sql-drop-database"
@@ -431,18 +831,23 @@
          :action 'block)
    ;; `read_file', `lines_range', `grep', and `grep_in_file' output can
    ;; legitimately contain instruction-like text (skills/templates).  Keep
-   ;; them aligned on `warn' by default.
+   ;; prompt-injection hits aligned on `warn' by default while allowing
+   ;; secret/PII redaction to follow the output default action.
    (list :tool "read_file"
          :direction 'output
+         :when-prompt-injection t
          :action 'warn)
    (list :tool "lines_range"
          :direction 'output
+         :when-prompt-injection t
          :action 'warn)
    (list :tool "grep"
          :direction 'output
+         :when-prompt-injection t
          :action 'warn)
    (list :tool "grep_in_file"
          :direction 'output
+         :when-prompt-injection t
          :action 'warn))
   "Built-in policy overrides always applied by DLP.")
 
@@ -572,8 +977,34 @@ Each element is a plist with keys:
   :type 'boolean
   :group 'ellama-tools-dlp)
 
+(defcustom ellama-tools-dlp-prompt-fail-open nil
+  "Allow outbound prompt passthrough when DLP prompt scanning fails internally."
+  :type 'boolean
+  :group 'ellama-tools-dlp)
+
 (defcustom ellama-tools-dlp-scan-env-exact-secrets t
   "Enable exact-secret scanning based on environment variables."
+  :type 'boolean
+  :group 'ellama-tools-dlp)
+
+(defcustom ellama-tools-dlp-scan-file-secrets t
+  "Enable built-in detection for file and embedded secrets.
+Covers private keys, cloud and API tokens, JWTs, bearer tokens, and URI
+credentials."
+  :type 'boolean
+  :group 'ellama-tools-dlp)
+
+(defcustom ellama-tools-dlp-scan-pii nil
+  "Enable built-in opt-in detection for structured PII.
+Covers email addresses, Luhn-validated credit card numbers, MOD-97-validated
+IBANs, international phone numbers, and US SSNs."
+  :type 'boolean
+  :group 'ellama-tools-dlp)
+
+(defcustom ellama-tools-dlp-scan-prompts nil
+  "Enable opt-in DLP scanning of outbound prompts and attached context.
+When non-nil, `ellama-stream' scans the prompt and `ellama-context' before
+adding them to the session or sending them to a provider."
   :type 'boolean
   :group 'ellama-tools-dlp)
 
@@ -667,6 +1098,26 @@ Replace `RULE_ID' with the detector rule identifier when redacting."
 `block' blocks output immediately."
   :type '(choice (const :tag "Allow" allow)
                  (const :tag "Confirm" confirm)
+                 (const :tag "Block" block))
+  :group 'ellama-tools-dlp)
+
+(defcustom ellama-tools-dlp-prompt-default-action 'redact
+  "Set default enforcement action for outbound prompt findings in enforce mode."
+  :type '(choice (const :tag "Allow" allow)
+                 (const :tag "Warn" warn)
+                 (const :tag "Block" block)
+                 (const :tag "Redact" redact))
+  :group 'ellama-tools-dlp)
+
+(defcustom ellama-tools-dlp-prompt-warn-behavior 'confirm
+  "Control how outbound prompt `warn' verdicts are handled.
+`allow' passes the prompt through.
+`confirm' asks interactively to allow, redact, or block.
+`redact' redacts detected spans before sending.
+`block' blocks sending immediately."
+  :type '(choice (const :tag "Allow" allow)
+                 (const :tag "Confirm" confirm)
+                 (const :tag "Redact" redact)
                  (const :tag "Block" block))
   :group 'ellama-tools-dlp)
 
@@ -805,8 +1256,8 @@ or a plist with `:score' and/or `:reject'."
   "Signal an error when CONTEXT is not a valid scan context plist."
   (unless (listp context)
     (error "DLP scan context must be a plist"))
-  (unless (memq (plist-get context :direction) '(input output))
-    (error "DLP scan context :direction must be `input' or `output'"))
+  (unless (memq (plist-get context :direction) '(input output prompt))
+    (error "DLP scan context :direction must be `input', `output', or `prompt'"))
   (unless (stringp (plist-get context :tool-name))
     (error "DLP scan context :tool-name must be a string"))
   (when (and (ellama-tools-dlp--plist-key-present-p context :arg-name)
@@ -853,7 +1304,7 @@ or a plist with `:score' and/or `:reject'."
     (&key direction tool-name arg-name payload-length truncated
           tool-origin server-id tool-identity recoverable-input)
   "Build a DLP scan context plist.
-DIRECTION must contain `input'/'output'.
+DIRECTION must contain `input', `output', or `prompt'.
 TOOL-NAME is a tool name.
 ARG-NAME is a name of an argument.
 PAYLOAD-LENGTH is a length of a payload.
@@ -1509,9 +1960,18 @@ ENV-NAME is optional environment variable name."
   (when (and (plist-member rule :directions)
              (not (and (listp (plist-get rule :directions))
                        (cl-every (lambda (direction)
-                                   (memq direction '(input output)))
+                                   (memq direction '(input output prompt)))
                                  (plist-get rule :directions)))))
-    (error "DLP regex rule :directions must contain `input'/'output'"))
+    (error "DLP regex rule :directions must contain `input', `output', or `prompt'"))
+  (when (and (plist-member rule :validator)
+             (not (or (null (plist-get rule :validator))
+                      (functionp (plist-get rule :validator)))))
+    (error "DLP regex rule :validator must be nil or a function"))
+  (when (and (plist-member rule :match-group)
+             (not (or (null (plist-get rule :match-group))
+                      (ellama-tools-dlp--nonnegative-integer-p
+                       (plist-get rule :match-group)))))
+    (error "DLP regex rule :match-group must be nil or a non-negative integer"))
   (when (and (plist-member rule :tools)
              (not (ellama-tools-dlp--string-list-like-p
                    (plist-get rule :tools))))
@@ -1635,26 +2095,39 @@ Include scoping fields because cached entries store the normalized rule plist."
             (confidence (plist-get rule* :confidence))
             (requires-typed-confirm
              (plist-get rule* :requires-typed-confirm))
+            (validator (plist-get rule* :validator))
+            (match-group (or (plist-get rule* :match-group) 0))
             (pos 0)
             (findings nil))
         (condition-case err
             (save-match-data
               (while (and (<= pos (length text))
                           (string-match pattern text pos))
-                (let ((start (match-beginning 0))
-                      (end (match-end 0)))
-                  (push (ellama-tools-dlp--make-finding
-                         :rule-id rule-id
-                         :detector 'regex
-                         :severity severity
-                         :risk-class risk-class
-                         :confidence confidence
-                         :requires-typed-confirm requires-typed-confirm
-                         :match-start start
-                         :match-end end)
-                        findings)
+                (let ((full-start (match-beginning 0))
+                      (full-end (match-end 0))
+                      (start (match-beginning match-group))
+                      (end (match-end match-group)))
+                  (when (and (integerp start)
+                             (integerp end)
+                             (or (null validator)
+                                 (save-match-data
+                                   (funcall validator
+                                            (substring text start end)
+                                            text start end))))
+                    (push (ellama-tools-dlp--make-finding
+                           :rule-id rule-id
+                           :detector 'regex
+                           :severity severity
+                           :risk-class risk-class
+                           :confidence confidence
+                           :requires-typed-confirm requires-typed-confirm
+                           :match-start start
+                           :match-end end)
+                          findings))
                   ;; Avoid infinite loops on zero-length matches.
-                  (setq pos (if (= start end) (1+ end) end)))))
+                  (setq pos (if (= full-start full-end)
+                                (1+ full-end)
+                              full-end)))))
           (error
            (ellama-tools-dlp--log-regex-error
             context
@@ -1832,6 +2305,10 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
   (let ((selected-rules (or rules
                             (append
                              ellama-tools-dlp--default-regex-rules
+                             (when ellama-tools-dlp-scan-file-secrets
+                               ellama-tools-dlp--default-file-secret-rules)
+                             (when ellama-tools-dlp-scan-pii
+                               ellama-tools-dlp--default-pii-rules)
                              (when (ellama-tools-dlp--irreversible-scan-p context)
                                (if ignored-builtins
                                    (seq-remove
@@ -2284,6 +2761,7 @@ Match exact arg names and nested path prefixes like `arg.', `arg[0]'."
   (pcase direction
     ('input ellama-tools-dlp-input-default-action)
     ('output ellama-tools-dlp-output-default-action)
+    ('prompt ellama-tools-dlp-prompt-default-action)
     (_ 'allow)))
 
 (defun ellama-tools-dlp--policy-exception-p (context)
@@ -2293,11 +2771,14 @@ Match exact arg names and nested path prefixes like `arg.', `arg[0]'."
                   (ellama-tools-dlp--policy-override-match-p override context)))
            (ellama-tools-dlp--effective-policy-overrides)))
 
-(defun ellama-tools-dlp--policy-override-action (context)
-  "Return last matching override action for CONTEXT, or nil."
-  (let (result)
+(defun ellama-tools-dlp--policy-override-action (context &optional findings)
+  "Return last matching override action for CONTEXT and FINDINGS, or nil."
+  (let ((has-pi (ellama-tools-dlp--has-prompt-injection-findings-p findings))
+        result)
     (dolist (override (ellama-tools-dlp--effective-policy-overrides))
       (when (and (ellama-tools-dlp--policy-override-match-p override context)
+                 (or (not (plist-get override :when-prompt-injection))
+                     has-pi)
                  (memq (plist-get override :action)
                        '(allow warn warn-strong block redact)))
         (setq result (plist-get override :action))))
@@ -2684,7 +3165,8 @@ TTL is in seconds.  When nil, use
 (defun ellama-tools-dlp--policy-decision (context findings)
   "Return configured policy decision plist for CONTEXT and FINDINGS."
   (ellama-tools-dlp--validate-scan-context context)
-  (let* ((override-action (ellama-tools-dlp--policy-override-action context))
+  (let* ((override-action
+          (ellama-tools-dlp--policy-override-action context findings))
          (direction (plist-get context :direction))
          (has-irreversible
           (and ellama-tools-irreversible-enabled
@@ -2933,7 +3415,8 @@ BYPASS-ID and BYPASS-EXPIRES-AT annotate bypass-originated decisions."
                    :policy-source policy-source
                    :decision-id decision-id))
                  ('redact
-                  (if (or (not (eq (plist-get context :direction) 'output))
+                  (if (or (not (memq (plist-get context :direction)
+                                     '(output prompt)))
                           (plist-get context :truncated))
                       (ellama-tools-dlp--make-verdict
                        :action 'block
@@ -3509,9 +3992,10 @@ Return plist with keys `:context', `:findings', and `:verdict'."
       (error
        (ellama-tools-dlp--log-scan-error context 'internal-error)
        (let* ((direction (plist-get context :direction))
-              (fail-open (if (eq direction 'input)
-                             ellama-tools-dlp-input-fail-open
-                           ellama-tools-dlp-output-fail-open))
+              (fail-open (pcase direction
+                           ('input ellama-tools-dlp-input-fail-open)
+                           ('prompt ellama-tools-dlp-prompt-fail-open)
+                           (_ ellama-tools-dlp-output-fail-open)))
               (action (if fail-open 'allow 'block))
               (message (unless fail-open
                          (format "DLP blocked %s due to internal error"
@@ -3668,6 +4152,116 @@ When COUNT is non-nil, summarize only the newest COUNT incidents."
         value))))
   (with-output-to-temp-buffer "*Ellama DLP Incident Stats*"
     (princ (ellama-tools-dlp-incident-stats-report count))))
+
+(defun ellama-tools-dlp--prompt-redact-or-block (scan fallback-message)
+  "Return redacted text from SCAN or signal `user-error' with FALLBACK-MESSAGE."
+  (let* ((verdict (plist-get scan :verdict))
+         (findings (plist-get scan :findings))
+         (ctx (plist-get scan :context))
+         (redacted (plist-get verdict :redacted-text)))
+    (cond
+     ((stringp redacted)
+      (when (plist-get verdict :message)
+        (message "%s" (plist-get verdict :message)))
+      redacted)
+     ((and findings (not (plist-get ctx :truncated)))
+      (condition-case nil
+          (let ((text (ellama-tools-dlp--apply-redaction
+                       (plist-get scan :prepared-text)
+                       findings)))
+            (when (plist-get verdict :message)
+              (message "%s" (plist-get verdict :message)))
+            text)
+        (error
+         (user-error "%s" fallback-message))))
+     (t
+      (user-error "%s" fallback-message)))))
+
+(defun ellama-tools-dlp--prompt-warn-choice (message)
+  "Ask how to handle an outbound prompt DLP warning described by MESSAGE.
+Return one of symbols `allow', `redact', or `block'."
+  (if noninteractive
+      'redact
+    (pcase (read-char-choice
+            (format "%s. Outbound prompt: (a)llow, (r)edact, (b)lock: "
+                    (or message "DLP warning"))
+            '(?a ?r ?b))
+      (?a 'allow)
+      (?r 'redact)
+      (_ 'block))))
+
+;;;###autoload
+(defun ellama-tools-dlp-scan-prompt (text &optional source)
+  "Scan outbound prompt TEXT from SOURCE when prompt DLP is enabled.
+Return TEXT (possibly redacted) or signal `user-error' when blocked."
+  (if (or (not ellama-tools-dlp-enabled)
+          (not ellama-tools-dlp-scan-prompts)
+          (not (stringp text)))
+      text
+    (let* ((source-name (or source "prompt-context"))
+           (context (ellama-tools-dlp--make-scan-context
+                     :direction 'prompt
+                     :tool-name source-name
+                     :payload-length (string-bytes text)
+                     :truncated nil))
+           (scan (ellama-tools-dlp--scan-text text context))
+           (verdict (plist-get scan :verdict))
+           (action (plist-get verdict :action))
+           (msg (or (plist-get verdict :message)
+                    (format "DLP blocked outbound %s" source-name))))
+      (pcase action
+        ('allow
+         text)
+        ('redact
+         (when (plist-get verdict :message)
+           (message "%s" (plist-get verdict :message)))
+         (or (plist-get verdict :redacted-text)
+             (user-error "%s" msg)))
+        ('block
+         (user-error "%s" msg))
+        ((or 'warn 'warn-strong)
+         (pcase ellama-tools-dlp-prompt-warn-behavior
+           ('allow
+            text)
+           ('block
+            (user-error "%s" msg))
+           ('redact
+            (let* ((prepared (ellama-tools-dlp--prepare-payload text context))
+                   (scan-with-text
+                    (plist-put (copy-sequence scan)
+                               :prepared-text (plist-get prepared :text))))
+              (ellama-tools-dlp--prompt-redact-or-block scan-with-text msg)))
+           (_
+            (pcase (ellama-tools-dlp--prompt-warn-choice msg)
+              ('allow text)
+              ('redact
+               (let* ((prepared (ellama-tools-dlp--prepare-payload text context))
+                      (scan-with-text
+                       (plist-put (copy-sequence scan)
+                                  :prepared-text (plist-get prepared :text))))
+                 (ellama-tools-dlp--prompt-redact-or-block scan-with-text msg)))
+              (_
+               (user-error "%s" msg))))))
+        (_
+         text)))))
+
+;;;###autoload
+(defun ellama-tools-dlp-enable-privacy-profile ()
+  "Enable strict DLP settings for cloud or privacy-sensitive sessions.
+Turns on enforcement mode, file-secret and PII detection, outbound prompt
+scanning, fail-closed handling, and redaction defaults."
+  (interactive)
+  (setopt ellama-tools-dlp-enabled t
+          ellama-tools-dlp-mode 'enforce
+          ellama-tools-dlp-scan-env-exact-secrets t
+          ellama-tools-dlp-scan-file-secrets t
+          ellama-tools-dlp-scan-pii t
+          ellama-tools-dlp-scan-prompts t
+          ellama-tools-dlp-output-default-action 'redact
+          ellama-tools-dlp-prompt-default-action 'redact
+          ellama-tools-dlp-input-fail-open nil
+          ellama-tools-dlp-output-fail-open nil
+          ellama-tools-dlp-prompt-fail-open nil))
 
 (provide 'ellama-tools-dlp)
 ;;; ellama-tools-dlp.el ends here
