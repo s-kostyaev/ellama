@@ -2200,8 +2200,8 @@ Set this only for local CLI tools whose effects you know and trust."
   "Environment variable names rejected in simple shell command contracts.")
 
 (defun ellama-tools--shell-split-literal-words (text)
-  "Split TEXT into literal shell words when it contains no active shell syntax.
-Return a list of decoded strings, or nil when TEXT contains unsupported
+  "Split TEXT into literal shell words without active shell syntax.
+Return a list of decoded strings, or nil when TEXT has unsupported
 metacharacters, expansions, or unterminated quotes."
   (when (and (stringp text)
              (not (string-match-p "[\r\n\0]" text)))
@@ -2295,7 +2295,7 @@ command without active shell syntax, or nil otherwise."
             (list :dir dir :words words)))))))
 
 (defun ellama-tools--shell-subcommand-match-p (args allowed-subcommands)
-  "Return non-nil when ARGS starts with one of ALLOWED-SUBCOMMANDS."
+  "Return non-nil when ARGS begin with one of ALLOWED-SUBCOMMANDS."
   (cl-some
    (lambda (prefix)
      (let ((tokens (if (stringp prefix) (list prefix) prefix)))
@@ -2356,7 +2356,7 @@ read-only filter, or nil when COMMAND contains unsupported pipe syntax."
        (t nil)))))
 
 (defun ellama-tools--trusted-local-cli-summary ()
-  "Return vector of user-configured local CLI contracts for decision checks."
+  "Return vector of user-configured local CLI contracts for decision evaluation."
   (when ellama-tools-irreversible-shell-command-effects
     (let ((entries
            (delq nil
@@ -7489,7 +7489,7 @@ Prefer the runtime session uid, falling back to the display session id."
        (t nil)))))
 
 (defun ellama-tools--format-subagent-result (session result)
-  "Format sub-agent RESULT with SESSION uid metadata for follow-up calls."
+  "Format sub-agent RESULT with SESSION uid metadata for follow-up requests."
   (let* ((session-id (ellama-tools--subagent-session-id session))
          (text (cond
                 ((stringp result) result)
@@ -7515,19 +7515,20 @@ Prefer the runtime session uid, falling back to the display session id."
 (defun ellama-tools--make-report-result-tool (callback session)
   "Make report_result tool dynamically for SESSION.
 CALLBACK will be used to report result asynchronously."
-  `(:function
-    (lambda (result)
-      (let* ((extra (ellama-session-extra ,session))
-             (done (plist-get extra :task-completed)))
-        (unless done
-          (ellama-tools--set-session-extra
-           ,session
-           (plist-put (copy-sequence extra) :task-completed t))
-          (funcall ,callback result)))
-      "Result received. Task completed.")
-    :name "report_result"
-    :description "Report final result and terminate the current task."
-    :args ((:name "result" :type string))))
+  (list
+   :function
+   (lambda (result)
+     (let* ((extra (ellama-session-extra session))
+            (done (plist-get extra :task-completed)))
+       (unless done
+         (ellama-tools--set-session-extra
+          session
+          (plist-put (copy-sequence extra) :task-completed t))
+         (funcall callback result)))
+     "Result received. Task completed.")
+   :name "report_result"
+   :description "Report final result and terminate the current task."
+   :args '((:name "result" :type string))))
 
 (defun ellama-tools--subagent-loop-state ()
   "Return a fresh sub-agent tool loop state plist."
