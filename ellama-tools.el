@@ -1007,6 +1007,7 @@ OUTPUT-CONTEXT may include source metadata under `:source-info'."
           (when (fboundp 'ellama-tools-dlp--record-incident)
             (ellama-tools-dlp--record-incident
              (list :type 'output-budget-truncation
+                   :timestamp (format-time-string "%FT%T%z")
                    :tool-name tool-name
                    :action 'truncate
                    :line-count (plist-get truncation :total-lines)
@@ -2302,11 +2303,95 @@ command without active shell syntax, or nil otherwise."
             (cl-every #'equal tokens (seq-take args (length tokens))))))
    allowed-subcommands))
 
+(defun ellama-tools--shell-readonly-filter-stage-p (stage)
+  "Return non-nil when pipeline STAGE is a pure read-only stdout filter."
+  (when-let* ((words (ellama-tools--shell-split-literal-words
+                      (string-trim stage)))
+              (prog (car words))
+              (args (cdr words)))
+    (pcase prog
+      ("cat" (null args))
+      ((or "head" "tail")
+       (let ((ok t)
+             (rest args))
+         (while (and ok rest)
+           (let ((arg (car rest)))
+             (cond
+              ((string-match-p "\\`-[0-9]+\\'" arg)
+               (setq rest (cdr rest)))
+              ((member arg '("-n" "-c"))
+               (if (and (cadr rest)
+                        (string-match-p "\\`[+-]?[0-9]+\\'" (cadr rest)))
+                   (setq rest (cddr rest))
+                 (setq ok nil)))
+              ((string-match-p "\\`-[nc][+-]?[0-9]+\\'" arg)
+               (setq rest (cdr rest)))
+              (t (setq ok nil)))))
+         ok))
+      ("wc"
+       (cl-every (lambda (arg)
+                   (string-match-p "\\`-[lwcLm]+\\'" arg))
+                 args))
+      (_ nil))))
+
+(defun ellama-tools--shell-strip-readonly-tail (command)
+  "Strip optional `2>&1' and pure read-only stdout filter pipes from COMMAND.
+Return the leading command string when every trailing pipe stage is a pure
+read-only filter, or nil when COMMAND contains unsupported pipe syntax."
+  (when (and (stringp command)
+             (not (string-match-p "[\r\n\0]" command)))
+    (let* ((trimmed (string-trim command))
+           (stages (ellama-tools--shell-pipeline-stages trimmed)))
+      (cond
+       ((null stages)
+        (if (string-match "\\`\\(.*?\\)[ \t]+2>&1\\'" trimmed)
+            (string-trim (match-string 1 trimmed))
+          trimmed))
+       ((cl-every #'ellama-tools--shell-readonly-filter-stage-p (cdr stages))
+        (let ((first (string-trim (car stages))))
+          (if (string-match "\\`\\(.*?\\)[ \t]+2>&1\\'" first)
+              (string-trim (match-string 1 first))
+            first)))
+       (t nil)))))
+
+(defun ellama-tools--trusted-local-cli-summary ()
+  "Return vector of user-configured local CLI contracts for decision checks."
+  (when ellama-tools-irreversible-shell-command-effects
+    (let ((entries
+           (delq nil
+                 (mapcar
+                  (lambda (entry)
+                    (let* ((program (car entry))
+                           (spec (cdr entry))
+                           (effect (if (symbolp spec)
+                                       spec
+                                     (plist-get spec :effect)))
+                           (subcommands (and (listp spec)
+                                             (plist-get spec :subcommands))))
+                      (when (and (stringp program)
+                                 (not (string-empty-p program))
+                                 (eq effect 'local-reversible))
+                        (append
+                         (list :program program
+                               :effect (symbol-name effect))
+                         (when subcommands
+                           (list :subcommands
+                                 (vconcat
+                                  (mapcar (lambda (sc)
+                                            (if (stringp sc)
+                                                (vector sc)
+                                              (vconcat sc)))
+                                          subcommands))))))))
+                  ellama-tools-irreversible-shell-command-effects))))
+      (when entries
+        (vconcat entries)))))
+
 (defun ellama-tools--registered-shell-command-effect (command)
   "Return `safe' when COMMAND matches registered local CLI effect contracts.
 Contracts are configured in `ellama-tools-irreversible-shell-command-effects'."
   (when ellama-tools-irreversible-shell-command-effects
-    (when-let* ((parsed (ellama-tools--shell-parse-simple-command command))
+    (when-let* ((base-cmd (ellama-tools--shell-strip-readonly-tail command))
+                (parsed (ellama-tools--shell-parse-simple-command base-cmd))
                 (words (plist-get parsed :words))
                 (program (car words))
                 (args (cdr words))
@@ -2626,6 +2711,9 @@ Return plist with keys `:action' and optional `:message'."
                                            (when command
                                              (lambda ()
                                                (ellama-tools--shell-script-observation command))))
+                        context (plist-put context :trusted-local-cli
+                                           (when (or command (equal tool-name "task"))
+                                             (ellama-tools--trusted-local-cli-summary)))
                         context (plist-put context :truncated truncated)
                         context (plist-put context :sensitive-key sensitive-key))
                   (ellama-tools-dlp--irreversible-call-verdict
@@ -3417,18 +3505,31 @@ EARLIER-OUTPUTS names files a preceding stage may create."
       (secure-hash 'sha256 text))))
 
 (defun ellama-tools--canonical-tmp-path (file)
-  "Resolve leading `/tmp' symlink alias on FILE when `/tmp' is a symlink."
-  (let* ((tmp-alias "/tmp/")
-         (tmp-true (and (file-exists-p "/tmp")
-                        (file-name-as-directory (file-truename "/tmp")))))
-    (cond
-     ((or (not tmp-true) (equal tmp-alias tmp-true))
-      file)
-     ((equal file "/tmp")
-      (directory-file-name tmp-true))
-     ((string-prefix-p tmp-alias file)
-      (concat tmp-true (substring file (length tmp-alias))))
-     (t file))))
+  "Resolve leading system temporary symlink aliases on FILE.
+On macOS `/tmp' and `/var' (including variable `temporary-file-directory') are
+system symlinks to `/private/tmp' and `/private/var'."
+  (let ((result file)
+        (prefixes (delete-dups
+                   (delq nil
+                         (list "/tmp"
+                               "/var"
+                               (and (stringp temporary-file-directory)
+                                    (directory-file-name
+                                     temporary-file-directory)))))))
+    (catch 'done
+      (dolist (prefix prefixes)
+        (when (file-exists-p prefix)
+          (let* ((alias (file-name-as-directory prefix))
+                 (true (file-name-as-directory (file-truename prefix))))
+            (when (not (equal alias true))
+              (cond
+               ((equal file (directory-file-name alias))
+                (setq result (directory-file-name true))
+                (throw 'done result))
+               ((string-prefix-p alias file)
+                (setq result (concat true (substring file (length alias))))
+                (throw 'done result))))))))
+    result))
 
 (defun ellama-tools--local-write-path (path)
   "Return a canonical local PATH eligible for overwrite bookkeeping."
@@ -3797,6 +3898,15 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
       "\nUse trash_files for this local file so it can be recovered from the trash.")
      ((or (plist-get metadata :file-editor) (plist-get decision :overwrite-risk))
       ellama-tools--overwrite-retry-hint)
+     ((seq-some (lambda (finding)
+                  (equal (plist-get finding :rule-id) "ir-shell-git-push"))
+                (plist-get decision :findings))
+      "\nGit push is blocked by policy.  Do not try to wrap or bypass it; leave the local commits in place and ask the user to push manually.")
+     ((seq-some (lambda (finding)
+                  (member (plist-get finding :rule-id)
+                          '("ir-shell-rm-rf" "ir-shell-rm-rf-root" "ir-shell-rm-direct")))
+                (plist-get decision :findings))
+      "\nRecursive or direct shell deletion is blocked by policy.  Use `trash_files` for recoverable local deletions, or stop and ask the user.")
      ((seq-some (lambda (finding)
                   (equal (plist-get finding :rule-id) "ir-decision-model"))
                 (plist-get decision :findings))
@@ -5434,7 +5544,7 @@ buffer contents, matching their historical behavior."
         (buffer-string))
     (if (file-exists-p file-name)
         (with-temp-buffer
-          (insert-file-contents-literally file-name)
+          (insert-file-contents file-name)
           (buffer-string))
       "")))
 
@@ -5819,7 +5929,10 @@ TIMEOUT is the optional command timeout in seconds."
       (insert content)
       (let ((source (current-buffer)))
         (with-current-buffer buffer
-          (let ((coding-system-for-write 'raw-text)
+          (let ((coding-system-for-write
+                 (if (multibyte-string-p content)
+                     (or buffer-file-coding-system 'utf-8-unix)
+                   'raw-text))
                 (buffer-undo-list t)
                 (inhibit-read-only t))
             (save-restriction
@@ -5829,9 +5942,16 @@ TIMEOUT is the optional command timeout in seconds."
                 (funcall (symbol-function 'replace-buffer-contents) source)))
             (save-buffer)
             (when origin
-              (ellama-tools--record-session-write
-               ellama-tools--write-session origin
-               (secure-hash 'sha256 (encode-coding-string content 'raw-text))))
+              (let* ((saved-text (save-restriction (widen) (buffer-string)))
+                     (saved-coding (or last-coding-system-used
+                                       buffer-file-coding-system
+                                       'utf-8-unix))
+                     (saved-bytes (if (multibyte-string-p saved-text)
+                                      (encode-coding-string saved-text saved-coding)
+                                    saved-text)))
+                (ellama-tools--record-session-write
+                 ellama-tools--write-session origin
+                 (secure-hash 'sha256 saved-bytes))))
             ;; Revert the buffer silently to avoid user prompts when
             ;; Emacs detects that the visited file has changed on disk.
             (revert-buffer t t t)))))))
@@ -5843,7 +5963,7 @@ Replace OLDCONTENT with NEWCONTENT."
          (or (ellama-tools--tool-check-file-access file-name 'read)
              (ellama-tools--tool-check-file-access file-name 'write)
              (let ((content (with-temp-buffer
-                              (insert-file-contents-literally file-name)
+                              (insert-file-contents file-name)
                               (buffer-string))))
                (if (not (string-match (regexp-quote oldcontent) content))
                    (ellama-tools--edit-file-old-content-not-found-message

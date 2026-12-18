@@ -7530,6 +7530,16 @@ END_ELLAMA_AGENT_STATE"))
     (should (eq (ellama-tools--registered-shell-command-effect
                  "cd /tmp && sandwalk plan set-objective --title \"Обоснование\"")
                 'safe))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "sandwalk apply --file /tmp/current.json 2>&1 | head -c 600")
+                'safe))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "sandwalk status | tail -n 20 | wc -l")
+                'safe))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk status | head /etc/passwd"))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk status | tee /tmp/out"))
     (should-not (ellama-tools--registered-shell-command-effect
                  "sandwalk step delete --slug jobcenter"))
     (should-not (ellama-tools--registered-shell-command-effect
@@ -7612,10 +7622,91 @@ END_ELLAMA_AGENT_STATE"))
                '(:action block :irreversible t
                          :findings ((:rule-id "ir-decision-model")))
                '(:shell-command t)
-               '("sandwalk step claim"))))
+               '("sandwalk step claim")))
+        (push-hint (ellama-tools--dlp-refusal-hint
+                    '(:action block :irreversible t
+                              :findings ((:rule-id "ir-shell-git-push")))
+                    '(:shell-command t)
+                    '("git push")))
+        (rm-hint (ellama-tools--dlp-refusal-hint
+                  '(:action block :irreversible t
+                            :findings ((:rule-id "ir-shell-rm-rf")))
+                  '(:shell-command t)
+                  '("cd /tmp && rm -rf foo"))))
     (should (stringp hint))
     (should (string-match-p "Do not wrap, split, obfuscate" hint))
-    (should (string-match-p "report the blocker to the user" hint))))
+    (should (string-match-p "report the blocker to the user" hint))
+    (should (stringp push-hint))
+    (should (string-match-p "Git push is blocked" push-hint))
+    (should (stringp rm-hint))
+    (should (string-match-p "trash_files" rm-hint))))
+
+(ert-deftest test-ellama-tools-write-and-edit-utf8-with-final-newline-records-session-write ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-utf8-write-" t))
+         (file (expand-file-name "doc.md" dir))
+         (session (make-ellama-session :id "utf8-sess"))
+         (ellama-tools--current-session session)
+         (ellama-tools-allow-all t)
+         (ellama-tools-read-before-write-enabled nil)
+         (require-final-newline t))
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama-tools--tool-check-file-access)
+                   (lambda (_path _op) nil)))
+          (let ((write-res (ellama-test--wait-tool-result
+                            #'ellama-tools-write-file-tool
+                            file
+                            "# Английский: обоснованиеneeds")))
+            (should (string-match-p "Wrote" write-res)))
+          (should (ellama-tools--session-write-entry
+                   session (ellama-tools--local-write-path file)))
+          (let ((edit-res (ellama-test--wait-tool-result
+                           #'ellama-tools-edit-file-tool
+                           file
+                           "# Английский: обоснованиеneeds"
+                           "# Английский: обоснование необходимости")))
+            (should (string-match-p "Edited" edit-res)))
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (string-match-p
+                     "# Английский: обоснование необходимости"
+                     (buffer-string))))
+          (should (ellama-tools--session-write-entry
+                   session (ellama-tools--local-write-path file))))
+      (when-let* ((buf (get-file-buffer file)))
+        (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest test-ellama-tools-trusted-local-cli-passed-to-decision-criteria ()
+  (ellama-test--ensure-local-ellama-tools)
+  (require 'ellama-tools-structured-decision)
+  (let* ((ellama-tools-irreversible-shell-command-effects
+          '(("sandwalk" . local-reversible)))
+         (summary (ellama-tools--trusted-local-cli-summary))
+         (state (json-serialize
+                 (list :tool "shell_command"
+                       :tool_identity "shell_command"
+                       :arguments (vector (list :name "cmd"
+                                                :value "sandwalk apply --file a.json"))
+                       :trusted_local_cli summary)))
+         (question (make-llm-question-bool
+                    :instructions "base"
+                    :true-description "pos"
+                    :false-description "neg"))
+         (criteria (ellama-tools-structured-decision--criteria question state)))
+    (should (vectorp summary))
+    (should (= (length summary) 1))
+    (should (string-match-p "trusted_local_cli lists local CLI tools"
+                            (car criteria)))))
+
+(ert-deftest test-ellama-tools-dlp-sanitize-incident-preserves-truncate-symbol ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((sanitized (ellama-tools-dlp--sanitize-incident-value
+                    (list :type 'output-budget-truncation
+                          :action 'truncate
+                          :cb (lambda () nil)))))
+    (should (eq (plist-get sanitized :action) 'truncate))
+    (should (eq (plist-get sanitized :cb) 'function))))
 
 (provide 'test-ellama-tools)
 

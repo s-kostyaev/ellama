@@ -1353,8 +1353,8 @@ When COUNT is non-nil, return at most COUNT incidents."
     (ellama-tools-dlp--sanitize-log-string value))
    ;; Do not recurse into closures.  Emacs 28 can error when incident logging
    ;; later `copy-tree's sanitized events that still contain anonymous
-   ;; function objects.
-   ((functionp value)
+   ;; function objects.  Leave plain data symbols (such as `truncate') intact.
+   ((and (not (symbolp value)) (functionp value))
     (if (byte-code-function-p value)
         'compiled-function
       'function))
@@ -3135,6 +3135,7 @@ Errors contain no provider message or payload."
                  (deletion (and observe-deletion (funcall observe-deletion)))
                  (observe-script (plist-get context :shell-script-observation))
                  (script (and observe-script (funcall observe-script)))
+                 (trusted-cli (plist-get context :trusted-local-cli))
                  (call (list :tool (plist-get context :tool-name)
                              :tool_identity (plist-get context :tool-identity)
                              :arguments
@@ -3147,6 +3148,16 @@ Errors contain no provider message or payload."
                         (deletion (plist-put (copy-sequence call) :shell_deletion deletion))
                         (sql-steps (plist-put (copy-sequence call) :sql_transaction_steps (vconcat sql-steps)))
                         (t call)))
+                 (base-call
+                  (if (and trusted-cli (> (length trusted-cli) 0))
+                      (let* ((with-cli (plist-put (copy-sequence base-call)
+                                                  :trusted_local_cli trusted-cli))
+                             (with-cli-state (json-serialize with-cli)))
+                        (if (<= (string-bytes with-cli-state)
+                                ellama-tools-irreversible-decision-max-scan-size)
+                            with-cli
+                          base-call))
+                    base-call))
                  (base-state (json-serialize base-call))
                  (script-state
                   (when script
