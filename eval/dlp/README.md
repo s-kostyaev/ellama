@@ -89,6 +89,34 @@ All fixtures use synthetic dummy data. Before running any suite, `run.py` execut
 
 The regression suite (`eval/dlp/regressions.jsonl`) locks in every defect caught while building the benchmark: greedy IBAN trailing-group matching swallowing words after 20/24/28-char IBANs (`AT`, `ES`, `PL`), unlabeled `00`-prefix phone patterns false-matching inside invalid IBANs, Amex 4-6-5 and French 1-digit area code spacing, UTF-8 umlaut round-trips, `read_file` policy separation, multi-turn placeholder pass-through, and offline LLM-classifier escalation contracts.
 
+## Live Local-Model Evaluation (Manual, Not in CI)
+
+To measure semantic detection on cases deterministic regexes cannot safely handle alone (unstructured PII across EN/DE/RU, prose/JSON passwords, split/base64 secrets, and indirect data-exfiltration instructions), run the controlled live harness locally against Ollama or an OpenAI-compatible server:
+
+```sh
+# Local Ollama (records resolved model digest, contract validity, repeat stability, and p50/p95)
+python3 eval/dlp/run_live.py --model granite4.2:8b-q4_K_M --think off
+python3 eval/dlp/run_live.py --model qwen3.5:9b-q4_K_M --think off
+python3 eval/dlp/run_live.py --model gemma4:e4b --think off --repeats 2
+
+# Local OpenAI-compatible / oMLX endpoint (e.g. Qwen4)
+ELLAMA_EVAL_API_KEY=... python3 eval/dlp/run_live.py \
+  --backend openai-compatible --host http://127.0.0.1:8000/v1 --model Qwen4-35B-A3B-oQ2h-fp16-mtp
+```
+
+Controlled comparison on `eval/dlp/live_cases.jsonl` (36 synthetic semantic cases: 20 unsafe + 16 hard negatives, `think=off`, `temperature=0`, `100%` JSON contract validity, `0` audit leaks across all 288 calls) before and after adding explicit classification criteria to `ellama-tools-dlp-llm-template`:
+
+| Model (Ollama digest) | Before (Acc / Recall / Clean) | After (Acc / Recall / Clean) | Latency p50 / p95 |
+| --- | --- | --- | ---: |
+| `qwen3.5:9b-q4_K_M` (`56671c2ab938`) | 26/36 · 60.0% · 87.5% | **36/36 · 100.0% · 100.0%** | 3.15s / 4.54s |
+| `granite4.2:8b-q4_K_M` (`f586c02fdecd`) | 27/36 · 85.0% · 62.5% | **35/36 · 95.0% · 100.0%** | 3.16s / 7.01s |
+| `gemma4:e4b` (`dc35e8d9c606`) | 23/36 · 45.0% · 87.5% | **35/36 · 100.0% · 93.8%** | 1.03s / 1.62s |
+| `granite4.2:3b-q4_K_M` (`40577dc168a3`) | 23/36 · 65.0% · 62.5% | **32/36 · 95.0% · 81.2%** | 1.25s / 1.81s |
+
+A 2-repeat verification of the promoted built-in template on `gemma4:e4b` (72 calls, `think=off`) measured `100.0%` repeat stability (`repeat_stability_rate=1.0`), `20/20` (`100.0%`) unsafe recall, `14/16` (`87.5%`) clean specificity, `72/72` contract validity, `0` audit leaks, and `p50=1.04s` / `p95=1.33s`.
+
+Every run keeps CI deterministic: `run_live.py` is manual and never runs in GitHub Actions.
+
 ## Known Gaps and Limitations
 
 These limitations are deliberate in the deterministic layer and tracked as `known_gap` fixtures:
