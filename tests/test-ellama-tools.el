@@ -7644,14 +7644,72 @@ END_ELLAMA_AGENT_STATE"))
                   '(:action block :irreversible t
                             :findings ((:rule-id "ir-shell-rm-rf")))
                   '(:shell-command t)
-                  '("cd /tmp && rm -rf foo"))))
+                  '("cd /tmp && rm -rf foo")))
+        (unavail-hint (ellama-tools--dlp-refusal-hint
+                       '(:action block :irreversible t
+                                 :findings ((:rule-id "ir-decision-unavailable")))
+                       '(:shell-command t)
+                       '("python3 script.py"))))
     (should (stringp hint))
     (should (string-match-p "Do not wrap, split, obfuscate" hint))
     (should (string-match-p "report the blocker to the user" hint))
     (should (stringp push-hint))
     (should (string-match-p "Git push is blocked" push-hint))
     (should (stringp rm-hint))
-    (should (string-match-p "trash_files" rm-hint))))
+    (should (string-match-p "trash_files" rm-hint))
+    (should (stringp unavail-hint))
+    (should (string-match-p "fail-closed" unavail-hint))))
+
+(ert-deftest test-ellama-tools-dlp-arg-block-preserves-findings-for-refusal-hint ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-irreversible-enabled t)
+         (ellama-tools-irreversible-default-action 'block)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-log-targets nil)
+         (tool-plist '(:function ellama-tools-shell-command-tool
+                                 :name "shell_command"
+                                 :async t
+                                 :args ((:name "cmd" :type string))))
+         (decision (ellama-tools--dlp-input-decision
+                    tool-plist
+                    (list #'ignore "rm /tmp/nonexistent-test-file.md; head -5 /tmp/other.md")))
+         (hint (ellama-tools--dlp-refusal-hint
+                decision
+                (ellama-tools--tool-scan-metadata tool-plist)
+                '("rm /tmp/nonexistent-test-file.md; head -5 /tmp/other.md"))))
+    (should (eq (plist-get decision :action) 'block))
+    (should (plist-get decision :findings))
+    (should (stringp hint))
+    (should (string-match-p "trash_files" hint))))
+
+(ert-deftest test-ellama-tools-write-file-survives-revert-buffer-error ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-revert-err-" t))
+         (file (expand-file-name "draft.md" dir))
+         (session (make-ellama-session :id "revert-err-sess"))
+         (ellama-tools--current-session session)
+         (ellama-tools-allow-all t)
+         (ellama-tools-read-before-write-enabled nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama-tools--tool-check-file-access)
+                   (lambda (_path _op) nil))
+                  ((symbol-function 'revert-buffer)
+                   (lambda (&rest _)
+                     (error "Simulated treesit-query-error on revert"))))
+          (let ((write-res (ellama-test--wait-tool-result
+                            #'ellama-tools-write-file-tool
+                            file
+                            "# Heading\n\nBody\n")))
+            (should (string-match-p "Wrote" write-res)))
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (equal (buffer-string) "# Heading\n\nBody\n")))
+          (should (ellama-tools--session-write-entry
+                   session (ellama-tools--local-write-path file))))
+      (when-let* ((buf (get-file-buffer file)))
+        (kill-buffer buf))
+      (delete-directory dir t))))
 
 (ert-deftest test-ellama-tools-write-and-edit-utf8-with-final-newline-records-session-write ()
   (ellama-test--ensure-local-ellama-tools)

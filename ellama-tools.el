@@ -2093,6 +2093,7 @@ TARGET matches a path that the detector can resolve locally."
                               :message (or message
                                            (format "DLP blocked input for %s"
                                                    tool-name))
+                              :findings (plist-get scan :findings)
                               :irreversible irreversible-finding
                               :overwrite-risk shell-risk
                               :audit-sink-failure
@@ -3910,7 +3911,11 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
      ((seq-some (lambda (finding)
                   (equal (plist-get finding :rule-id) "ir-decision-model"))
                 (plist-get decision :findings))
-      ellama-tools--decision-model-refusal-hint))))
+      ellama-tools--decision-model-refusal-hint)
+     ((seq-some (lambda (finding)
+                  (equal (plist-get finding :rule-id) "ir-decision-unavailable"))
+                (plist-get decision :findings))
+      "\nThe irreversible-action decision check failed temporarily (fail-closed).  Retry once if transient, use a simpler local tool or smaller command, or stop and report the blocker to the user."))))
 
 (defun ellama-tools--make-dlp-wrapper (func tool-plist)
   "Make DLP wrapper for FUNC using TOOL-PLIST metadata."
@@ -5954,7 +5959,14 @@ TIMEOUT is the optional command timeout in seconds."
                  (secure-hash 'sha256 saved-bytes))))
             ;; Revert the buffer silently to avoid user prompts when
             ;; Emacs detects that the visited file has changed on disk.
-            (revert-buffer t t t)))))))
+            ;; Best-effort: save-buffer has already succeeded, so a
+            ;; major-mode or tree-sitter error during revert must not
+            ;; fail the write/edit tool call.
+            (condition-case err
+                (revert-buffer t t t)
+              (error
+               (message "Ellama: unable to revert %s after save: %s"
+                        file-name (error-message-string err))))))))))
 
 (defun ellama-tools-edit-file-tool (callback file-name oldcontent newcontent)
   "Edit FILE-NAME and call CALLBACK with the result.
