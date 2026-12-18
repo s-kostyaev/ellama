@@ -4943,11 +4943,27 @@ Returns the number of characters removed, or nil if none found."
           (delete-char 1))
         count))))
 
+(defun ellama-tools--find-file-noselect-fresh (file-name)
+  "Visit FILE-NAME without prompting when an unmodified buffer is stale."
+  (when-let* ((existing (get-file-buffer file-name)))
+    (when (and (buffer-live-p existing)
+               (not (buffer-modified-p existing))
+               (file-exists-p file-name)
+               (not (verify-visited-file-modtime existing)))
+      (with-current-buffer existing
+        (condition-case err
+            (revert-buffer t t t)
+          (error
+           (set-visited-file-modtime)
+           (message "Ellama: unable to revert stale buffer %s: %s"
+                    file-name (error-message-string err)))))))
+  (find-file-noselect file-name))
+
 (defun ellama-tools--try-fix-unexpected-closers (text file-name)
   "Try to fix TEXT by removing unexpected closers in FILE-NAME context.
 Returns a plist with :text (fixed or original), :auto-fixed (t if fixed),
 and :validation (re-validation result of returned text)."
-  (let ((buffer (find-file-noselect file-name)))
+  (let ((buffer (ellama-tools--find-file-noselect-fresh file-name)))
     (with-current-buffer buffer
       (let ((original (buffer-string))
             (modified (buffer-modified-p))
@@ -5141,7 +5157,7 @@ and :validation (re-validation result of returned text)."
 
 (defun ellama-tools--validate-text-in-file-buffer (file-name text)
   "Validate TEXT using the existing Emacs buffer setup for FILE-NAME."
-  (let ((buffer (find-file-noselect file-name)))
+  (let ((buffer (ellama-tools--find-file-noselect-fresh file-name)))
     (with-current-buffer buffer
       (let ((original (buffer-string))
             (modified (buffer-modified-p))
@@ -5285,7 +5301,7 @@ and :fixed-text fields."
 
 (defun ellama-tools--edit-shell-hooks-buffer (file-name)
   "Return buffer used to read edit shell hooks for FILE-NAME."
-  (find-file-noselect file-name))
+  (ellama-tools--find-file-noselect-fresh file-name))
 
 (defun ellama-tools--edit-shell-hooks-for-file (file-name phase)
   "Return configured edit shell hooks for FILE-NAME and PHASE."
@@ -5929,7 +5945,7 @@ TIMEOUT is the optional command timeout in seconds."
 (defun ellama-tools--write-file-buffer-content (file-name content)
   "Write CONTENT to FILE-NAME and update any visiting buffer."
   (let ((origin (ellama-tools--session-write-origin ellama-tools--write-session file-name))
-        (buffer (find-file-noselect file-name)))
+        (buffer (ellama-tools--find-file-noselect-fresh file-name)))
     (with-temp-buffer
       (insert content)
       (let ((source (current-buffer)))
@@ -6459,9 +6475,9 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."))
           (format "File %s does not exist." file-name)
         (if (file-directory-p file-name)
             (format "%s is a directory, not a file." file-name)
-          (with-current-buffer (find-file-noselect file-name)
-            (save-excursion
-              (count-lines (point-min) (point-max))))))))
+          (with-temp-buffer
+            (insert-file-contents file-name)
+            (count-lines (point-min) (point-max)))))))
 
 (ellama-tools-define-tool
  '(:function
@@ -6498,42 +6514,42 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."))
                  file-name
                  from))
         (t
-         (with-current-buffer (find-file-noselect file-name)
-           (save-excursion
-             (let ((line-count (count-lines (point-min) (point-max))))
-               (if (> from line-count)
-                   (format
-                    "Invalid line range for %s: from (%s) exceeds line count (%s)."
-                    file-name
-                    from
-                    line-count)
-                 (let* ((actual-to (min to line-count))
-                        (start (progn
-                                 (goto-char (point-min))
-                                 (forward-line (1- from))
-                                 (beginning-of-line)
-                                 (point)))
-                        (end (progn
+         (with-temp-buffer
+           (insert-file-contents file-name)
+           (let ((line-count (count-lines (point-min) (point-max))))
+             (if (> from line-count)
+                 (format
+                  "Invalid line range for %s: from (%s) exceeds line count (%s)."
+                  file-name
+                  from
+                  line-count)
+               (let* ((actual-to (min to line-count))
+                      (start (progn
                                (goto-char (point-min))
-                               (forward-line (1- actual-to))
-                               (end-of-line)
+                               (forward-line (1- from))
+                               (beginning-of-line)
                                (point)))
-                        (warning
-                         (when (> to line-count)
-                           (format
-                            (concat
-                             "Warning: file %s contains only %s lines; "
-                             "requested range ends at line %s.\n\n")
-                            file-name
-                            line-count
-                            to))))
-                   (prog1
-                       (concat
-                        warning
-                        (ellama-tools--sanitize-tool-text-output
-                         (buffer-substring-no-properties start end)
-                         (format "File %s" file-name)))
-                     (ellama-tools--mark-file-read file-name))))))))))))
+                      (end (progn
+                             (goto-char (point-min))
+                             (forward-line (1- actual-to))
+                             (end-of-line)
+                             (point)))
+                      (warning
+                       (when (> to line-count)
+                         (format
+                          (concat
+                           "Warning: file %s contains only %s lines; "
+                           "requested range ends at line %s.\n\n")
+                          file-name
+                          line-count
+                          to))))
+                 (prog1
+                     (concat
+                      warning
+                      (ellama-tools--sanitize-tool-text-output
+                       (buffer-substring-no-properties start end)
+                       (format "File %s" file-name)))
+                   (ellama-tools--mark-file-read file-name)))))))))))
 
 (ellama-tools-define-tool
  '(:function

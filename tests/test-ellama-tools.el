@@ -7825,6 +7825,48 @@ END_ELLAMA_AGENT_STATE"))
                             (llm-chat-prompt-tool-result-result tr-other)))
     (should (equal (llm-chat-prompt-tool-result-result tr-ok) "ok"))))
 
+(ert-deftest test-ellama-tools-externally-modified-file-no-reread-prompt ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-stale-buffer-" t))
+         (file (expand-file-name "current.json" dir))
+         (ellama-tools-use-srt nil)
+         (ellama-tools-edit-before-shell-commands nil)
+         (ellama-tools-edit-after-shell-commands nil)
+         buf)
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "{\"v\": 1}\n"))
+          (setq buf (find-file-noselect file))
+          ;; Simulate an external tool (e.g. sandwalk continue) replacing
+          ;; current.json on disk with a newer mtime while the unmodified
+          ;; Emacs buffer stays open.
+          (with-temp-file file
+            (insert "{\"v\": 2}\n{\"extra\": true}\n"))
+          (set-file-times file (time-add (current-time) 10))
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (&rest _)
+                       (error "Unexpected yes-or-no-p prompt")))
+                    ((symbol-function 'y-or-n-p)
+                     (lambda (&rest _)
+                       (error "Unexpected y-or-n-p prompt"))))
+            (should (= (ellama-tools-count-lines-tool file) 2))
+            (should (equal (json-parse-string
+                            (ellama-tools-lines-range-tool file 1 2))
+                           "{\"v\": 2}\n{\"extra\": true}"))
+            (let (edit-res)
+              (ellama-tools-edit-file-tool
+               (lambda (res) (setq edit-res res))
+               file "{\"v\": 2}" "{\"v\": 3}")
+              (should (string-match-p "Edited" edit-res)))
+            (should (equal (with-temp-buffer
+                             (insert-file-contents file)
+                             (buffer-string))
+                           "{\"v\": 3}\n{\"extra\": true}\n"))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf))
+      (delete-directory dir t))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here
