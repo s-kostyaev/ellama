@@ -429,13 +429,19 @@
          :direction 'input
          :arg "cmd"
          :action 'block)
-   ;; `read_file' and `lines_range' output can legitimately contain
-   ;; instruction-like text (skills/templates).  Keep them interactive
-   ;; by default via `warn'.
+   ;; `read_file', `lines_range', `grep', and `grep_in_file' output can
+   ;; legitimately contain instruction-like text (skills/templates).  Keep
+   ;; them aligned on `warn' by default.
    (list :tool "read_file"
          :direction 'output
          :action 'warn)
    (list :tool "lines_range"
+         :direction 'output
+         :action 'warn)
+   (list :tool "grep"
+         :direction 'output
+         :action 'warn)
+   (list :tool "grep_in_file"
          :direction 'output
          :action 'warn))
   "Built-in policy overrides always applied by DLP.")
@@ -3079,22 +3085,25 @@ RAW-TEXT is the complete input before normalization, when available."
                    (ellama-tools-dlp--irreversible-scan-p context)
                    (ellama-tools-dlp--sql-argument-p (plist-get context :arg-name))))
          (ignored
-          (cond
-           ((and raw-text (plist-get context :git-deletion-commit))
-            '("ir-shell-rm-direct"))
-           ((and raw-text (or (plist-get context :shell-effect-verified)
-                              (eq (plist-get context :shell-literal-shape) 'trusted-printer)))
-            (append '("ir-shell-rm-rf" "ir-shell-rm-rf-root" "ir-shell-rm-direct")
-                    ellama-tools-dlp--sql-mutation-rules))
-           ((and raw-text (eq (plist-get context :shell-literal-shape) 'printer))
-            (cons "ir-shell-rm-rf" ellama-tools-dlp--sql-mutation-rules))
-           (sql
-            (let ((case-fold-search t))
-              (cond
-               ((string-match-p ellama-tools-dlp--sql-select-literal-regexp raw-text)
-                ellama-tools-dlp--sql-mutation-rules)
-               ((string-match-p ellama-tools-dlp--sql-plan-regexp raw-text)
-                ellama-tools-dlp--sql-delete-rules))))))
+          (append
+           (when (plist-get context :ignore-sql-mutation-rules)
+             ellama-tools-dlp--sql-mutation-rules)
+           (cond
+            ((and raw-text (plist-get context :git-deletion-commit))
+             '("ir-shell-rm-direct"))
+            ((and raw-text (or (plist-get context :shell-effect-verified)
+                               (eq (plist-get context :shell-literal-shape) 'trusted-printer)))
+             (append '("ir-shell-rm-rf" "ir-shell-rm-rf-root" "ir-shell-rm-direct")
+                     ellama-tools-dlp--sql-mutation-rules))
+            ((and raw-text (eq (plist-get context :shell-literal-shape) 'printer))
+             (cons "ir-shell-rm-rf" ellama-tools-dlp--sql-mutation-rules))
+            (sql
+             (let ((case-fold-search t))
+               (cond
+                ((string-match-p ellama-tools-dlp--sql-select-literal-regexp raw-text)
+                 ellama-tools-dlp--sql-mutation-rules)
+                ((string-match-p ellama-tools-dlp--sql-plan-regexp raw-text)
+                 ellama-tools-dlp--sql-delete-rules)))))))
          (findings (ellama-tools-dlp--detect-regex-findings text context nil ignored)))
     (when (and sql (plist-get context :sql-commit)
                (let ((case-fold-search t))

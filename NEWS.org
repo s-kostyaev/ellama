@@ -1,3 +1,34 @@
+* Version 1.36.1
+- Fix sub-agent tool delegation and ownership checks. ~ellama-tools--for-role~
+  now honors per-session ~llm-chat-prompt-tools~ restrictions, fails closed on
+  explicitly empty ~:tools~ lists, and excludes ~ask_user~ from ~:all~ roles.
+  ~follow_up_task~ rejects sessionless callers trying to resume another parent
+  session's worker.
+- Prevent modal prompts in batch and noninteractive runs. Input and output DLP
+  ~warn~ paths and ~ask_user~ no longer invoke ~read-char-choice~ or
+  ~completing-read~ when ~noninteractive~ is non-nil (input warnings fail
+  closed, output warnings fall back to redaction, and ~ask_user~ returns an
+  actionable refusal).
+- Scope SQL mutation regex rules (~ir-sql-*~) away from built-in file editors
+  and read-only sub-agent roles such as ~explorer~, while keeping blocks for MCP
+  SQL tools. Refusal hints now check rule IDs before falling back to generic
+  overwrite guidance, preserve ~:findings~ on ~warn~ and ~warn-strong~
+  decisions, and cover ~ir-shell-git-reset-hard~ and secret-exfiltration blocks.
+- Refresh session-write provenance after successful ~after~ edit shell hooks,
+  prefer ~buffer-file-coding-system~ when hashing saved bytes, and mark newly
+  written files as read in the current session.
+- Align safety and error handling across companion tools: check SRT ~denyRead~
+  before filesystem probes in ~grep~ and ~task_from_template~, match ~grep~ and
+  ~grep_in_file~ to the ~warn~ output policy used by ~read_file~ and
+  ~lines_range~, honor ~ellama-tools-dlp-safe-read-file-regexps~ and
+  ~ellama-tools-dlp-output-warn-behavior~ in ~task_from_template~, and pass
+  ~:trusted-local-cli~ metadata for ~task_from_template~ and ~follow_up_task~.
+- Return clean error messages from ~edit_file~ when the target path is missing
+  or a directory, classify sandbox and environment blockers separately in
+  sub-agent tool errors so workers report them instead of retrying, and strip
+  read-only stdout pipe tails (while fixing nullable ~:dir~ handling) in
+  ~ellama-tools--shell-script-observation~.
+
 * Version 1.36.0
 - Add ~follow_up_task~ so parent agents can send follow-up instructions to an
   existing sub-agent session using its stable ~Subagent session_id~ UID
