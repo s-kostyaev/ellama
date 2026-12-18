@@ -2394,17 +2394,17 @@ Contracts are configured in `ellama-tools-irreversible-shell-command-effects'."
                 (parsed (ellama-tools--shell-parse-simple-command base-cmd))
                 (words (plist-get parsed :words))
                 (program (car words))
-                (args (cdr words))
                 (entry (assoc program
                               ellama-tools-irreversible-shell-command-effects))
                 (spec (cdr entry))
-                (effect (if (symbolp spec) spec (plist-get spec :effect)))
-                (subcommands (and (listp spec) (plist-get spec :subcommands))))
-      (when (and (eq effect 'local-reversible)
-                 (or (null subcommands)
-                     (ellama-tools--shell-subcommand-match-p
-                      args subcommands)))
-        'safe))))
+                (effect (if (symbolp spec) spec (plist-get spec :effect))))
+      (let ((args (cdr words))
+            (subcommands (and (listp spec) (plist-get spec :subcommands))))
+        (when (and (eq effect 'local-reversible)
+                   (or (null subcommands)
+                       (ellama-tools--shell-subcommand-match-p
+                        args subcommands)))
+          'safe)))))
 
 (defun ellama-tools--shell-script-token (words)
   "Return script file token from parsed simple shell WORDS, or nil."

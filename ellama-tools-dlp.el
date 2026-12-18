@@ -409,6 +409,13 @@
     ("directory_tree" . read)
     ("grep" . read)
     ("grep_in_file" . read)
+    ("project_root" . read)
+    ("now" . read)
+    ("ask_user" . read)
+    ("agent_submit_plan" . recoverable)
+    ("agent_update_plan" . recoverable)
+    ("agent_report_result" . recoverable)
+    ("report_result" . recoverable)
     ("shell_command" . mutating))
   "Default risk profile for built-in tools.")
 

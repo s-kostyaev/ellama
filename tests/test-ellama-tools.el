@@ -7551,7 +7551,19 @@ END_ELLAMA_AGENT_STATE"))
     (should-not (ellama-tools--registered-shell-command-effect
                  "PATH=/evil sandwalk status"))
     (should-not (ellama-tools--registered-shell-command-effect
-                 "./sandwalk status"))))
+                 "./sandwalk status")))
+  ;; Bare `(PROGRAM . local-reversible)' without :subcommands must also match,
+  ;; including commands with no arguments or read-only stdout filter tails.
+  (let ((ellama-tools-irreversible-shell-command-effects
+         '(("sandwalk" . local-reversible))))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "sandwalk init --slug company-brain 2>&1 | head -50")
+                'safe))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "sandwalk")
+                'safe))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk status; rm -rf /tmp/x"))))
 
 (ert-deftest test-ellama-tools-shell-script-observation-and-criteria ()
   (ellama-test--ensure-local-ellama-tools)
@@ -7707,6 +7719,53 @@ END_ELLAMA_AGENT_STATE"))
                           :cb (lambda () nil)))))
     (should (eq (plist-get sanitized :action) 'truncate))
     (should (eq (plist-get sanitized :cb) 'function))))
+
+(ert-deftest test-ellama-tools-dlp-readonly-and-controller-tools-skip-irreversible-scan ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-irreversible-enabled t))
+    (dolist (tool '("project_root" "now" "ask_user"
+                    "agent_submit_plan" "agent_update_plan"
+                    "agent_report_result" "report_result"))
+      (let ((ctx (ellama-tools-dlp--make-scan-context
+                  :direction 'input
+                  :tool-name tool
+                  :tool-origin 'builtin
+                  :tool-identity tool
+                  :payload-length 0)))
+        (should-not (ellama-tools-dlp--irreversible-scan-p ctx))))))
+
+(ert-deftest test-ellama-enrich-prompt-unknown-tool-results ()
+  (let* ((plan-tool (llm-make-tool :function #'ignore
+                                   :name "agent_submit_plan"
+                                   :description "Submit plan"))
+         (read-tool (llm-make-tool :function #'ignore
+                                   :name "read_file"
+                                   :description "Read file"))
+         (tr-match (make-llm-chat-prompt-tool-result
+                    :call-id "c1"
+                    :tool-name "submit_plan"
+                    :result "Unknown tool"))
+         (tr-other (make-llm-chat-prompt-tool-result
+                    :call-id "c2"
+                    :tool-name "totally_missing"
+                    :result "Unknown tool"))
+         (tr-ok (make-llm-chat-prompt-tool-result
+                 :call-id "c3"
+                 :tool-name "read_file"
+                 :result "ok"))
+         (prompt (llm-make-chat-prompt
+                  "Hi"
+                  :tools (list plan-tool read-tool))))
+    (setf (llm-chat-prompt-interactions prompt)
+          (list (make-llm-chat-prompt-interaction
+                 :role 'tool-results
+                 :tool-results (list tr-match tr-other tr-ok))))
+    (ellama--enrich-prompt-unknown-tool-results prompt)
+    (should (string-match-p "Did you mean: agent_submit_plan\\?"
+                            (llm-chat-prompt-tool-result-result tr-match)))
+    (should (string-match-p "Available tools: agent_submit_plan, read_file"
+                            (llm-chat-prompt-tool-result-result tr-other)))
+    (should (equal (llm-chat-prompt-tool-result-result tr-ok) "ok"))))
 
 (provide 'test-ellama-tools)
 
