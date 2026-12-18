@@ -1,3 +1,30 @@
+* Version 1.36.0
+- Add ~follow_up_task~ so parent agents can send follow-up instructions to an
+  existing sub-agent session using its stable ~Subagent session_id~ UID
+  metadata, with automatic queueing if a closing turn is still active.
+- Harden autonomous shell and file safety:
+  - Add ~ellama-tools-irreversible-shell-command-effects~ so users can declare
+    trusted local CLI tools and subcommands (passed as ~trusted_local_cli~
+    context to the decision model and fast-pathed with read-only tail filters).
+  - Resolve symlinked temporary roots (~/tmp~, ~/var~) cleanly for session write
+    tracking, hash post-save UTF-8 bytes, and fix UTF-8 decoding in ~edit_file~.
+  - Inspect bounded, access-checked script contents for session-created scripts,
+    preserve arg-level DLP findings for anti-evasion refusal hints, and add
+    explicit ~ir-decision-unavailable~ refusal guidance.
+  - Bound ~pi-system-prompt-extraction~ and ~pi-output-format-forcing~ regexes
+    against cross-line JSON false positives, add ~lines_range~ warn parity with
+    ~read_file~, and fix case-sensitivity and CLI-slug false positives in the
+    ~env-exact-secret~ heuristic.
+- Avoid interactive Emacs reread prompts when external tools update visited
+  files on disk: ~lines_range~ and ~count_lines~ read via temporary buffers, and
+  edit/write helpers silently revert unmodified stale buffers.
+- Improve tool-error recovery with "Did you mean" suggestions on unknown tool
+  names, preserve timestamps and ~truncate~ symbols in
+  ~output-budget-truncation~ incidents, and guard post-save buffer revert
+  against major-mode errors.
+- Strip ~Subagent session_id~ metadata in ~ellama-eval~ and update the manual
+  and documentation.
+
 * Version 1.35.0
 - Use OpenAI-compatible chat models for irreversible-action decisions with
   ~make-ellama-tools-structured-decision-provider~. The response includes a

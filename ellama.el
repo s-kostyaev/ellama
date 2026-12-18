@@ -6,7 +6,7 @@
 ;; URL: http://github.com/s-kostyaev/ellama
 ;; Keywords: help local tools
 ;; Package-Requires: ((emacs "28.1") (llm "0.33.0") (plz "0.8") (transient "0.7") (compat "29.1") (yaml "1.2.3"))
-;; Version: 1.35.0
+;; Version: 1.36.0
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Created: 8th Oct 2023
 
@@ -3445,13 +3445,15 @@ Returns the full path to AGENTS.md if found, or nil if not found."
          found-path)
     ;; Walk up from current directory to project root
     (while (and (not found-path)
+                current-dir
                 (or (string= current-dir project-root)
                     (string> current-dir project-root)))
       (let ((agents-path (expand-file-name "AGENTS.md" current-dir)))
         (when (file-exists-p agents-path)
           (setq found-path agents-path)))
-      ;; Move to parent directory
-      (setq current-dir (file-name-directory (expand-file-name ".." current-dir))))
+      ;; Move to parent directory; stop at filesystem root to avoid infinite loop
+      (let ((parent (file-name-directory (directory-file-name current-dir))))
+        (setq current-dir (unless (equal parent current-dir) parent))))
     found-path))
 
 (defun ellama-get-agents-md ()
@@ -3647,15 +3649,85 @@ REASONING-BUFFER is a buffer for reasoning."
        (memq 'llm-tool-call-error
              (get err-type 'error-conditions))))
 
+(defun ellama--unknown-tool-suggestions (prompt requested)
+  "Return declared tool names in PROMPT matching REQUESTED, or nil."
+  (when (and (llm-chat-prompt-p prompt)
+             (stringp requested)
+             (not (string-empty-p requested)))
+    (let* ((names (delq nil
+                        (mapcar (lambda (tool)
+                                  (and (llm-tool-p tool)
+                                       (llm-tool-name tool)))
+                                (llm-chat-prompt-tools prompt))))
+           (req-lower (downcase requested))
+           (req-tokens (cl-remove-if
+                        #'string-empty-p
+                        (split-string req-lower "[^a-z0-9]+" t)))
+           (substring-matches
+            (cl-remove-if-not
+             (lambda (name)
+               (let ((name-lower (downcase name)))
+                 (or (string-search req-lower name-lower)
+                     (string-search name-lower req-lower))))
+             names)))
+      (or substring-matches
+          (when req-tokens
+            (cl-remove-if-not
+             (lambda (name)
+               (let ((tokens (split-string (downcase name) "[^a-z0-9]+" t)))
+                 (cl-some (lambda (tok) (member tok tokens)) req-tokens)))
+             names))))))
+
+(defun ellama--format-unknown-tool-message (prompt requested &optional base-msg)
+  "Return actionable message for unknown tool REQUESTED in PROMPT.
+BASE-MSG defaults to \"Unknown tool\"."
+  (let* ((prefix (or base-msg
+                     (if (and (stringp requested)
+                              (not (string-empty-p requested)))
+                         (format "Unknown tool '%s'" requested)
+                       "Unknown tool")))
+         (names (when (llm-chat-prompt-p prompt)
+                  (delq nil
+                        (mapcar (lambda (tool)
+                                  (and (llm-tool-p tool)
+                                       (llm-tool-name tool)))
+                                (llm-chat-prompt-tools prompt)))))
+         (matches (ellama--unknown-tool-suggestions prompt requested)))
+    (cond
+     (matches
+      (format "%s.  Did you mean: %s?  Call one of the declared tool names verbatim."
+              prefix (string-join matches ", ")))
+     (names
+      (format "%s.  Available tools: %s.  Call one of the declared tool names verbatim."
+              prefix (string-join names ", ")))
+     (t prefix))))
+
+(defun ellama--enrich-prompt-unknown-tool-results (prompt)
+  "Replace bare \"Unknown tool\" tool results in PROMPT with tool name hints."
+  (when (llm-chat-prompt-p prompt)
+    (dolist (interaction (llm-chat-prompt-interactions prompt))
+      (dolist (tr (llm-chat-prompt-interaction-tool-results interaction))
+        (when (and (llm-chat-prompt-tool-result-p tr)
+                   (equal (llm-chat-prompt-tool-result-result tr) "Unknown tool"))
+          (setf (llm-chat-prompt-tool-result-result tr)
+                (ellama--format-unknown-tool-message
+                 prompt
+                 (llm-chat-prompt-tool-result-tool-name tr)))))))
+  prompt)
+
 (defun ellama--append-tool-error-to-prompt (prompt msg)
   "Append tool call error MSG to PROMPT."
   (when prompt
-    (llm-chat-prompt-append-response
-     prompt
-     (if (stringp msg)
-         msg
-       (format "%s" (or msg "Unknown tool call error")))
-     'system)))
+    (let* ((text (if (stringp msg)
+                     msg
+                   (format "%s" (or msg "Unknown tool call error"))))
+           (final (if (and (llm-chat-prompt-p prompt)
+                           (string-match
+                            "\\`Unknown tool '\\([^']+\\)'" text))
+                      (ellama--format-unknown-tool-message
+                       prompt (match-string 1 text) text)
+                    text)))
+      (llm-chat-prompt-append-response prompt final 'system))))
 
 (defun ellama--json-safe-string (string)
   "Return STRING as multibyte text safe for JSON serialization."
@@ -3764,21 +3836,25 @@ ERRCB is an error callback.
 PROMPT is the active prompt.
 RETRY-FN is called to retry the request.
 REQUEST-CONTEXT is request context."
-  (lambda (err-type msg)
-    (with-current-buffer buffer
-      (if (and retry-fn
-               prompt
-               (ellama--tool-call-error-p err-type))
-          (progn
-            (ellama--append-tool-error-to-prompt prompt msg)
-            (funcall retry-fn))
-        (if ellama-undo-on-error
-            (cancel-change-group ellama--change-group)
-          (accept-change-group ellama--change-group))
-        (when ellama-spinner-enabled
-          (spinner-stop))
-        (ellama--deactivate-current-request request-context)
-        (funcall errcb msg)))))
+  (let ((tool-error-retries 0)
+        (max-tool-error-retries 3))
+    (lambda (err-type msg)
+      (with-current-buffer buffer
+        (if (and retry-fn
+                 prompt
+                 (ellama--tool-call-error-p err-type)
+                 (< tool-error-retries max-tool-error-retries))
+            (progn
+              (setq tool-error-retries (1+ tool-error-retries))
+              (ellama--append-tool-error-to-prompt prompt msg)
+              (funcall retry-fn))
+          (if ellama-undo-on-error
+              (cancel-change-group ellama--change-group)
+            (accept-change-group ellama--change-group))
+          (when ellama-spinner-enabled
+            (spinner-stop))
+          (ellama--deactivate-current-request request-context)
+          (funcall errcb msg))))))
 
 (defun ellama--run-done-callback (donecb text)
   "Call DONECB with TEXT."
@@ -3855,6 +3931,8 @@ inserted into the BUFFER."
                               (ellama--prompt-attach-pending-tool-media
                                ellama--current-session llm-prompt provider)
                               (ellama--normalize-prompt-tool-use-args
+                               llm-prompt)
+                              (ellama--enrich-prompt-unknown-tool-results
                                llm-prompt)
                               (if async
                                   (llm-chat-async

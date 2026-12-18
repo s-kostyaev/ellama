@@ -23,11 +23,11 @@ cleanup() {
 
 trap cleanup EXIT
 
-while read local_ref local_sha _remote_ref remote_sha
+while read local_ref local_sha remote_ref remote_sha
 do
-	if [ "$local_ref" = "refs/heads/main" ]; then
+	if [ "$local_ref" = "refs/heads/main" ] || [ "$remote_ref" = "refs/heads/main" ]; then
 		cat >&2 <<'EOF'
-Push blocked: refusing to push refs/heads/main.
+Push blocked: refusing to push to refs/heads/main.
 
 Push a feature branch instead.
 EOF

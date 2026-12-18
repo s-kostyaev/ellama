@@ -5,6 +5,7 @@ check_elisp=false
 check_readme=false
 check_news=false
 elisp_files=
+max_failure_lines=${ELLAMA_CHECK_FAILURE_LINES:-80}
 
 append_file() {
 	files=$1
@@ -37,22 +38,28 @@ do
 	esac
 done
 
-ensure_clean() {
+report_changes() {
 	target=$1
 	shift
-
-	if [ "${ELLAMA_BLOCK_ON_CHECK_CHANGES:-}" != 1 ]; then
-		return
+	changed=$(git diff --name-only -- "$@" || true)
+	if [ -z "$changed" ]; then
+		return 0
 	fi
 
-	if ! git diff --quiet -- "$@"; then
+	if [ "${ELLAMA_BLOCK_ON_CHECK_CHANGES:-}" = 1 ]; then
 		cat >&2 <<EOF
-Push blocked: make $target changed files.
+CHECK FAILED: make $target modified tracked files.
+Modified files:
+$changed
 
-Review, stage, and commit those changes before pushing.
+Next action:
+1. Inspect the diff with: git diff -- $(printf '%s' "$changed" | tr '\n' ' ')
+2. Stage and commit the updates, then retry the push.
 EOF
 		exit 1
 	fi
+
+	printf 'Note: make %s updated files on disk:\n%s\n' "$target" "$changed"
 }
 
 run_check() {
@@ -66,12 +73,21 @@ run_check() {
 		printf '%s\n' "$target passed for $label."
 	else
 		status=$?
-		printf '%s\n\n' "$target failed for $label."
-		cat "$output"
-		rm -f "$output"
+		total_lines=$(wc -l <"$output" | tr -d ' ')
+		printf 'CHECK FAILED: make %s (for %s, exit %s)\n' "$target" "$label" "$status" >&2
+		if [ "$total_lines" -gt "$max_failure_lines" ]; then
+			printf 'Relevant output (last %s of %s lines; full log kept at %s):\n\n' \
+				"$max_failure_lines" "$total_lines" "$output" >&2
+			tail -n "$max_failure_lines" "$output" >&2
+		else
+			printf 'Relevant output:\n\n' >&2
+			cat "$output" >&2
+			rm -f "$output"
+		fi
+		printf '\nNext action:\n1. Fix the diagnostic reported above.\n2. Re-run: make %s\n' "$target" >&2
 		exit "$status"
 	fi
-	ensure_clean "$target" "$@"
+	report_changes "$target" "$@"
 }
 
 if [ "$check_elisp" = true ]; then

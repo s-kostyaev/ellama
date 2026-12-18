@@ -378,6 +378,7 @@ Behavior:
 
 - DLP internal errors default to fail-open unless configured otherwise.
 - Redaction failures fall back to `block`.
-- Output `warn` currently passes content through in v1 and relies on telemetry.
+- Output `warn` behavior is controlled by `ellama-tools-dlp-output-warn-behavior`
+  (default `confirm`; also supports `allow` and `block`).
 - Large payloads are truncated to the configured scan size for detection and
   logging.

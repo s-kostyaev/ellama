@@ -280,6 +280,26 @@
         (should
          (= (plist-get result :tool-call-count) 0))))))
 
+(ert-deftest test-ellama-eval-run-case-strips-subagent-session-id-metadata ()
+  (let ((case
+         '(:id "explore-anchored"
+               :suite explore
+               :prompt "Answer with the function name only."
+               :files (("tools.el" . "(defun ellama-eval-provider-for-role () nil)\n"))
+               :answer-regexps ("\\`ellama-eval-provider-for-role\\'"))))
+    (cl-letf (((symbol-function 'ellama-tools-task-tool)
+               (lambda (callback &optional _description _role
+                                 _template _template-base _arguments)
+                 (funcall
+                  callback
+                  "Subagent session_id: a1b2c3d4e5f6\n\nellama-eval-provider-for-role")
+                 nil)))
+      (let ((result (ellama-eval-run-case case 'baseline)))
+        (should (eq (plist-get result :status) 'passed))
+        (should (plist-get result :success))
+        (should (equal (plist-get result :report-result)
+                       "ellama-eval-provider-for-role"))))))
+
 (ert-deftest test-ellama-eval-run-case-can-ignore-docstring-wording ()
   (let ((case
          '(:id "docstring-case"
@@ -1182,6 +1202,27 @@
                              :loop-recovery)))
       (when (file-directory-p workspace)
         (delete-directory workspace t)))))
+
+(ert-deftest test-ellama-eval-remove-multiple-unexpected-closers-and-format-hint ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (insert "(defun a () 1))\n(defun b () 2))\n")
+    (let ((removed (ellama-eval--remove-unexpected-closers-in-buffer)))
+      (should (= removed 2))
+      (should (equal (buffer-string) "(defun a () 1)\n(defun b () 2)\n"))))
+  (let ((msg (ellama-eval--format-edit-rejection
+              "demo.el"
+              '(:mode emacs-lisp-mode
+                      :check check-parens
+                      :error "Unmatched bracket"
+                      :line 1
+                      :column 1
+                      :nearby "(defun a ()"
+                      :balance (:opens ((:char ?\( :line 1 :column 1))
+                                       :unexpected nil))
+              '(:valid t) '(:valid t)
+              '(:valid nil :check check-parens :line 1 :column 1 :error "Unmatched"))))
+    (should (string-match-p "Hint: try adding: )" msg))))
 
 (provide 'test-ellama-eval)
 

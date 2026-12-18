@@ -683,7 +683,7 @@ Returns the number of characters removed, or nil if none found."
         (forward-char 1)))
     (let ((count (length unexpected-pos)))
       (when (and count (cl-plusp count))
-        (dolist (pos (sort unexpected-pos #'<))
+        (dolist (pos (sort unexpected-pos #'>))
           (goto-char pos)
           (delete-char 1))
         count))))
@@ -712,12 +712,14 @@ and :validation (re-validation result of returned text)."
                           (list :text fixed-text
                                 :auto-fixed t
                                 :validation re-validation)
-                        (let ((original-validation (ellama-eval--syntax-validation-current-buffer)))
+                        (progn
                           (erase-buffer)
                           (insert text)
-                          (list :text text
-                                :auto-fixed nil
-                                :validation original-validation))))
+                          (let ((original-validation
+                                 (ellama-eval--syntax-validation-current-buffer)))
+                            (list :text text
+                                  :auto-fixed nil
+                                  :validation original-validation)))))
                   (let ((validation (ellama-eval--syntax-validation-current-buffer)))
                     (list :text text
                           :auto-fixed nil
@@ -962,17 +964,29 @@ describe the tool decision."
   "Return edit rejection for FILE-NAME and VALIDATION results.
 CANDIDATE-VALIDATION, ORIGINAL-VALIDATION, OLD-VALIDATION and
 NEW-VALIDATION are syntax validation results."
-  (let ((hint
-         (cond
-          ((not (plist-get candidate-validation :missing))
-           "")
-          ((< (length (plist-get candidate-validation :missing)) 3)
-           (format "Hint: try adding: %s"
-                   (mapconcat #'symbol-name
-                              (plist-get candidate-validation :missing)
-                              " and ")))
-          (t
-           "Hint: there are multiple missing closers."))))
+  (let* ((missing (or (plist-get candidate-validation :missing)
+                      (delq nil
+                            (mapcar (lambda (entry)
+                                      (when-let* ((open (plist-get entry :char))
+                                                  (close (matching-paren open)))
+                                        (char-to-string close)))
+                                    (plist-get
+                                     (plist-get candidate-validation :balance)
+                                     :opens)))))
+         (hint
+          (cond
+           ((not missing)
+            "")
+           ((< (length missing) 3)
+            (format "Hint: try adding: %s"
+                    (mapconcat (lambda (item)
+                                 (if (symbolp item)
+                                     (symbol-name item)
+                                   (format "%s" item)))
+                               missing
+                               " and ")))
+           (t
+            "Hint: there are multiple missing closers."))))
     (format
      (concat
       "Edit rejected: resulting buffer has unbalanced delimiters or invalid syntax.\n\n"
@@ -987,8 +1001,7 @@ NEW-VALIDATION are syntax validation results."
       "Old fragment standalone status: %s\n"
       "Replacement fragment standalone status: %s\n\n"
       "%s\n"
-      "Instruction: retry the edit. Keep the requested semantic change, but return replacement text whose delimiters are balanced in %s.\n"
-      hint)
+      "Instruction: retry the edit. Keep the requested semantic change, but return replacement text whose delimiters are balanced in %s.\n")
      file-name
      (plist-get candidate-validation :mode)
      (plist-get candidate-validation :check)
@@ -1194,11 +1207,12 @@ When IGNORE-DOCSTRINGS is non-nil, ignore defun docstring wording."
 
 (defun ellama-eval--answer-checks (answer regexps)
   "Return regexp check entries for ANSWER and REGEXPS."
-  (mapcar
-   (lambda (regexp)
-     (list :regexp regexp
-           :matched (and answer (string-match-p regexp answer))))
-   regexps))
+  (let ((clean-answer (ellama-tools--strip-subagent-result-metadata answer)))
+    (mapcar
+     (lambda (regexp)
+       (list :regexp regexp
+             :matched (and clean-answer (string-match-p regexp clean-answer))))
+     regexps)))
 
 (defun ellama-eval--checks-pass-p (entries)
   "Return non-nil when validation ENTRIES match."
@@ -1480,7 +1494,8 @@ EXPECTED-FILES and SYNTAX-FILES define the relative file paths to check."
   "Finalize STATE with RUN-STATUS and optional TASK-RESULT."
   (when (eq (ellama-eval--run-state-status state) 'pending)
     (when task-result
-      (setf (ellama-eval--run-state-result state) task-result))
+      (setf (ellama-eval--run-state-result state)
+            (ellama-tools--strip-subagent-result-metadata task-result)))
     (setf (ellama-eval--run-state-status state) run-status)
     (unless (eq run-status 'completed)
       (ellama-eval--cancel-worker-request state))

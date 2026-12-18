@@ -1,4 +1,6 @@
 ellama.texi
 *.elc
-31_*
+*.eln
+[0-9][0-9]_*
 deps/
+ellama-eval-results-*.jsonl

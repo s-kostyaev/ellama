@@ -36,16 +36,29 @@ trap "rm -f '$DEF_CUSTOM_FILE' '$DOCUMENTED_FILE' '$TMP_RAW_DOCS'" EXIT
 
 # --- Step 1: Extract defcustom symbols from .el files ---
 echo "--- Extracting defcustom symbols from .el files ---"
-# Find all .el files (not .elc, .eln, etc.) and extract defcustom symbols
-# Use grep -oh to extract just the matching part: (defcustom SYMBOL_NAME
-# Then strip the (defcustom prefix
-find "$PROJECT_DIR" -name "*.el" -type f \
-     ! -name "*.elc" \
-     ! -name "*.eln" \
-     -exec grep -oh '(defcustom [a-zA-Z_-]*' {} + 2>/dev/null \
-    | sed 's/(defcustom //' \
-    | grep -v '\-template$' \
-    | sort -u > "$DEF_CUSTOM_FILE"
+# Extract all (defcustom ...) symbols from top-level .el files (including multiline forms)
+python3 - "$PROJECT_DIR" <<'PYEOF' | grep -v '\-template$' | sort -u > "$DEF_CUSTOM_FILE"
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+pat = re.compile(r"\(defcustom\s+([a-zA-Z0-9_-]+)")
+for p in sorted(root.glob("*.el")):
+    if p.name == ".dir-locals.el":
+        continue
+    for m in pat.finditer(p.read_text(encoding="utf-8", errors="ignore")):
+        print(m.group(1))
+PYEOF
+
+DEF_VAR_FILE=$(mktemp)
+python3 - "$PROJECT_DIR" <<'PYEOF' | sort -u > "$DEF_VAR_FILE"
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+pat = re.compile(r"\((?:defcustom|defvar|defvar-local)\s+([a-zA-Z0-9_-]+)")
+for p in sorted(root.glob("*.el")):
+    if p.name == ".dir-locals.el":
+        continue
+    for m in pat.finditer(p.read_text(encoding="utf-8", errors="ignore")):
+        print(m.group(1))
+PYEOF
 
 DEF_COUNT=$(wc -l < "$DEF_CUSTOM_FILE")
 echo "Found $DEF_COUNT defcustom symbols in .el files."
@@ -54,37 +67,46 @@ echo ""
 # --- Step 2: Extract documented variables from README.org Configuration section ---
 echo "--- Extracting documented variables from README.org Configuration section ---"
 
-# Use oq to get Configuration section range
-CONFIG_SECTION_RANGE=$(oq "$README_FILE" ".section('Configuration')" 2>&1 | head -1 || true)
-
-# Extract lines from Configuration section (format: "* Configuration (lines XXX:YYY)")
-if [ -n "$CONFIG_SECTION_RANGE" ]; then
-    # Parse the line range from oq output using sed (macOS compatible)
-    # Format: "* Configuration (lines 310:1300)"
-    START_LINE=$(echo "$CONFIG_SECTION_RANGE" | sed -n 's/.*lines \([0-9]*\):.*/\1/p')
-    END_LINE=$(echo "$CONFIG_SECTION_RANGE" | sed -n 's/.*lines [0-9]*:\([0-9]*\)).*/\1/p')
-    
-    # Extract all ~ellama-variablename~ patterns from the Configuration section
-    # Filter out non-ellama variables mentioned in descriptions (like ~ollama~, ~vertex~, etc.)
-    # Only keep lines that are actual list items (start with "- ~")
-    sed -n "${START_LINE},${END_LINE}p" "$README_FILE" \
-        | grep -oE '~ellama-[a-zA-Z0-9_-]+~' \
-        | sed 's/~//g' \
-        | grep -v '\-template$' \
-        | sort -u > "$TMP_RAW_DOCS"
-else
-    # Fallback: use the old method if oq fails
-    CONFIG_SECTION=$(sed -n '/^* Configuration$/,/^* /p' "$README_FILE")
-    echo "$CONFIG_SECTION" \
-        | grep -oE '~ellama-[a-zA-Z0-9_-]+~' \
-        | sed 's/~//g' \
-        | grep -v '\-template$' \
-        | sort -u > "$TMP_RAW_DOCS"
+# Use oq to get Configuration section range when available
+CONFIG_SECTION_RANGE=""
+if command -v oq >/dev/null 2>&1; then
+    CONFIG_SECTION_RANGE=$(oq "$README_FILE" ".section('Configuration')" 2>/dev/null | head -1 || true)
 fi
 
-# Filter: only keep variables that are actual defcustoms
-# This eliminates false positives like ellama-ask-about, ellama-chat, etc.
+START_LINE=""
+END_LINE=""
+if [ -n "$CONFIG_SECTION_RANGE" ]; then
+    # Format: "* Configuration (lines 310:1300)"
+    START_LINE=$(echo "$CONFIG_SECTION_RANGE" | sed -n 's/.*lines \([0-9][0-9]*\):.*/\1/p')
+    END_LINE=$(echo "$CONFIG_SECTION_RANGE" | sed -n 's/.*lines [0-9][0-9]*:\([0-9][0-9]*\)).*/\1/p')
+fi
+
+# Extract Configuration section text
+if [ -n "$START_LINE" ] && [ -n "$END_LINE" ]; then
+    CONFIG_SECTION=$(sed -n "${START_LINE},${END_LINE}p" "$README_FILE")
+else
+    # Fallback when oq is unavailable or did not return line bounds
+    CONFIG_SECTION=$(sed -n '/^\* Configuration$/,/^\* /p' "$README_FILE")
+fi
+
+# Extract all ~ellama-variablename~ mentions for Check 1, and list-item headings
+# ("- ~ellama-...~:") for Check 2 so stale removed defcustoms are caught.
+echo "$CONFIG_SECTION" \
+    | grep -oE '~ellama-[a-zA-Z0-9_-]+~' \
+    | sed 's/~//g' \
+    | grep -v '\-template$' \
+    | sort -u > "$TMP_RAW_DOCS" || true
+
+DOC_LIST_ITEMS=$(mktemp)
+trap "rm -f '$DEF_CUSTOM_FILE' '$DEF_VAR_FILE' '$DOCUMENTED_FILE' '$TMP_RAW_DOCS' '$DOC_LIST_ITEMS'" EXIT
+echo "$CONFIG_SECTION" \
+    | sed -n 's/^[[:space:]]*- ~\(ellama-[a-zA-Z0-9_-]*\)~:.*/\1/p' \
+    | grep -v '\-template$' \
+    | sort -u > "$DOC_LIST_ITEMS" || true
+
+# Filter raw mentions to actual defcustoms for Check 1
 while IFS= read -r var; do
+    [ -z "$var" ] && continue
     if grep -qx "$var" "$DEF_CUSTOM_FILE"; then
         echo "$var" >> "$DOCUMENTED_FILE"
     fi
@@ -113,8 +135,8 @@ echo ""
 # --- Step 4: Check 2 - Are all documented variables actual defcustoms? ---
 echo "--- Check 2: Are all documented variables actual defcustoms? ---"
 
-# Find documented variables that are NOT actual defcustoms
-NO_DEF_CUSTOM=$(comm -23 "$DOCUMENTED_FILE" "$DEF_CUSTOM_FILE")
+# Compare list-item documented options against defined defcustom/defvar symbols
+NO_DEF_CUSTOM=$(comm -23 "$DOC_LIST_ITEMS" "$DEF_VAR_FILE")
 
 if [ -z "$NO_DEF_CUSTOM" ]; then
     echo "PASS: All documented variables correspond to defcustom symbols."

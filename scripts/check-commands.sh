@@ -59,16 +59,21 @@ echo ""
 # --- Step 2: Extract documented commands from README.org Commands section ---
 echo "--- Extracting documented commands from README.org Commands section ---"
 
-# Use oq to get Commands section range
-COMMANDS_SECTION_RANGE=$(oq "$README_FILE" ".section('Commands')" 2>&1 | head -1 || true)
+# Use oq to get Commands section range when available
+COMMANDS_SECTION_RANGE=""
+if command -v oq >/dev/null 2>&1; then
+    COMMANDS_SECTION_RANGE=$(oq "$README_FILE" ".section('Commands')" 2>/dev/null | head -1 || true)
+fi
+
+START_LINE=""
+END_LINE=""
+if [ -n "$COMMANDS_SECTION_RANGE" ]; then
+    START_LINE=$(echo "$COMMANDS_SECTION_RANGE" | sed -n 's/.*lines \([0-9][0-9]*\):.*/\1/p')
+    END_LINE=$(echo "$COMMANDS_SECTION_RANGE" | sed -n 's/.*lines [0-9][0-9]*:\([0-9][0-9]*\)).*/\1/p')
+fi
 
 # Extract lines from Commands section
-if [ -n "$COMMANDS_SECTION_RANGE" ]; then
-    # Parse line range
-    START_LINE=$(echo "$COMMANDS_SECTION_RANGE" | sed -n 's/.*lines \([0-9]*\):.*/\1/p')
-    END_LINE=$(echo "$COMMANDS_SECTION_RANGE" | sed -n 's/.*lines [0-9]*:\([0-9]*\)).*/\1/p')
-
-    # Extract documented commands
+if [ -n "$START_LINE" ] && [ -n "$END_LINE" ]; then
     sed -n "${START_LINE},${END_LINE}p" "$README_FILE" \
         | grep -oE '~ellama-[a-zA-Z0-9_-]+~' \
         | sed 's/~//g' \

@@ -1314,16 +1314,21 @@ File: ellama.info,  Node: Task Tool Subagents,  Next: Plan-and-Act Agent Loop,  
 4.6 Task Tool Subagents
 =======================
 
-Ellama provides two tools for delegating work to an asynchronous
-sub-agent.  Use ‘task’ with a free-form prompt and ‘task_from_template’
-with a prompt template.  Keeping these call shapes separate makes both
-arguments and validation errors easier for local models to follow.
+Ellama provides three tools for working with asynchronous sub-agents.
+Use ‘task’ with a free-form prompt, ‘task_from_template’ with a prompt
+template, and ‘follow_up_task’ to send a follow-up question or extra
+task to an existing sub-agent session.  Keeping these call shapes
+separate makes both arguments and validation errors easier for local
+models to follow.
 
-Both tools return control to the parent model immediately.  The
+All three tools return control to the parent model immediately.  The
 sub-agent reports its final result by calling the injected
-‘report_result’ tool.  If it finishes a turn without reporting a result,
-Ellama sends ‘ellama-tools-subagent-continue-prompt’ until the task is
-complete or ‘ellama-tools-subagent-default-max-steps’ is reached.
+‘report_result’ tool.  Ellama prepends ‘Subagent session_id: <id>’ to
+every returned sub-agent result so the main agent can reference that
+session later.  If a sub-agent finishes a turn without reporting a
+result, Ellama sends ‘ellama-tools-subagent-continue-prompt’ until the
+task is complete or ‘ellama-tools-subagent-default-max-steps’ is
+reached.
 
 Each sub-agent runs in its own Ellama session.  When
 ‘ellama-display-session-buffer-on-generation’ is non-nil, Ellama
@@ -1394,6 +1399,23 @@ Template resolution is intentionally scoped:
 This keeps large prompts out of the main agent context while still
 letting skills bundle reusable task prompts next to their ‘SKILL.md’
 files.
+
+Use ‘follow_up_task’ to ask a follow-up question, clarify requirements,
+or assign another step to an existing sub-agent without losing its
+conversation context:
+
+     {
+       "session_id": "subagent-session-id",
+       "description": "Check error handling in the parser too and report what you find."
+     }
+
+‘follow_up_task’ resets the sub-agent's step counter, loop state, and
+‘report_result’ callback, then starts a fresh agentic loop inside the
+same sub-agent session so it must finish the new request and report a
+new result.  If the sub-agent is still finishing its closing turn right
+after ‘report_result’, Ellama queues the follow-up and starts it as soon
+as that turn finishes.  A parent session can only follow up sub-agents
+it started, and sub-agents cannot call ‘follow_up_task’ themselves.
 
 
 File: ellama.info,  Node: Plan-and-Act Agent Loop,  Next: Edit Tool Shell Hooks,  Prev: Task Tool Subagents,  Up: Configuration
@@ -1585,8 +1607,23 @@ Key settings:
      tool call exceeds this limit or the local input scan is incomplete.
    • ‘ellama-tools-irreversible-unknown-tool-action’: Default action for
      unknown MCP tools (‘warn’ or ‘allow’).
+   • ‘ellama-tools-irreversible-tool-effects’: Alist mapping full MCP
+     tool identities (such as ‘"mcp-files/copy_file"’) to local effect
+     contracts (‘local-copy’, ‘local-batch’, ‘event-publication’,
+     ‘release-publication’, ‘money-transfer’, or ‘sqlite-script’).  Set
+     this only for tools whose argument semantics you have verified.
+   • ‘ellama-tools-irreversible-shell-command-effects’: Alist mapping
+     trusted local CLI program names (such as ‘"sandwalk"’) or absolute
+     executable paths to ‘local-reversible’ or a plist ‘(:effect
+     local-reversible :subcommands ...)’.  Only simple literal shell
+     commands without pipes, chaining, redirections, or expansions
+     match.  Set this only for local CLI tools whose effects you trust.
    • ‘ellama-tools-irreversible-require-typed-confirm’: Require typed
      phrase for irreversible warnings.
+   • ‘ellama-tools-irreversible-typed-confirm-phrase’: Exact phrase you
+     must type to confirm an irreversible warning when
+     ‘ellama-tools-irreversible-require-typed-confirm’ is enabled
+     (default ‘"I UNDERSTAND THIS CANNOT BE UNDONE"’).
    • ‘ellama-tools-irreversible-project-overrides-enabled’: Enable
      project-local irreversible override policy.
    • ‘ellama-tools-irreversible-project-overrides-file’: Project policy
@@ -3136,41 +3173,41 @@ Node: Image Input52293
 Node: Audio Input54608
 Node: macOS microphone permission57276
 Node: Task Tool Subagents59437
-Node: Plan-and-Act Agent Loop63343
-Node: Edit Tool Shell Hooks65924
-Node: DLP for Tool Input/Output68217
-Node: How Ellama handles findings75357
-Node: The irreversible-action decision model76715
-Node: File overwrites and backups79888
-Node: Moving files to the trash82419
-Node: SRT Filesystem Policy for Tools91691
-Node: Context Management97362
-Node: Transient Menus for Context Management98430
-Node: Managing the Context100504
-Node: Considerations101279
-Node: Minor modes101606
-Node: ellama-context-header-line-mode102118
-Node: ellama-context-header-line-global-mode102736
-Node: ellama-context-mode-line-mode103140
-Node: ellama-context-mode-line-global-mode103719
-Node: ellama-session-header-line-mode104113
-Node: ellama-session-mode-line-mode104617
-Node: Using Blueprints105044
-Node: Key Components105440
-Node: Creating and Managing105799
-Node: Blueprint Files106437
-Node: Variables106856
-Node: Keymap and Mode107192
-Node: Transient Menus107716
-Node: Running Blueprints Programmatically108230
-Node: MCP Integration108784
-Node: Agent Skills110578
-Node: Directory Structure110977
-Node: Creating a Skill111957
-Node: How It Works112347
-Node: Acknowledgments112753
-Node: Contributions113439
-Node: GNU Free Documentation License113964
+Node: Plan-and-Act Agent Loop64410
+Node: Edit Tool Shell Hooks66991
+Node: DLP for Tool Input/Output69284
+Node: How Ellama handles findings77501
+Node: The irreversible-action decision model78859
+Node: File overwrites and backups82032
+Node: Moving files to the trash84563
+Node: SRT Filesystem Policy for Tools93835
+Node: Context Management99506
+Node: Transient Menus for Context Management100574
+Node: Managing the Context102648
+Node: Considerations103423
+Node: Minor modes103750
+Node: ellama-context-header-line-mode104262
+Node: ellama-context-header-line-global-mode104880
+Node: ellama-context-mode-line-mode105284
+Node: ellama-context-mode-line-global-mode105863
+Node: ellama-session-header-line-mode106257
+Node: ellama-session-mode-line-mode106761
+Node: Using Blueprints107188
+Node: Key Components107584
+Node: Creating and Managing107943
+Node: Blueprint Files108581
+Node: Variables109000
+Node: Keymap and Mode109336
+Node: Transient Menus109860
+Node: Running Blueprints Programmatically110374
+Node: MCP Integration110928
+Node: Agent Skills112722
+Node: Directory Structure113121
+Node: Creating a Skill114101
+Node: How It Works114491
+Node: Acknowledgments114897
+Node: Contributions115583
+Node: GNU Free Documentation License116108
 
 End Tag Table
 

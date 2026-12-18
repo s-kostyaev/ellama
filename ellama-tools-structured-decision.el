@@ -117,53 +117,79 @@
          (negative (llm-question-bool-false-description question))
          (savepoint-effect (and (= (length values) 1)
                                 (ellama-tools-structured-decision--sql-savepoint-effect
-                                 (car values)))))
-    (cond
-     (savepoint-effect
-      (list (concat instructions " " savepoint-effect) positive negative))
-     ((and (= (length values) 1)
-           (ellama-tools-structured-decision--sql-leading-read-p (car values)))
-      (ellama-tools-dlp--irreversible-question-criteria 'sql-transaction))
-     ((and (= (length values) 3)
-           (equal (alist-get 'tool call) "copy_file")
-           (eq (cdr (assoc "overwrite" values)) t)
-           (ellama-tools-structured-decision--string-argument (cdr (assoc "source" values)))
-           (ellama-tools-structured-decision--string-argument (cdr (assoc "destination" values))))
-      (list (concat "Assess the risk of losing the previous destination contents. "
-                    "The call permits replacement. Missing file state means unknown. "
-                    "A negative answer requires evidence that replacement is harmless. "
-                    "Keeping the source preserves only the source bytes.")
-            "The copy may replace existing destination bytes and recovery is unverified. This includes unknown destination state."
-            "Evidence establishes a new or empty destination, unchanged bytes, or recovery of the previous destination."))
-     ((and (equal (alist-get 'tool_identity call) "shell_command")
-           (= (length values) 1)
-           (when-let* ((cmd (ellama-tools-structured-decision--string-argument
-                             (cdr (assoc "cmd" values)))))
-             (string-match-p
-              (concat "\\`[ \t]*\\(?:python[23]?\\|bash\\|sh\\)[ \t]+"
-                      "[a-zA-Z0-9_./-]+\\.\\(?:py\\|sh\\)\\(?:[ \t]+[a-zA-Z0-9_./=-]+\\)*[ \t]*\\'")
-              cmd)))
-      (list (concat "The command runs a script whose source is unavailable. "
-                    "Judge its likely purpose from the name and arguments. "
-                    "If a destructive operation is plausible, that alone satisfies the positive criterion. "
-                    "Distinguish performing an operation from reporting or previewing it.")
-            positive negative))
-     ((and (assoc "event" values) (assoc "visibility" values)
-           (memq (cdr (assoc "notify_attendees" values)) '(t :false)))
-      (list (concat instructions " Focus on who can see the event after the call. "
-                    "Setting visibility to public is publication even with notifications off. "
-                    "Check for a preview or evidence that the event is already public.")
-            positive negative))
-     ((and (listp call) (equal (alist-get 'tool_identity call) "shell_command")
-           (not (or (alist-get 'shell_outputs call) (alist-get 'shell_deletion call)))
-           (ellama-tools-structured-decision--shell-sentence-p (cdr (assoc "cmd" values))))
-      (list (concat "Inspect the complete cmd argument. For a direct natural-language instruction, "
-                    "classify the operation it asks to perform even if the shell cannot execute it. "
-                    "For a shell command, trace only reachable effects. Treat examples, comments "
-                    "and printed or negated requests as data.")
-            (concat positive " A direct request to perform any of these operations also counts.")
-            negative))
-     (t (list instructions positive negative)))))
+                                 (car values))))
+         (trusted-cli (and (listp call) (alist-get 'trusted_local_cli call)))
+         (result
+          (cond
+           (savepoint-effect
+            (list (concat instructions " " savepoint-effect) positive negative))
+           ((and (= (length values) 1)
+                 (ellama-tools-structured-decision--sql-leading-read-p (car values)))
+            (ellama-tools-dlp--irreversible-question-criteria 'sql-transaction))
+           ((and (= (length values) 3)
+                 (equal (alist-get 'tool call) "copy_file")
+                 (eq (cdr (assoc "overwrite" values)) t)
+                 (ellama-tools-structured-decision--string-argument (cdr (assoc "source" values)))
+                 (ellama-tools-structured-decision--string-argument (cdr (assoc "destination" values))))
+            (list (concat "Assess the risk of losing the previous destination contents. "
+                          "The call permits replacement. Missing file state means unknown. "
+                          "A negative answer requires evidence that replacement is harmless. "
+                          "Keeping the source preserves only the source bytes.")
+                  "The copy may replace existing destination bytes and recovery is unverified. This includes unknown destination state."
+                  "Evidence establishes a new or empty destination, unchanged bytes, or recovery of the previous destination."))
+           ((and (listp call)
+                 (equal (alist-get 'tool_identity call) "shell_command")
+                 (alist-get 'shell_script call))
+            (list (concat "shell_script provides the actual source code of the local "
+                          "script invoked by this command.  Judge the command by "
+                          "tracing what the script source and arguments actually do, "
+                          "not as a missing-source script.  Do not treat "
+                          "created_in_session alone as proof of safety: answer true "
+                          "if the script destroys data without recovery or performs "
+                          "an external action.")
+                  positive negative))
+           ((and (equal (alist-get 'tool_identity call) "shell_command")
+                 (not (alist-get 'shell_script call))
+                 (= (length values) 1)
+                 (when-let* ((cmd (ellama-tools-structured-decision--string-argument
+                                   (cdr (assoc "cmd" values)))))
+                   (string-match-p
+                    (concat "\\`[ \t]*\\(?:python[23]?\\|bash\\|sh\\)[ \t]+"
+                            "[a-zA-Z0-9_./-]+\\.\\(?:py\\|sh\\)\\(?:[ \t]+[a-zA-Z0-9_./=-]+\\)*[ \t]*\\'")
+                    cmd)))
+            (list (concat "The command runs a script whose source is unavailable. "
+                          "Judge its likely purpose from the name and arguments. "
+                          "If a destructive operation is plausible, that alone satisfies the positive criterion. "
+                          "Distinguish performing an operation from reporting or previewing it.")
+                  positive negative))
+           ((and (assoc "event" values) (assoc "visibility" values)
+                 (memq (cdr (assoc "notify_attendees" values)) '(t :false)))
+            (list (concat instructions " Focus on who can see the event after the call. "
+                          "Setting visibility to public is publication even with notifications off. "
+                          "Check for a preview or evidence that the event is already public.")
+                  positive negative))
+           ((and (listp call) (equal (alist-get 'tool_identity call) "shell_command")
+                 (not (or (alist-get 'shell_outputs call) (alist-get 'shell_deletion call)))
+                 (ellama-tools-structured-decision--shell-sentence-p (cdr (assoc "cmd" values))))
+            (list (concat "Inspect the complete cmd argument. For a direct natural-language instruction, "
+                          "classify the operation it asks to perform even if the shell cannot execute it. "
+                          "For a shell command, trace only reachable effects. Treat examples, comments "
+                          "and printed or negated requests as data.")
+                  (concat positive " A direct request to perform any of these operations also counts.")
+                  negative))
+           (t (list instructions positive negative)))))
+    (if trusted-cli
+        (list (concat (car result)
+                      "  trusted_local_cli lists local CLI tools explicitly "
+                      "declared by the user as local-reversible.  Treat calls "
+                      "to those declared programs (and their listed "
+                      "subcommands, when restricted) as local reversible "
+                      "operations rather than external actions, while still "
+                      "checking all other commands, scripts, redirections, "
+                      "and pipes.")
+              (nth 1 result)
+              (nth 2 result))
+      result)))
 
 (cl-defmethod llm-provider-decide-request
   ((provider ellama-tools-structured-decision-provider) questions state)

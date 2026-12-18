@@ -45,6 +45,10 @@
 (declare-function ellama-session-extra "ellama" (session))
 (declare-function ellama-session-id "ellama" (session))
 (declare-function ellama--session-uid "ellama" (session))
+(declare-function ellama--active-session-by-id "ellama" (id))
+(declare-function ellama--active-session-by-uid "ellama" (uid))
+(declare-function ellama--session-request-active-p
+                  "ellama" (session &optional buffer))
 (declare-function ellama-session-provider "ellama" (session))
 (declare-function ellama-get-session-buffer "ellama" (id))
 (declare-function ellama-get-nick-prefix-for-mode "ellama" ())
@@ -68,6 +72,7 @@
 (defvar ellama-user-nick)
 (defvar ellama--current-session)
 (defvar ellama--current-session-id)
+(defvar ellama--current-session-uid)
 (defvar auto-revert-mode)
 
 (defvar ellama-tools-available nil
@@ -455,7 +460,7 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
     ("explorer"
      :system "Explore, inspect, and report findings. Do not modify files."
      :tools ("session_file" "read_file" "directory_tree" "grep" "grep_in_file"
-             "count_lines" "lines_range" "project_root" "shell_command"))
+             "count_lines" "lines_range" "project_root"))
 
     ("coder"
      :system "You are an expert software developer. Make precise changes."
@@ -474,36 +479,64 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
   :group 'ellama)
 
 (defun ellama-tools--subagent-task-tool-p (tool)
-  "Return non-nil when TOOL can spawn a sub-agent."
-  (member (llm-tool-name tool) '("task" "task_from_template")))
+  "Return non-nil when TOOL can spawn or continue a sub-agent."
+  (member (llm-tool-name tool) '("task" "task_from_template" "follow_up_task")))
+
+(defun ellama-tools--parent-allowed-tool-names ()
+  "Return tool names allowed by the active parent session, or nil if unbounded."
+  (let* ((session (ellama-tools--active-session))
+         (session-tools (and (ellama-session-p session)
+                             (plist-get (ellama-session-extra session) :tools)))
+         (source (or session-tools ellama-tools-enabled)))
+    (when source
+      (delq nil (mapcar (lambda (tool)
+                          (when (llm-tool-p tool)
+                            (llm-tool-name tool)))
+                        source)))))
 
 (defun ellama-tools--for-role (role)
-  "Resolve tools allowed for ROLE."
+  "Resolve tools allowed for ROLE without escalating parent privileges."
   (let* ((cfg (cdr (assoc role ellama-tools-subagent-roles)))
-         (tools (plist-get cfg :tools)))
-    (cond
-     ((eq tools :all)
-      (cl-remove-if #'ellama-tools--subagent-task-tool-p
-                    ellama-tools-available))
-     ((listp tools)
-      (cl-remove-if-not
-       (lambda (tool) (member (llm-tool-name tool) tools))
-       ellama-tools-available))
-     (t
-      nil))))
+         (tools (plist-get cfg :tools))
+         (parent-names (ellama-tools--parent-allowed-tool-names))
+         (resolved
+          (cond
+           ((eq tools :all)
+            (cl-remove-if #'ellama-tools--subagent-task-tool-p
+                          ellama-tools-available))
+           ((listp tools)
+            (cl-remove-if-not
+             (lambda (tool) (member (llm-tool-name tool) tools))
+             ellama-tools-available))
+           (t
+            nil))))
+    (if parent-names
+        (cl-remove-if-not
+         (lambda (tool) (member (llm-tool-name tool) parent-names))
+         resolved)
+      resolved)))
 
 (defun ellama-tools--provider-for-role (role)
   "Resolve provider for ROLE."
   (let* ((cfg (cdr (assoc role ellama-tools-subagent-roles)))
-         (provider (plist-get cfg :provider)))
-    (if (not provider)
-        ellama-provider
-      (while (not (llm-standard-provider-p provider))
-        (setq provider (eval provider)))
-      provider)))
+         (provider (plist-get cfg :provider))
+         (depth 0))
+    (while (and provider
+                (< depth 8)
+                (not (llm-standard-provider-p provider)))
+      (let ((next (if (symbolp provider)
+                      (and (boundp provider) (symbol-value provider))
+                    (eval provider))))
+        (if (eq next provider)
+            (setq provider nil)
+          (setq provider next)))
+      (setq depth (1+ depth)))
+    (if (llm-standard-provider-p provider)
+        provider
+      ellama-provider)))
 
-(defvar-local ellama-tools-confirm-allowed (make-hash-table)
-  "Contains hash table of allowed functions.
+(defvar-local ellama-tools-confirm-allowed nil
+  "Buffer-local hash table of allowed functions.
 Key is a function name symbol.  Value is a boolean t.")
 
 (defconst ellama-tools--call-log-buffer-name "*Ellama Tool Call Logs*"
@@ -532,7 +565,8 @@ buffer (v) before deciding.  Returns the result of FUNCTION if
 approved, \"Forbidden by the user\" otherwise.
 For async tools (callback as first argument), pass string results to the
 callback and return nil."
-  (let ((confirmation (gethash function ellama-tools-confirm-allowed nil)))
+  (let ((confirmation (and (hash-table-p ellama-tools-confirm-allowed)
+                           (gethash function ellama-tools-confirm-allowed nil))))
     (cond
      ;; If user has approved all calls, just execute the function
      ((or confirmation
@@ -607,6 +641,8 @@ callback and return nil."
                  ;; Always - remember approval and execute function
                  ((eq answer ?a)
                   (setq decision "accepted")
+                  (unless (hash-table-p ellama-tools-confirm-allowed)
+                    (setq-local ellama-tools-confirm-allowed (make-hash-table)))
                   (puthash function t ellama-tools-confirm-allowed)
                   (setq result (apply function args))
                   nil) ;; done
@@ -971,6 +1007,7 @@ OUTPUT-CONTEXT may include source metadata under `:source-info'."
           (when (fboundp 'ellama-tools-dlp--record-incident)
             (ellama-tools-dlp--record-incident
              (list :type 'output-budget-truncation
+                   :timestamp (format-time-string "%FT%T%z")
                    :tool-name tool-name
                    :action 'truncate
                    :line-count (plist-get truncation :total-lines)
@@ -2056,10 +2093,13 @@ TARGET matches a path that the detector can resolve locally."
                               :message (or message
                                            (format "DLP blocked input for %s"
                                                    tool-name))
+                              :findings (plist-get scan :findings)
                               :irreversible irreversible-finding
                               :overwrite-risk shell-risk
                               :audit-sink-failure
-                              (plist-get verdict :audit-sink-failure))))
+                              (plist-get verdict :audit-sink-failure)
+                              :original-action
+                              (plist-get verdict :original-action))))
                 ((and (eq action 'warn-strong)
                       (not warn-strong-message))
                  (setq warn-strong-message
@@ -2128,6 +2168,325 @@ Set this only for implementations whose argument semantics you know."
                                     (const event-publication) (const release-publication)
                                     (const money-transfer) (const sqlite-script)))
   :group 'ellama-tools-dlp)
+
+(defcustom ellama-tools-irreversible-shell-command-effects nil
+  "Known local effect contracts for trusted CLI programs in `shell_command'.
+Each entry is (PROGRAM . SPEC), where PROGRAM is a bare command name such
+as \"sandwalk\" or an absolute executable path.  SPEC is either the symbol
+`local-reversible' or a plist with keys:
+- `:effect': currently `local-reversible'.
+- `:subcommands': optional list of allowed leading subcommand token lists,
+  such as \\='((\"init\") (\"status\") (\"plan\") (\"step\" \"claim\")
+  (\"continue\")).  When nil, any simple invocation of PROGRAM matches.
+
+Only simple literal shell commands without pipes, command chaining,
+subshells, redirections, or shell variable/command expansion match, so
+shell metacharacters always fall back to normal irreversible checks.
+Set this only for local CLI tools whose effects you know and trust."
+  :type '(alist :key-type string
+                :value-type (choice
+                             (const local-reversible)
+                             (plist :key-type symbol
+                                    :value-type sexp)))
+  :group 'ellama-tools-dlp)
+
+(defconst ellama-tools--shell-script-max-inspect-bytes 4096
+  "Maximum local script size in bytes included in irreversible decision state.")
+
+(defconst ellama-tools--shell-unsafe-env-vars
+  '("BASH_ENV" "ENV" "SHELLOPTS" "CDPATH" "IFS" "PATH"
+    "LD_PRELOAD" "LD_LIBRARY_PATH" "DYLD_INSERT_LIBRARIES" "DYLD_LIBRARY_PATH"
+    "PYTHONPATH" "PYTHONSTARTUP" "PERL5OPT" "RUBYOPT" "NODE_OPTIONS")
+  "Environment variable names rejected in simple shell command contracts.")
+
+(defun ellama-tools--shell-split-literal-words (text)
+  "Split TEXT into literal shell words without active shell syntax.
+Return a list of decoded strings, or nil when TEXT has unsupported
+metacharacters, expansions, or unterminated quotes."
+  (when (and (stringp text)
+             (not (string-match-p "[\r\n\0]" text)))
+    (let ((len (length text))
+          (pos 0)
+          words
+          failed)
+      (while (and (not failed) (< pos len))
+        (while (and (< pos len) (memq (aref text pos) '(?\s ?\t)))
+          (setq pos (1+ pos)))
+        (when (< pos len)
+          (let ((parts nil))
+            (while (and (not failed)
+                        (< pos len)
+                        (not (memq (aref text pos) '(?\s ?\t))))
+              (let ((ch (aref text pos)))
+                (cond
+                 ((eq ch ?\')
+                  (let ((end (cl-position ?\' text :start (1+ pos))))
+                    (if end
+                        (progn
+                          (push (substring text (1+ pos) end) parts)
+                          (setq pos (1+ end)))
+                      (setq failed t))))
+                 ((eq ch ?\")
+                  (let ((end (cl-position ?\" text :start (1+ pos))))
+                    (if (and end
+                             (not (string-match-p
+                                   "[$`\\\\!]"
+                                   (substring text (1+ pos) end))))
+                        (progn
+                          (push (substring text (1+ pos) end) parts)
+                          (setq pos (1+ end)))
+                      (setq failed t))))
+                 (t
+                  (let ((start pos))
+                    (while (and (< pos len)
+                                (not (memq (aref text pos) '(?\s ?\t ?\' ?\"))))
+                      (setq pos (1+ pos)))
+                    (let ((chunk (substring text start pos)))
+                      (if (string-match-p
+                           "\\`[a-zA-Z0-9_./:@%+=,-]+\\'" chunk)
+                          (push chunk parts)
+                        (setq failed t))))))))
+            (unless failed
+              (push (apply #'concat (nreverse parts)) words)))))
+      (unless failed
+        (nreverse words)))))
+
+(defun ellama-tools--shell-safe-env-assignment-p (word)
+  "Return non-nil when WORD is a safe literal NAME=VALUE assignment."
+  (when (string-match "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)\\'" word)
+    (let ((name (match-string 1 word)))
+      (and (not (member name ellama-tools--shell-unsafe-env-vars))
+           (not (string-prefix-p "BASH_FUNC_" name))))))
+
+(defun ellama-tools--shell-parse-simple-command (command)
+  "Parse simple literal COMMAND with optional leading `cd DIR &&' and env vars.
+Return plist `(:dir DIR :words WORDS)' when COMMAND is a single literal
+command without active shell syntax, or nil otherwise."
+  (when (and (stringp command)
+             (<= (string-bytes command) ellama-tools-dlp-max-scan-size)
+             (ellama-tools--posix-shell-p)
+             (not (or (getenv "BASH_ENV") (getenv "ENV") (getenv "SHELLOPTS")))
+             (not (seq-some (lambda (entry)
+                              (or (string-prefix-p "BASH_FUNC_" entry)
+                                  (string-match-p "=()[ \t]*{" entry)))
+                            process-environment)))
+    (let ((trimmed (string-trim command))
+          dir
+          rest
+          failed)
+      (if (string-match "\\`cd[ \t]+\\(.*?\\)[ \t]*&&[ \t]*\\(.*\\)\\'" trimmed)
+          (let ((cd-words (ellama-tools--shell-split-literal-words
+                           (match-string 1 trimmed))))
+            (if (and (= (length cd-words) 1)
+                     (not (string-empty-p (car cd-words)))
+                     (not (string-prefix-p "-" (car cd-words))))
+                (setq dir (car cd-words)
+                      rest (match-string 2 trimmed))
+              (setq failed t)))
+        (setq rest trimmed))
+      (unless failed
+        (when-let* ((words (ellama-tools--shell-split-literal-words rest)))
+          (while (and words
+                      (ellama-tools--shell-safe-env-assignment-p (car words)))
+            (setq words (cdr words)))
+          (when (and words
+                     (not (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*="
+                                          (car words))))
+            (list :dir dir :words words)))))))
+
+(defun ellama-tools--shell-subcommand-match-p (args allowed-subcommands)
+  "Return non-nil when ARGS begin with one of ALLOWED-SUBCOMMANDS."
+  (cl-some
+   (lambda (prefix)
+     (let ((tokens (if (stringp prefix) (list prefix) prefix)))
+       (and (consp tokens)
+            (>= (length args) (length tokens))
+            (cl-every #'equal tokens (seq-take args (length tokens))))))
+   allowed-subcommands))
+
+(defun ellama-tools--shell-readonly-filter-stage-p (stage)
+  "Return non-nil when pipeline STAGE is a pure read-only stdout filter."
+  (when-let* ((words (ellama-tools--shell-split-literal-words
+                      (string-trim stage)))
+              (prog (car words))
+              (args (cdr words)))
+    (pcase prog
+      ("cat" (null args))
+      ((or "head" "tail")
+       (let ((ok t)
+             (rest args))
+         (while (and ok rest)
+           (let ((arg (car rest)))
+             (cond
+              ((string-match-p "\\`-[0-9]+\\'" arg)
+               (setq rest (cdr rest)))
+              ((member arg '("-n" "-c"))
+               (if (and (cadr rest)
+                        (string-match-p "\\`[+-]?[0-9]+\\'" (cadr rest)))
+                   (setq rest (cddr rest))
+                 (setq ok nil)))
+              ((string-match-p "\\`-[nc][+-]?[0-9]+\\'" arg)
+               (setq rest (cdr rest)))
+              (t (setq ok nil)))))
+         ok))
+      ("wc"
+       (cl-every (lambda (arg)
+                   (string-match-p "\\`-[lwcLm]+\\'" arg))
+                 args))
+      (_ nil))))
+
+(defun ellama-tools--shell-strip-readonly-tail (command)
+  "Strip optional `2>&1' and pure read-only stdout filter pipes from COMMAND.
+Return the leading command string when every trailing pipe stage is a pure
+read-only filter, or nil when COMMAND contains unsupported pipe syntax."
+  (when (and (stringp command)
+             (not (string-match-p "[\r\n\0]" command)))
+    (let* ((trimmed (string-trim command))
+           (stages (ellama-tools--shell-pipeline-stages trimmed)))
+      (cond
+       ((null stages)
+        (if (string-match "\\`\\(.*?\\)[ \t]+2>&1\\'" trimmed)
+            (string-trim (match-string 1 trimmed))
+          trimmed))
+       ((cl-every #'ellama-tools--shell-readonly-filter-stage-p (cdr stages))
+        (let ((first (string-trim (car stages))))
+          (if (string-match "\\`\\(.*?\\)[ \t]+2>&1\\'" first)
+              (string-trim (match-string 1 first))
+            first)))
+       (t nil)))))
+
+(defun ellama-tools--trusted-local-cli-summary ()
+  "Return vector of user-configured local CLI contracts for decision evaluation."
+  (when ellama-tools-irreversible-shell-command-effects
+    (let ((entries
+           (delq nil
+                 (mapcar
+                  (lambda (entry)
+                    (let* ((program (car entry))
+                           (spec (cdr entry))
+                           (effect (if (symbolp spec)
+                                       spec
+                                     (plist-get spec :effect)))
+                           (subcommands (and (listp spec)
+                                             (plist-get spec :subcommands))))
+                      (when (and (stringp program)
+                                 (not (string-empty-p program))
+                                 (eq effect 'local-reversible))
+                        (append
+                         (list :program program
+                               :effect (symbol-name effect))
+                         (when subcommands
+                           (list :subcommands
+                                 (vconcat
+                                  (mapcar (lambda (sc)
+                                            (if (stringp sc)
+                                                (vector sc)
+                                              (vconcat sc)))
+                                          subcommands))))))))
+                  ellama-tools-irreversible-shell-command-effects))))
+      (when entries
+        (vconcat entries)))))
+
+(defun ellama-tools--registered-shell-command-effect (command)
+  "Return `safe' when COMMAND matches registered local CLI effect contracts.
+Contracts are configured in `ellama-tools-irreversible-shell-command-effects'."
+  (when ellama-tools-irreversible-shell-command-effects
+    (when-let* ((base-cmd (ellama-tools--shell-strip-readonly-tail command))
+                (parsed (ellama-tools--shell-parse-simple-command base-cmd))
+                (words (plist-get parsed :words))
+                (program (car words))
+                (entry (assoc program
+                              ellama-tools-irreversible-shell-command-effects))
+                (spec (cdr entry))
+                (effect (if (symbolp spec) spec (plist-get spec :effect))))
+      (let ((args (cdr words))
+            (subcommands (and (listp spec) (plist-get spec :subcommands))))
+        (when (and (eq effect 'local-reversible)
+                   (or (null subcommands)
+                       (ellama-tools--shell-subcommand-match-p
+                        args subcommands)))
+          'safe)))))
+
+(defun ellama-tools--shell-script-token (words)
+  "Return script file token from parsed simple shell WORDS, or nil."
+  (let* ((prog (car words))
+         (base (and prog (file-name-nondirectory prog))))
+    (cond
+     ((and (member prog '("bash" "sh" "zsh" "python" "python2" "python3"
+                          "/bin/bash" "/bin/sh" "/bin/zsh"
+                          "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/zsh"
+                          "/usr/bin/python" "/usr/bin/python3"))
+           (stringp (cadr words))
+           (not (string-empty-p (cadr words)))
+           (not (string-prefix-p "-" (cadr words))))
+      (cadr words))
+     ((and (stringp prog)
+           (or (string-prefix-p "./" prog)
+               (string-prefix-p "/" prog))
+           base
+           (string-match-p "\\.\\(?:sh\\|bash\\|zsh\\|py\\)\\'" base))
+      prog))))
+
+(defun ellama-tools--shell-script-observation (command)
+  "Return bounded local script source metadata for shell COMMAND, or nil.
+Only readable regular non-symlink local files within size limits that pass
+access controls and contain no secrets or prompt-injection findings are
+returned."
+  (ignore-errors
+    (when-let* ((parsed (ellama-tools--shell-parse-simple-command command))
+                (words (plist-get parsed :words))
+                (script-token (ellama-tools--shell-script-token words))
+                (dir (plist-get parsed :dir))
+                ((not (file-remote-p default-directory)))
+                ((or (null dir) (not (file-remote-p dir))))
+                ((not (file-remote-p script-token))))
+      (let* ((base-dir (if dir
+                           (expand-file-name dir (file-truename default-directory))
+                         (file-truename default-directory)))
+             (base-dir (ellama-tools--canonical-tmp-path base-dir))
+             (expanded (expand-file-name script-token base-dir))
+             (canonical (ellama-tools--canonical-tmp-path expanded)))
+        (when (and (equal base-dir (file-truename base-dir))
+                   (not (ellama-tools--tool-check-file-access expanded 'read))
+                   (not (ellama-tools--tool-check-file-access canonical 'read))
+                   (equal canonical (file-truename canonical))
+                   (file-regular-p canonical)
+                   (file-readable-p canonical))
+          (let* ((attrs (file-attributes canonical 'integer))
+                 (size (and attrs (file-attribute-size attrs))))
+            (when (and (integerp size)
+                       (> size 0)
+                       (<= size ellama-tools--shell-script-max-inspect-bytes))
+              (let ((raw (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally
+                            canonical nil 0
+                            (1+ ellama-tools--shell-script-max-inspect-bytes))
+                           (buffer-string))))
+                (when (and (<= (length raw)
+                               ellama-tools--shell-script-max-inspect-bytes)
+                           (not (string-match-p "\0" raw)))
+                  (let* ((source (decode-coding-string raw 'utf-8))
+                         (scan-ctx (ellama-tools-dlp--make-scan-context
+                                    :direction 'output
+                                    :tool-name "read_file"
+                                    :tool-origin 'builtin
+                                    :tool-identity "read_file"
+                                    :payload-length (string-bytes source)))
+                         (findings (ellama-tools-dlp--detect-findings
+                                    source scan-ctx source)))
+                    (unless (cl-some
+                             (lambda (finding)
+                               (not (ellama-tools-dlp--irreversible-finding-p
+                                     finding)))
+                             findings)
+                      (list :path script-token
+                            :resolved_path canonical
+                            :created_in_session
+                            (if (ellama-tools--session-write-entry
+                                 (ellama-tools--active-session) canonical)
+                                t :false)
+                            :source source))))))))))))
 
 (defun ellama-tools--unrecoverable-destination-p (path)
   "Check whether PATH is a confirmed nonempty local destination without recovery."
@@ -2339,6 +2698,7 @@ Return plist with keys `:action' and optional `:message'."
                                               ((ellama-tools--literal-git-push-p command)
                                                "ir-shell-git-push")
                                               ((ellama-tools--shell-literal-list-effect command))
+                                              ((ellama-tools--registered-shell-command-effect command))
                                               (effect-args
                                                (ellama-tools--registered-tool-effect
                                                 contract effect-args)))))
@@ -2348,6 +2708,13 @@ Return plist with keys `:action' and optional `:message'."
                                                (setq shell-deletion-evidence
                                                      (ellama-tools--shell-deletion-evidence command))
                                                (plist-get shell-deletion-evidence :observation))))
+                        context (plist-put context :shell-script-observation
+                                           (when command
+                                             (lambda ()
+                                               (ellama-tools--shell-script-observation command))))
+                        context (plist-put context :trusted-local-cli
+                                           (when (or command (equal tool-name "task"))
+                                             (ellama-tools--trusted-local-cli-summary)))
                         context (plist-put context :truncated truncated)
                         context (plist-put context :sensitive-key sensitive-key))
                   (ellama-tools-dlp--irreversible-call-verdict
@@ -2617,10 +2984,11 @@ Return one of symbols `allow', `redact' or `block'."
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
   "Return best-effort redaction for warn SCAN on TEXT from TOOL-NAME."
   (let ((verdict (plist-get scan :verdict))
-        (findings (plist-get scan :findings)))
+        (findings (plist-get scan :findings))
+        (target-text (or (plist-get scan :prepared-text) text)))
     (condition-case nil
         (if findings
-            (ellama-tools-dlp--apply-redaction text findings)
+            (ellama-tools-dlp--apply-redaction target-text findings)
           (or (plist-get verdict :message)
               (format "DLP blocked output for tool %s" tool-name)))
       (error
@@ -3137,14 +3505,45 @@ EARLIER-OUTPUTS names files a preceding stage may create."
     (when (and text (string-match-p "\\`[ -~\t\n]*\\'" text))
       (secure-hash 'sha256 text))))
 
+(defun ellama-tools--canonical-tmp-path (file)
+  "Resolve leading system temporary symlink aliases on FILE.
+On macOS `/tmp' and `/var' (including variable `temporary-file-directory') are
+system symlinks to `/private/tmp' and `/private/var'."
+  (let ((result file)
+        (prefixes (delete-dups
+                   (delq nil
+                         (list "/tmp"
+                               "/var"
+                               (and (stringp temporary-file-directory)
+                                    (directory-file-name
+                                     temporary-file-directory)))))))
+    (catch 'done
+      (dolist (prefix prefixes)
+        (when (file-exists-p prefix)
+          (let* ((alias (file-name-as-directory prefix))
+                 (true (file-name-as-directory (file-truename prefix))))
+            (when (not (equal alias true))
+              (cond
+               ((equal file (directory-file-name alias))
+                (setq result (directory-file-name true))
+                (throw 'done result))
+               ((string-prefix-p alias file)
+                (setq result (concat true (substring file (length alias))))
+                (throw 'done result))))))))
+    result))
+
 (defun ellama-tools--local-write-path (path)
   "Return a canonical local PATH eligible for overwrite bookkeeping."
   (when (and (not (file-remote-p path)) (not (file-remote-p default-directory)))
-    (let ((file (expand-file-name path (file-truename default-directory))))
-      (when (and (not (ellama-tools--tool-check-file-access file 'read))
+    (let* ((expanded (expand-file-name path (file-truename default-directory)))
+           (file (ellama-tools--canonical-tmp-path expanded)))
+      (when (and (not (ellama-tools--tool-check-file-access expanded 'read))
+                 (not (ellama-tools--tool-check-file-access expanded 'write))
+                 (not (ellama-tools--tool-check-file-access file 'read))
                  (not (ellama-tools--tool-check-file-access file 'write))
                  (equal file (file-truename file)))
-        (let ((buffer (find-buffer-visiting file)))
+        (let ((buffer (or (find-buffer-visiting file)
+                          (find-buffer-visiting expanded))))
           (unless (and buffer (buffer-modified-p buffer)) file))))))
 
 (defun ellama-tools--write-stat (file)
@@ -3477,6 +3876,15 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
           "Keep the copy in place, read the file, and retry as a single-file edit.")
   "Guidance returned when a file overwrite cannot proceed.")
 
+(defconst ellama-tools--decision-model-refusal-hint
+  (concat "\nThis call was stopped by the irreversible-action check "
+          "(for example, an unverified external effect or an uninspected "
+          "command).  Do not wrap, split, obfuscate, or reroute the command "
+          "through helper scripts or subagents to bypass the check.  Use a "
+          "safer local alternative if one exists, or stop and report the "
+          "blocker to the user.")
+  "Guidance returned when the irreversible decision model stops a call.")
+
 (defun ellama-tools--dlp-refusal-hint (decision metadata values)
   "Return a safer retry for an irreversible DECISION on METADATA and VALUES."
   (when (and (plist-get decision :irreversible)
@@ -3490,7 +3898,24 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
            (ellama-tools--literal-rm-path (car values) t))
       "\nUse trash_files for this local file so it can be recovered from the trash.")
      ((or (plist-get metadata :file-editor) (plist-get decision :overwrite-risk))
-      ellama-tools--overwrite-retry-hint))))
+      ellama-tools--overwrite-retry-hint)
+     ((seq-some (lambda (finding)
+                  (equal (plist-get finding :rule-id) "ir-shell-git-push"))
+                (plist-get decision :findings))
+      "\nGit push is blocked by policy.  Do not try to wrap or bypass it; leave the local commits in place and ask the user to push manually.")
+     ((seq-some (lambda (finding)
+                  (member (plist-get finding :rule-id)
+                          '("ir-shell-rm-rf" "ir-shell-rm-rf-root" "ir-shell-rm-direct")))
+                (plist-get decision :findings))
+      "\nRecursive or direct shell deletion is blocked by policy.  Use `trash_files` for recoverable local deletions, or stop and ask the user.")
+     ((seq-some (lambda (finding)
+                  (equal (plist-get finding :rule-id) "ir-decision-model"))
+                (plist-get decision :findings))
+      ellama-tools--decision-model-refusal-hint)
+     ((seq-some (lambda (finding)
+                  (equal (plist-get finding :rule-id) "ir-decision-unavailable"))
+                (plist-get decision :findings))
+      "\nThe irreversible-action decision check failed temporarily (fail-closed).  Retry once if transient, use a simpler local tool or smaller command, or stop and report the blocker to the user."))))
 
 (defun ellama-tools--make-dlp-wrapper (func tool-plist)
   "Make DLP wrapper for FUNC using TOOL-PLIST metadata."
@@ -3522,10 +3947,13 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
                  (hint (ellama-tools--dlp-refusal-hint
                         decision tool-metadata (ellama-tools--tool-call-values async args)))
                  (audit-sink-failure
-                  (plist-get decision :audit-sink-failure)))
+                  (plist-get decision :audit-sink-failure))
+                 (original-action
+                  (plist-get decision :original-action)))
             (pcase action
               ('block
-               (if audit-sink-failure
+               (if (and audit-sink-failure
+                        (not (eq original-action 'block)))
                    (if noninteractive
                        (ellama-tools--dlp-return-message
                         async args
@@ -4510,16 +4938,32 @@ Returns the number of characters removed, or nil if none found."
         (forward-char 1)))
     (let ((count (length unexpected-pos)))
       (when (and count (cl-plusp count))
-        (dolist (pos (sort unexpected-pos #'<))
+        (dolist (pos (sort unexpected-pos #'>))
           (goto-char pos)
           (delete-char 1))
         count))))
+
+(defun ellama-tools--find-file-noselect-fresh (file-name)
+  "Visit FILE-NAME without prompting when an unmodified buffer is stale."
+  (when-let* ((existing (get-file-buffer file-name)))
+    (when (and (buffer-live-p existing)
+               (not (buffer-modified-p existing))
+               (file-exists-p file-name)
+               (not (verify-visited-file-modtime existing)))
+      (with-current-buffer existing
+        (condition-case err
+            (revert-buffer t t t)
+          (error
+           (set-visited-file-modtime)
+           (message "Ellama: unable to revert stale buffer %s: %s"
+                    file-name (error-message-string err)))))))
+  (find-file-noselect file-name))
 
 (defun ellama-tools--try-fix-unexpected-closers (text file-name)
   "Try to fix TEXT by removing unexpected closers in FILE-NAME context.
 Returns a plist with :text (fixed or original), :auto-fixed (t if fixed),
 and :validation (re-validation result of returned text)."
-  (let ((buffer (find-file-noselect file-name)))
+  (let ((buffer (ellama-tools--find-file-noselect-fresh file-name)))
     (with-current-buffer buffer
       (let ((original (buffer-string))
             (modified (buffer-modified-p))
@@ -4539,12 +4983,14 @@ and :validation (re-validation result of returned text)."
                           (list :text fixed-text
                                 :auto-fixed t
                                 :validation re-validation)
-                        (let ((original-validation (ellama-tools--syntax-validation-current-buffer)))
+                        (progn
                           (erase-buffer)
                           (insert text)
-                          (list :text text
-                                :auto-fixed nil
-                                :validation original-validation))))
+                          (let ((original-validation
+                                 (ellama-tools--syntax-validation-current-buffer)))
+                            (list :text text
+                                  :auto-fixed nil
+                                  :validation original-validation)))))
                   (let ((validation (ellama-tools--syntax-validation-current-buffer)))
                     (list :text text
                           :auto-fixed nil
@@ -4711,7 +5157,7 @@ and :validation (re-validation result of returned text)."
 
 (defun ellama-tools--validate-text-in-file-buffer (file-name text)
   "Validate TEXT using the existing Emacs buffer setup for FILE-NAME."
-  (let ((buffer (find-file-noselect file-name)))
+  (let ((buffer (ellama-tools--find-file-noselect-fresh file-name)))
     (with-current-buffer buffer
       (let ((original (buffer-string))
             (modified (buffer-modified-p))
@@ -4855,7 +5301,7 @@ and :fixed-text fields."
 
 (defun ellama-tools--edit-shell-hooks-buffer (file-name)
   "Return buffer used to read edit shell hooks for FILE-NAME."
-  (find-file-noselect file-name))
+  (ellama-tools--find-file-noselect-fresh file-name))
 
 (defun ellama-tools--edit-shell-hooks-for-file (file-name phase)
   "Return configured edit shell hooks for FILE-NAME and PHASE."
@@ -5119,7 +5565,7 @@ buffer contents, matching their historical behavior."
         (buffer-string))
     (if (file-exists-p file-name)
         (with-temp-buffer
-          (insert-file-contents-literally file-name)
+          (insert-file-contents file-name)
           (buffer-string))
       "")))
 
@@ -5333,9 +5779,12 @@ OUTPUT is the partial directory tree collected before the timeout."
     (format "directory_tree timed out after %s seconds.\n%s"
             timeout output)))
 
-(defun ellama-tools--directory-tree (dir depth deadline)
-  "Return directory tree under DIR at DEPTH until DEADLINE."
-  (let* ((indent (make-string (* (or depth 0) 2) ? ))
+(defun ellama-tools--directory-tree (dir depth deadline &optional visited)
+  "Return directory tree under DIR at DEPTH until DEADLINE.
+VISITED tracks canonical directory paths to avoid symlink cycles."
+  (let* ((visited (or visited (make-hash-table :test #'equal)))
+         (canon (file-truename (file-name-as-directory dir)))
+         (indent (make-string (* (or depth 0) 2) ? ))
          (entries
           (sort (cl-remove-if
                  (lambda (f)
@@ -5345,27 +5794,35 @@ OUTPUT is the partial directory tree collected before the timeout."
          (single-entry-p (= (length entries) 1))
          (tree "")
          timed-out)
+    (puthash canon t visited)
     (catch 'done
       (dolist (f entries)
         (when (>= (float-time) deadline)
           (setq timed-out t)
           (throw 'done nil))
-        (let* ((full   (expand-file-name f dir))
-               (name   (file-name-nondirectory f))
-               (type   (if (file-directory-p full) "|-" "`-"))
-               (line   (concat indent
-                               (unless single-entry-p type)
-                               name "\n")))
-          (setq tree (concat tree line))
-          (when (file-directory-p full)
-            (let ((child (ellama-tools--directory-tree
-                          full
-                          (+ (or depth 0) 1)
-                          deadline)))
-              (setq tree (concat tree (car child)))
-              (when (cdr child)
-                (setq timed-out t)
-                (throw 'done nil)))))))
+        (let* ((full (expand-file-name f dir))
+               (is-dir (file-directory-p full))
+               (denied (and is-dir
+                            (ellama-tools--tool-check-file-access full 'list))))
+          (unless denied
+            (let* ((name (file-name-nondirectory f))
+                   (type (if is-dir "|-" "`-"))
+                   (line (concat indent
+                                 (unless single-entry-p type)
+                                 name "\n")))
+              (setq tree (concat tree line))
+              (when is-dir
+                (let ((child-canon (file-truename (file-name-as-directory full))))
+                  (unless (gethash child-canon visited)
+                    (let ((child (ellama-tools--directory-tree
+                                  full
+                                  (+ (or depth 0) 1)
+                                  deadline
+                                  visited)))
+                      (setq tree (concat tree (car child)))
+                      (when (cdr child)
+                        (setq timed-out t)
+                        (throw 'done nil)))))))))))
     (cons tree timed-out)))
 
 (defun ellama-tools-directory-tree-tool (dir &optional timeout)
@@ -5488,12 +5945,15 @@ TIMEOUT is the optional command timeout in seconds."
 (defun ellama-tools--write-file-buffer-content (file-name content)
   "Write CONTENT to FILE-NAME and update any visiting buffer."
   (let ((origin (ellama-tools--session-write-origin ellama-tools--write-session file-name))
-        (buffer (find-file-noselect file-name)))
+        (buffer (ellama-tools--find-file-noselect-fresh file-name)))
     (with-temp-buffer
       (insert content)
       (let ((source (current-buffer)))
         (with-current-buffer buffer
-          (let ((coding-system-for-write 'raw-text)
+          (let ((coding-system-for-write
+                 (if (multibyte-string-p content)
+                     (or buffer-file-coding-system 'utf-8-unix)
+                   'raw-text))
                 (buffer-undo-list t)
                 (inhibit-read-only t))
             (save-restriction
@@ -5503,12 +5963,26 @@ TIMEOUT is the optional command timeout in seconds."
                 (funcall (symbol-function 'replace-buffer-contents) source)))
             (save-buffer)
             (when origin
-              (ellama-tools--record-session-write
-               ellama-tools--write-session origin
-               (secure-hash 'sha256 (encode-coding-string content 'raw-text))))
+              (let* ((saved-text (save-restriction (widen) (buffer-string)))
+                     (saved-coding (or last-coding-system-used
+                                       buffer-file-coding-system
+                                       'utf-8-unix))
+                     (saved-bytes (if (multibyte-string-p saved-text)
+                                      (encode-coding-string saved-text saved-coding)
+                                    saved-text)))
+                (ellama-tools--record-session-write
+                 ellama-tools--write-session origin
+                 (secure-hash 'sha256 saved-bytes))))
             ;; Revert the buffer silently to avoid user prompts when
             ;; Emacs detects that the visited file has changed on disk.
-            (revert-buffer t t t)))))))
+            ;; Best-effort: save-buffer has already succeeded, so a
+            ;; major-mode or tree-sitter error during revert must not
+            ;; fail the write/edit tool call.
+            (condition-case err
+                (revert-buffer t t t)
+              (error
+               (message "Ellama: unable to revert %s after save: %s"
+                        file-name (error-message-string err))))))))))
 
 (defun ellama-tools-edit-file-tool (callback file-name oldcontent newcontent)
   "Edit FILE-NAME and call CALLBACK with the result.
@@ -5517,12 +5991,12 @@ Replace OLDCONTENT with NEWCONTENT."
          (or (ellama-tools--tool-check-file-access file-name 'read)
              (ellama-tools--tool-check-file-access file-name 'write)
              (let ((content (with-temp-buffer
-                              (insert-file-contents-literally file-name)
+                              (insert-file-contents file-name)
                               (buffer-string))))
-               (ellama-tools--mark-file-read file-name)
                (if (not (string-match (regexp-quote oldcontent) content))
                    (ellama-tools--edit-file-old-content-not-found-message
                     file-name)
+                 (ellama-tools--mark-file-read file-name)
                  (let* ((candidate (replace-match newcontent t t content))
                         (decision
                          (ellama-tools--balanced-edit-check-candidate
@@ -6001,9 +6475,9 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."))
           (format "File %s does not exist." file-name)
         (if (file-directory-p file-name)
             (format "%s is a directory, not a file." file-name)
-          (with-current-buffer (find-file-noselect file-name)
-            (save-excursion
-              (count-lines (point-min) (point-max))))))))
+          (with-temp-buffer
+            (insert-file-contents file-name)
+            (count-lines (point-min) (point-max)))))))
 
 (ellama-tools-define-tool
  '(:function
@@ -6040,42 +6514,42 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."))
                  file-name
                  from))
         (t
-         (with-current-buffer (find-file-noselect file-name)
-           (save-excursion
-             (let ((line-count (count-lines (point-min) (point-max))))
-               (if (> from line-count)
-                   (format
-                    "Invalid line range for %s: from (%s) exceeds line count (%s)."
-                    file-name
-                    from
-                    line-count)
-                 (let* ((actual-to (min to line-count))
-                        (start (progn
-                                 (goto-char (point-min))
-                                 (forward-line (1- from))
-                                 (beginning-of-line)
-                                 (point)))
-                        (end (progn
+         (with-temp-buffer
+           (insert-file-contents file-name)
+           (let ((line-count (count-lines (point-min) (point-max))))
+             (if (> from line-count)
+                 (format
+                  "Invalid line range for %s: from (%s) exceeds line count (%s)."
+                  file-name
+                  from
+                  line-count)
+               (let* ((actual-to (min to line-count))
+                      (start (progn
                                (goto-char (point-min))
-                               (forward-line (1- actual-to))
-                               (end-of-line)
+                               (forward-line (1- from))
+                               (beginning-of-line)
                                (point)))
-                        (warning
-                         (when (> to line-count)
-                           (format
-                            (concat
-                             "Warning: file %s contains only %s lines; "
-                             "requested range ends at line %s.\n\n")
-                            file-name
-                            line-count
-                            to))))
-                   (prog1
-                       (concat
-                        warning
-                        (ellama-tools--sanitize-tool-text-output
-                         (buffer-substring-no-properties start end)
-                         (format "File %s" file-name)))
-                     (ellama-tools--mark-file-read file-name))))))))))))
+                      (end (progn
+                             (goto-char (point-min))
+                             (forward-line (1- actual-to))
+                             (end-of-line)
+                             (point)))
+                      (warning
+                       (when (> to line-count)
+                         (format
+                          (concat
+                           "Warning: file %s contains only %s lines; "
+                           "requested range ends at line %s.\n\n")
+                          file-name
+                          line-count
+                          to))))
+                 (prog1
+                     (concat
+                      warning
+                      (ellama-tools--sanitize-tool-text-output
+                       (buffer-substring-no-properties start end)
+                       (format "File %s" file-name)))
+                   (ellama-tools--mark-file-read file-name)))))))))))
 
 (ellama-tools-define-tool
  '(:function
@@ -6243,6 +6717,9 @@ SUPPLIED, MISSING and UNUSED are lists of argument names."
         (error "%s" (ellama-tools--task-template-error
                      (format "Template is not readable: %s"
                              file))))
+       ((when-let* ((denied (ellama-tools--tool-check-file-access
+                             file-name 'read)))
+          (error "%s" (ellama-tools--task-template-error denied))))
        (t
         file-name))))))
 
@@ -6309,10 +6786,31 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
   (if (and template (not (string= template "")))
       (let* ((file-name (ellama-tools--resolve-task-template
                          template template-base))
-             (template-text
+             (raw-text
               (with-temp-buffer
                 (insert-file-contents file-name)
-                (buffer-string))))
+                (buffer-string)))
+             (template-text
+              (if ellama-tools-dlp-enabled
+                  (let* ((scan (ellama-tools-dlp--scan-text
+                                raw-text
+                                (ellama-tools--dlp-make-scan-context
+                                 'output "task_from_template")))
+                         (verdict (plist-get scan :verdict))
+                         (action (plist-get verdict :action)))
+                    (pcase action
+                      ('block
+                       (error "%s"
+                              (ellama-tools--task-template-error
+                               (or (plist-get verdict :message)
+                                   "DLP blocked task template content"))))
+                      ('redact
+                       (or (plist-get verdict :redacted-text)
+                           (error "%s"
+                                  (ellama-tools--task-template-error
+                                   "DLP blocked task template content"))))
+                      (_ raw-text)))
+                raw-text)))
         (ellama-tools--render-task-template
          template-text template template-base role arguments))
     (or description
@@ -6976,22 +7474,61 @@ Return insertion point for sub-agent response."
         (ellama--scroll buffer (point))
         (point)))))
 
+(defun ellama-tools--subagent-session-id (session)
+  "Return stable identifier for sub-agent SESSION.
+Prefer the runtime session uid, falling back to the display session id."
+  (when (ellama-session-p session)
+    (let* ((extra (ellama-session-extra session))
+           (uid (or (and (fboundp 'ellama--session-uid)
+                         (ellama--session-uid session))
+                    (and (plistp extra) (plist-get extra :uid))))
+           (id (ellama-session-id session)))
+      (cond
+       ((and (stringp uid) (not (string-empty-p uid))) uid)
+       ((and (stringp id) (not (string-empty-p id))) id)
+       (t nil)))))
+
+(defun ellama-tools--format-subagent-result (session result)
+  "Format sub-agent RESULT with SESSION uid metadata for follow-up requests."
+  (let* ((session-id (ellama-tools--subagent-session-id session))
+         (text (cond
+                ((stringp result) result)
+                ((null result) "")
+                (t (format "%s" result)))))
+    (if session-id
+        (format "Subagent session_id: %s\n\n%s" session-id text)
+      text)))
+
+(defun ellama-tools--strip-subagent-result-metadata (result)
+  "Return sub-agent RESULT without leading `Subagent session_id:' metadata."
+  (if (and (stringp result)
+           (string-match "\\`Subagent session_id: [^\n]+\n\n" result))
+      (substring result (match-end 0))
+    result))
+
+(defun ellama-tools--make-subagent-result-callback (callback session)
+  "Return callback wrapping CALLBACK with SESSION id metadata."
+  (lambda (result)
+    (funcall callback
+             (ellama-tools--format-subagent-result session result))))
+
 (defun ellama-tools--make-report-result-tool (callback session)
   "Make report_result tool dynamically for SESSION.
-CALLBACK will be used to report result asyncronously."
-  `(:function
-    (lambda (result)
-      (let* ((extra (ellama-session-extra ,session))
-             (done (plist-get extra :task-completed)))
-        (unless done
-          (ellama-tools--set-session-extra
-           ,session
-           (plist-put extra :task-completed t))
-          (funcall ,callback result)))
-      "Result received. Task completed.")
-    :name "report_result"
-    :description "Report final result and terminate the task."
-    :args ((:name "result" :type string))))
+CALLBACK will be used to report result asynchronously."
+  (list
+   :function
+   (lambda (result)
+     (let* ((extra (ellama-session-extra session))
+            (done (plist-get extra :task-completed)))
+       (unless done
+         (ellama-tools--set-session-extra
+          session
+          (plist-put (copy-sequence extra) :task-completed t))
+         (funcall callback result)))
+     "Result received. Task completed.")
+   :name "report_result"
+   :description "Report final result and terminate the current task."
+   :args '((:name "result" :type string))))
 
 (defun ellama-tools--subagent-loop-state ()
   "Return a fresh sub-agent tool loop state plist."
@@ -7156,7 +7693,8 @@ different arguments.  If no different useful action exists, call \
   (format
    "%s\n\nINSTRUCTIONS:\n\
 Work step-by-step. Use tools when needed.\n\
-When the task is COMPLETE you MUST call `report_result` exactly once."
+When the current task or follow-up task is COMPLETE you MUST call \
+`report_result` once with the final result."
    (or system-msg "")))
 
 (defun ellama-tools--subagent-buffer (session &optional buffer)
@@ -7194,7 +7732,8 @@ ERROR-CB is called on non-tool LLM errors to track consecutive failures."
      ((not (ellama-session-p session))
       (message "Subagent session is not available."))
      (done
-      (message "Subagent finished."))
+      (message "Subagent finished.")
+      (ellama-tools--drain-pending-follow-up session))
      ((>= steps max)
       (ellama-tools--set-session-extra
        session
@@ -7246,9 +7785,12 @@ ERROR-CB is called on non-tool LLM errors to track consecutive failures."
              (setq continued t)
              (if (ellama--session-extra-get
                   session :auto-compact-last-error)
-                 (message "Subagent stopped after compaction error: %s"
-                          (ellama--session-extra-get
-                           session :auto-compact-last-error))
+                 (let ((err-msg
+                        (format "Subagent stopped after compaction error: %s"
+                                (ellama--session-extra-get
+                                 session :auto-compact-last-error))))
+                   (message "%s" err-msg)
+                   (ellama-tools--subagent-complete session err-msg))
                (ellama-tools--continue-subagent-after-error session)))))
       (unless (ellama--session-compact
                session :automatic t :on-done #'continue)
@@ -7263,20 +7805,28 @@ and restarts the loop."
   (let ((session session))
     (lambda (err)
       (let* ((extra (ellama-session-extra session))
+             (done (plist-get extra :task-completed))
              (count (or (plist-get extra :consecutive-error-count) 0))
              (new-count (1+ count))
              (message (ellama-tools--agent-error-message err)))
-        (message "Subagent error: %s (consecutive: %d)"
-                 message new-count)
-        (if (>= new-count 2)
+        (if done
             (progn
-              (message "Compacting subagent session after repeated errors...")
-              (ellama-tools--set-session-extra
-               session (plist-put extra :consecutive-error-count new-count))
-              (ellama-tools--compact-and-continue-subagent session))
-          (ellama-tools--set-session-extra
-           session (plist-put extra :consecutive-error-count new-count))
-          (ellama-tools--continue-subagent-after-error session))))))
+              (message "Subagent closing turn error after completion: %s"
+                       message)
+              (ellama-tools--drain-pending-follow-up session))
+          (message "Subagent error: %s (consecutive: %d)"
+                   message new-count)
+          (if (>= new-count 2)
+              (progn
+                (message "Compacting subagent session after repeated errors...")
+                (ellama-tools--set-session-extra
+                 session (plist-put (copy-sequence extra)
+                                    :consecutive-error-count new-count))
+                (ellama-tools--compact-and-continue-subagent session))
+            (ellama-tools--set-session-extra
+             session (plist-put (copy-sequence extra)
+                                :consecutive-error-count new-count))
+            (ellama-tools--continue-subagent-after-error session)))))))
 
 (defun ellama-tools--task-role (role)
   "Return ROLE when it names a configured sub-agent role.
@@ -7306,10 +7856,34 @@ ROLE is included in the retry example."
       "{\n  \"description\": \"...\",\n  \"role\": %S\n}")
      role)))
 
+(defun ellama-tools--current-parent-session-ids ()
+  "Return list of active parent session identifiers (uid and display id)."
+  (let* ((session (ellama-tools--active-session))
+         (extra (and (ellama-session-p session)
+                     (ellama-session-extra session)))
+         (uid (or (and (ellama-session-p session)
+                       (fboundp 'ellama--session-uid)
+                       (ellama--session-uid session))
+                  (and (plistp extra) (plist-get extra :uid))
+                  (and (boundp 'ellama--current-session-uid)
+                       ellama--current-session-uid)))
+         (id (or (and (ellama-session-p session)
+                      (ellama-session-id session))
+                 ellama--current-session-id)))
+    (delete-dups
+     (cl-remove-if-not
+      (lambda (value)
+        (and (stringp value) (not (string-empty-p value))))
+      (list uid id)))))
+
+(defun ellama-tools--current-parent-session-id ()
+  "Return current parent session identifier when available."
+  (car (ellama-tools--current-parent-session-ids)))
+
 (defun ellama-tools--start-task (callback description role-key)
   "Start a sub-agent for DESCRIPTION and call CALLBACK with its result.
 ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
-  (let* ((parent-id ellama--current-session-id)
+  (let* ((parent-id (ellama-tools--current-parent-session-id))
 
          (provider (ellama-tools--provider-for-role role-key))
          (role-cfg   (cdr (assoc role-key ellama-tools-subagent-roles)))
@@ -7321,8 +7895,7 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
 
          ;; ---- create ephemeral worker session ----
          (worker (ellama-new-session provider description t))
-         (worker-buffer (ellama-get-session-buffer
-                         (ellama-session-id worker)))
+         (worker-buffer (ellama-tools--subagent-buffer worker))
          (worker-point (ellama-tools--insert-subagent-prompt
                         worker-buffer description))
 
@@ -7331,11 +7904,15 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
          (subagent-tools
           (ellama-tools--wrap-subagent-tools role-tools worker))
 
+         ;; ---- result callback with session_id metadata ----
+         (result-callback
+          (ellama-tools--make-subagent-result-callback callback worker))
+
          ;; ---- dynamic report_result tool ----
          (report-tool
           (apply #'llm-make-tool
                  (ellama-tools--make-report-result-tool
-                  callback worker)))
+                  result-callback worker)))
 
          ;; IMPORTANT: report tool must be first (termination tool priority)
          (all-tools (cons report-tool subagent-tools)))
@@ -7348,10 +7925,12 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
      worker
      (ellama-tools--session-extra-with
       worker
+      :subagent t
       :parent-session parent-id
       :role role-key
       :tools all-tools
-      :result-callback callback
+      :subagent-tools subagent-tools
+      :result-callback result-callback
       :task-completed nil
       :step-count 0
       :consecutive-error-count 0
@@ -7382,6 +7961,220 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
              (ellama-session-id worker)
              role-key)
     nil))
+
+(defun ellama-tools--follow-up-task-session-id (session-id)
+  "Return validated non-empty SESSION-ID for `follow_up_task'."
+  (if (and (stringp session-id)
+           (not (string-empty-p (string-trim session-id))))
+      (string-trim session-id)
+    (error
+     (concat
+      "Follow-up task validation failed. No subagent was continued.\n\n"
+      "The session_id must be a non-empty string returned by a previous "
+      "subagent result.\n\n"
+      "Retry the follow_up_task call using this shape:\n"
+      "{\n  \"session_id\": \"...\",\n  \"description\": \"...\"\n}"))))
+
+(defun ellama-tools--follow-up-task-description (description session-id)
+  "Return validated non-empty follow-up DESCRIPTION for SESSION-ID."
+  (if (and (stringp description)
+           (not (string-empty-p (string-trim description))))
+      description
+    (error
+     (concat
+      "Follow-up task validation failed. No subagent was continued.\n\n"
+      "The description must be a non-empty string.\n\n"
+      "Retry the follow_up_task call using this shape:\n"
+      "{\n  \"session_id\": %S,\n  \"description\": \"...\"\n}")
+     session-id)))
+
+(defun ellama-tools--follow-up-prompt (description)
+  "Format follow-up DESCRIPTION so the subagent completes and reports it."
+  (format
+   "Follow-up task from the main agent:\n\n%s\n\n\
+Complete this follow-up task using the existing session context and tools, \
+then call `report_result` with the new result."
+   description))
+
+(defun ellama-tools--resolve-subagent-session (session-id)
+  "Resolve active sub-agent session and live buffer for SESSION-ID.
+Signal an actionable error when the session cannot accept a follow-up."
+  (let* ((worker (or (and (fboundp 'ellama--active-session-by-uid)
+                          (ellama--active-session-by-uid session-id))
+                     (and (fboundp 'ellama--active-session-by-id)
+                          (ellama--active-session-by-id session-id))))
+         (extra (and (ellama-session-p worker)
+                     (ellama-session-extra worker)))
+         (worker-buffer (and (ellama-session-p worker)
+                             (ellama-tools--subagent-buffer worker)))
+         (parent-ids (ellama-tools--current-parent-session-ids))
+         (worker-parent (and (plistp extra)
+                             (plist-get extra :parent-session))))
+    (cond
+     ((not (ellama-session-p worker))
+      (error
+       (concat
+        "Follow-up task failed: subagent session %S was not found.\n"
+        "Next action: verify `session_id` from the prior subagent output, "
+        "or start a fresh subagent with `task`.")
+       session-id))
+     ((not (and (plistp extra)
+                (or (plist-get extra :subagent)
+                    (plist-get extra :role))))
+      (error
+       (concat
+        "Follow-up task refused: session %S is not a subagent session.\n"
+        "Next action: pass a `session_id` returned by `task`, "
+        "`task_from_template`, or `follow_up_task`.")
+       session-id))
+     ((and parent-ids worker-parent (not (member worker-parent parent-ids)))
+      (error
+       (concat
+        "Follow-up task refused: subagent session %S belongs to a different "
+        "parent session.\n"
+        "Next action: only follow up subagents started by this session, "
+        "or start a new subagent with `task`.")
+       session-id))
+     ((not (buffer-live-p worker-buffer))
+      (error
+       (concat
+        "Follow-up task failed: subagent session %S buffer is no longer active.\n"
+        "Next action: start a fresh subagent with `task`.")
+       session-id))
+     ((not (plist-get extra :task-completed))
+      (error
+       (concat
+        "Follow-up task refused: subagent session %S is still running its "
+        "previous task.\n"
+        "Next action: wait for the subagent to report its result before "
+        "sending a follow-up.")
+       session-id))
+     ((plist-get extra :pending-follow-up)
+      (error
+       (concat
+        "Follow-up task refused: subagent session %S already has a pending "
+        "follow-up.\n"
+        "Next action: wait for the pending follow-up to report its result "
+        "before sending another follow-up.")
+       session-id))
+     (t
+      (cons worker worker-buffer)))))
+
+(defun ellama-tools--start-follow-up (worker callback description)
+  "Start a new agent loop on completed sub-agent WORKER for DESCRIPTION.
+CALLBACK is called once with the formatted new result."
+  (let* ((session-id (ellama-tools--subagent-session-id worker))
+         (worker-buffer (ellama-tools--subagent-buffer worker)))
+    (unless (buffer-live-p worker-buffer)
+      (error
+       (concat
+        "Follow-up task failed: subagent session %S buffer is no longer active.\n"
+        "Next action: start a fresh subagent with `task`.")
+       session-id))
+    (let* ((previous-extra
+            (plist-put (copy-sequence (ellama-session-extra worker))
+                       :pending-follow-up nil))
+           (subagent-system (or (plist-get previous-extra :system)
+                                (ellama-tools--subagent-system-message nil)))
+           (subagent-tools
+            (or (plist-get previous-extra :subagent-tools)
+                (cl-remove-if
+                 (lambda (tool)
+                   (and (llm-tool-p tool)
+                        (equal (llm-tool-name tool) "report_result")))
+                 (plist-get previous-extra :tools))))
+           (result-callback
+            (ellama-tools--make-subagent-result-callback callback worker))
+           (report-tool
+            (apply #'llm-make-tool
+                   (ellama-tools--make-report-result-tool
+                    result-callback worker)))
+           (all-tools (cons report-tool subagent-tools))
+           (steps-limit (or (plist-get previous-extra :max-steps)
+                            ellama-tools-subagent-default-max-steps))
+           (prompt (ellama-tools--follow-up-prompt description))
+           (worker-point (ellama-tools--insert-subagent-prompt
+                          worker-buffer prompt)))
+      (ellama-tools--set-session-extra
+       worker
+       (ellama-tools--session-extra-with
+        worker
+        :subagent t
+        :tools all-tools
+        :subagent-tools subagent-tools
+        :result-callback result-callback
+        :task-completed nil
+        :pending-follow-up nil
+        :step-count 0
+        :consecutive-error-count 0
+        :max-steps steps-limit
+        :tool-loop-state (ellama-tools--subagent-loop-state)
+        :system subagent-system))
+      (condition-case err
+          (ellama-stream
+           prompt
+           :buffer worker-buffer
+           :point worker-point
+           :session worker
+           :on-error (ellama-tools--make-subagent-error-callback worker)
+           :on-done (ellama-tools--make-subagent-loop-handler
+                     worker worker-buffer subagent-system)
+           :tools all-tools
+           :system subagent-system)
+        (error
+         (ellama-tools--set-session-extra worker previous-extra)
+         (signal (car err) (cdr err))))
+      (message "Subtask follow-up started (session %s). Waiting for result via callback."
+               session-id)
+      nil)))
+
+(defun ellama-tools--drain-pending-follow-up (session)
+  "Start any queued follow-up task waiting on completed SESSION."
+  (when-let* (((ellama-session-p session))
+              (extra (ellama-session-extra session))
+              (pending (plist-get extra :pending-follow-up)))
+    (ellama-tools--set-session-extra
+     session
+     (plist-put (copy-sequence extra) :pending-follow-up nil))
+    (let ((callback (plist-get pending :callback))
+          (description (plist-get pending :description)))
+      (condition-case err
+          (ellama-tools--start-follow-up session callback description)
+        (error
+         (when (functionp callback)
+           (funcall callback (error-message-string err))))))))
+
+(defun ellama-tools--follow-up-task (callback session-id description)
+  "Continue an existing sub-agent SESSION-ID with follow-up DESCRIPTION.
+CALLBACK is called once with the formatted new result."
+  (let* ((resolved (ellama-tools--resolve-subagent-session session-id))
+         (worker (car resolved))
+         (worker-buffer (cdr resolved)))
+    (if (and (fboundp 'ellama--session-request-active-p)
+             (ellama--session-request-active-p worker worker-buffer))
+        (progn
+          (ellama-tools--set-session-extra
+           worker
+           (ellama-tools--session-extra-with
+            worker
+            :pending-follow-up (list :callback callback
+                                     :description description)))
+          (message "Subtask follow-up queued (session %s). Waiting for closing turn."
+                   (ellama-tools--subagent-session-id worker))
+          nil)
+      (ellama-tools--start-follow-up worker callback description))))
+
+(defun ellama-tools-follow-up-task-tool (callback session-id description)
+  "Send follow-up DESCRIPTION to existing sub-agent SESSION-ID asynchronously.
+CALLBACK is called once with the result string."
+  (condition-case err
+      (let* ((valid-id (ellama-tools--follow-up-task-session-id session-id))
+             (valid-desc (ellama-tools--follow-up-task-description
+                          description valid-id)))
+        (ellama-tools--follow-up-task callback valid-id valid-desc))
+    (error
+     (funcall callback (error-message-string err))
+     nil)))
 
 (defun ellama-tools-task-tool
     (callback description role &optional template template-base arguments)
@@ -7424,7 +8217,9 @@ result string."
              :name "task"
              :async t
              :description "Delegate a free-form task to a sub-agent.
-Pass a self-contained description and one of the listed roles.  Use
+Pass a self-contained description and one of the listed roles.  The result
+includes the sub-agent's `session_id`, which can be passed to `follow_up_task`
+for follow-up questions or extra work in the same context.  Use
 task_from_template instead when a skill specifies a prompt template."
              :args ((:name "description" :type string
                            :description "Self-contained task prompt for the sub-agent.")
@@ -7439,8 +8234,9 @@ task_from_template instead when a skill specifies a prompt template."
              :async t
              :description "Delegate a task rendered from a prompt template.
 Use this only when instructions specify a template and its arguments.  Keys in
-arguments must exactly match the template placeholders.  If validation fails,
-retry using the returned call shape."
+arguments must exactly match the template placeholders.  The result includes
+the sub-agent's `session_id` for `follow_up_task`.  If validation fails, retry
+using the returned call shape."
              :args ((:name "template" :type string
                            :description "Template name or relative path.")
                     (:name "template_base" :type string
@@ -7451,6 +8247,19 @@ retry using the returned call shape."
                            :description "Configured sub-agent role."
                            :enum ,(seq--into-vector
                                    (mapcar #'car ellama-tools-subagent-roles))))))
+
+(ellama-tools-define-tool
+ '(:function ellama-tools-follow-up-task-tool
+             :name "follow_up_task"
+             :async t
+             :description "Send a follow-up question, clarification, or additional task to an existing sub-agent session.
+Pass the `session_id` returned by a prior `task`, `task_from_template`, or
+`follow_up_task` result.  The sub-agent keeps its prior conversation context
+and starts a new agentic loop that finishes by calling `report_result`."
+             :args ((:name "session_id" :type string
+                           :description "Sub-agent session ID from a previous task result.")
+                    (:name "description" :type string
+                           :description "Follow-up question, clarification, or next task for the sub-agent."))))
 
 (provide 'ellama-tools)
 ;;; ellama-tools.el ends here
