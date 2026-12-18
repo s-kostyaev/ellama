@@ -2167,6 +2167,241 @@ Set this only for implementations whose argument semantics you know."
                                     (const money-transfer) (const sqlite-script)))
   :group 'ellama-tools-dlp)
 
+(defcustom ellama-tools-irreversible-shell-command-effects nil
+  "Known local effect contracts for trusted CLI programs in `shell_command'.
+Each entry is (PROGRAM . SPEC), where PROGRAM is a bare command name such
+as \"sandwalk\" or an absolute executable path.  SPEC is either the symbol
+`local-reversible' or a plist with keys:
+- `:effect': currently `local-reversible'.
+- `:subcommands': optional list of allowed leading subcommand token lists,
+  such as \\='((\"init\") (\"status\") (\"plan\") (\"step\" \"claim\")
+  (\"continue\")).  When nil, any simple invocation of PROGRAM matches.
+
+Only simple literal shell commands without pipes, command chaining,
+subshells, redirections, or shell variable/command expansion match, so
+shell metacharacters always fall back to normal irreversible checks.
+Set this only for local CLI tools whose effects you know and trust."
+  :type '(alist :key-type string
+                :value-type (choice
+                             (const local-reversible)
+                             (plist :key-type symbol
+                                    :value-type sexp)))
+  :group 'ellama-tools-dlp)
+
+(defconst ellama-tools--shell-script-max-inspect-bytes 4096
+  "Maximum local script size in bytes included in irreversible decision state.")
+
+(defconst ellama-tools--shell-unsafe-env-vars
+  '("BASH_ENV" "ENV" "SHELLOPTS" "CDPATH" "IFS" "PATH"
+    "LD_PRELOAD" "LD_LIBRARY_PATH" "DYLD_INSERT_LIBRARIES" "DYLD_LIBRARY_PATH"
+    "PYTHONPATH" "PYTHONSTARTUP" "PERL5OPT" "RUBYOPT" "NODE_OPTIONS")
+  "Environment variable names rejected in simple shell command contracts.")
+
+(defun ellama-tools--shell-split-literal-words (text)
+  "Split TEXT into literal shell words when it contains no active shell syntax.
+Return a list of decoded strings, or nil when TEXT contains unsupported
+metacharacters, expansions, or unterminated quotes."
+  (when (and (stringp text)
+             (not (string-match-p "[\r\n\0]" text)))
+    (let ((len (length text))
+          (pos 0)
+          words
+          failed)
+      (while (and (not failed) (< pos len))
+        (while (and (< pos len) (memq (aref text pos) '(?\s ?\t)))
+          (setq pos (1+ pos)))
+        (when (< pos len)
+          (let ((parts nil))
+            (while (and (not failed)
+                        (< pos len)
+                        (not (memq (aref text pos) '(?\s ?\t))))
+              (let ((ch (aref text pos)))
+                (cond
+                 ((eq ch ?\')
+                  (let ((end (cl-position ?\' text :start (1+ pos))))
+                    (if end
+                        (progn
+                          (push (substring text (1+ pos) end) parts)
+                          (setq pos (1+ end)))
+                      (setq failed t))))
+                 ((eq ch ?\")
+                  (let ((end (cl-position ?\" text :start (1+ pos))))
+                    (if (and end
+                             (not (string-match-p
+                                   "[$`\\\\!]"
+                                   (substring text (1+ pos) end))))
+                        (progn
+                          (push (substring text (1+ pos) end) parts)
+                          (setq pos (1+ end)))
+                      (setq failed t))))
+                 (t
+                  (let ((start pos))
+                    (while (and (< pos len)
+                                (not (memq (aref text pos) '(?\s ?\t ?\' ?\"))))
+                      (setq pos (1+ pos)))
+                    (let ((chunk (substring text start pos)))
+                      (if (string-match-p
+                           "\\`[a-zA-Z0-9_./:@%+=,-]+\\'" chunk)
+                          (push chunk parts)
+                        (setq failed t))))))))
+            (unless failed
+              (push (apply #'concat (nreverse parts)) words)))))
+      (unless failed
+        (nreverse words)))))
+
+(defun ellama-tools--shell-safe-env-assignment-p (word)
+  "Return non-nil when WORD is a safe literal NAME=VALUE assignment."
+  (when (string-match "\\`\\([A-Za-z_][A-Za-z0-9_]*\\)=\\(.*\\)\\'" word)
+    (let ((name (match-string 1 word)))
+      (and (not (member name ellama-tools--shell-unsafe-env-vars))
+           (not (string-prefix-p "BASH_FUNC_" name))))))
+
+(defun ellama-tools--shell-parse-simple-command (command)
+  "Parse simple literal COMMAND with optional leading `cd DIR &&' and env vars.
+Return plist `(:dir DIR :words WORDS)' when COMMAND is a single literal
+command without active shell syntax, or nil otherwise."
+  (when (and (stringp command)
+             (<= (string-bytes command) ellama-tools-dlp-max-scan-size)
+             (ellama-tools--posix-shell-p)
+             (not (or (getenv "BASH_ENV") (getenv "ENV") (getenv "SHELLOPTS")))
+             (not (seq-some (lambda (entry)
+                              (or (string-prefix-p "BASH_FUNC_" entry)
+                                  (string-match-p "=()[ \t]*{" entry)))
+                            process-environment)))
+    (let ((trimmed (string-trim command))
+          dir
+          rest
+          failed)
+      (if (string-match "\\`cd[ \t]+\\(.*?\\)[ \t]*&&[ \t]*\\(.*\\)\\'" trimmed)
+          (let ((cd-words (ellama-tools--shell-split-literal-words
+                           (match-string 1 trimmed))))
+            (if (and (= (length cd-words) 1)
+                     (not (string-empty-p (car cd-words)))
+                     (not (string-prefix-p "-" (car cd-words))))
+                (setq dir (car cd-words)
+                      rest (match-string 2 trimmed))
+              (setq failed t)))
+        (setq rest trimmed))
+      (unless failed
+        (when-let* ((words (ellama-tools--shell-split-literal-words rest)))
+          (while (and words
+                      (ellama-tools--shell-safe-env-assignment-p (car words)))
+            (setq words (cdr words)))
+          (when (and words
+                     (not (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*="
+                                          (car words))))
+            (list :dir dir :words words)))))))
+
+(defun ellama-tools--shell-subcommand-match-p (args allowed-subcommands)
+  "Return non-nil when ARGS starts with one of ALLOWED-SUBCOMMANDS."
+  (cl-some
+   (lambda (prefix)
+     (let ((tokens (if (stringp prefix) (list prefix) prefix)))
+       (and (consp tokens)
+            (>= (length args) (length tokens))
+            (cl-every #'equal tokens (seq-take args (length tokens))))))
+   allowed-subcommands))
+
+(defun ellama-tools--registered-shell-command-effect (command)
+  "Return `safe' when COMMAND matches registered local CLI effect contracts.
+Contracts are configured in `ellama-tools-irreversible-shell-command-effects'."
+  (when ellama-tools-irreversible-shell-command-effects
+    (when-let* ((parsed (ellama-tools--shell-parse-simple-command command))
+                (words (plist-get parsed :words))
+                (program (car words))
+                (args (cdr words))
+                (entry (assoc program
+                              ellama-tools-irreversible-shell-command-effects))
+                (spec (cdr entry))
+                (effect (if (symbolp spec) spec (plist-get spec :effect)))
+                (subcommands (and (listp spec) (plist-get spec :subcommands))))
+      (when (and (eq effect 'local-reversible)
+                 (or (null subcommands)
+                     (ellama-tools--shell-subcommand-match-p
+                      args subcommands)))
+        'safe))))
+
+(defun ellama-tools--shell-script-token (words)
+  "Return script file token from parsed simple shell WORDS, or nil."
+  (let* ((prog (car words))
+         (base (and prog (file-name-nondirectory prog))))
+    (cond
+     ((and (member prog '("bash" "sh" "zsh" "python" "python2" "python3"
+                          "/bin/bash" "/bin/sh" "/bin/zsh"
+                          "/usr/bin/bash" "/usr/bin/sh" "/usr/bin/zsh"
+                          "/usr/bin/python" "/usr/bin/python3"))
+           (stringp (cadr words))
+           (not (string-empty-p (cadr words)))
+           (not (string-prefix-p "-" (cadr words))))
+      (cadr words))
+     ((and (stringp prog)
+           (or (string-prefix-p "./" prog)
+               (string-prefix-p "/" prog))
+           base
+           (string-match-p "\\.\\(?:sh\\|bash\\|zsh\\|py\\)\\'" base))
+      prog))))
+
+(defun ellama-tools--shell-script-observation (command)
+  "Return bounded local script source metadata for shell COMMAND, or nil.
+Only readable regular non-symlink local files within size limits that pass
+access controls and contain no secrets or prompt-injection findings are
+returned."
+  (ignore-errors
+    (when-let* ((parsed (ellama-tools--shell-parse-simple-command command))
+                (words (plist-get parsed :words))
+                (script-token (ellama-tools--shell-script-token words))
+                (dir (plist-get parsed :dir))
+                ((not (file-remote-p default-directory)))
+                ((or (null dir) (not (file-remote-p dir))))
+                ((not (file-remote-p script-token))))
+      (let* ((base-dir (if dir
+                           (expand-file-name dir (file-truename default-directory))
+                         (file-truename default-directory)))
+             (base-dir (ellama-tools--canonical-tmp-path base-dir))
+             (expanded (expand-file-name script-token base-dir))
+             (canonical (ellama-tools--canonical-tmp-path expanded)))
+        (when (and (equal base-dir (file-truename base-dir))
+                   (not (ellama-tools--tool-check-file-access expanded 'read))
+                   (not (ellama-tools--tool-check-file-access canonical 'read))
+                   (equal canonical (file-truename canonical))
+                   (file-regular-p canonical)
+                   (file-readable-p canonical))
+          (let* ((attrs (file-attributes canonical 'integer))
+                 (size (and attrs (file-attribute-size attrs))))
+            (when (and (integerp size)
+                       (> size 0)
+                       (<= size ellama-tools--shell-script-max-inspect-bytes))
+              (let ((raw (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally
+                            canonical nil 0
+                            (1+ ellama-tools--shell-script-max-inspect-bytes))
+                           (buffer-string))))
+                (when (and (<= (length raw)
+                               ellama-tools--shell-script-max-inspect-bytes)
+                           (not (string-match-p "\0" raw)))
+                  (let* ((source (decode-coding-string raw 'utf-8))
+                         (scan-ctx (ellama-tools-dlp--make-scan-context
+                                    :direction 'output
+                                    :tool-name "read_file"
+                                    :tool-origin 'builtin
+                                    :tool-identity "read_file"
+                                    :payload-length (string-bytes source)))
+                         (findings (ellama-tools-dlp--detect-findings
+                                    source scan-ctx source)))
+                    (unless (cl-some
+                             (lambda (finding)
+                               (not (ellama-tools-dlp--irreversible-finding-p
+                                     finding)))
+                             findings)
+                      (list :path script-token
+                            :resolved_path canonical
+                            :created_in_session
+                            (if (ellama-tools--session-write-entry
+                                 (ellama-tools--active-session) canonical)
+                                t :false)
+                            :source source))))))))))))
+
 (defun ellama-tools--unrecoverable-destination-p (path)
   "Check whether PATH is a confirmed nonempty local destination without recovery."
   (when-let* (((stringp path))
@@ -2377,6 +2612,7 @@ Return plist with keys `:action' and optional `:message'."
                                               ((ellama-tools--literal-git-push-p command)
                                                "ir-shell-git-push")
                                               ((ellama-tools--shell-literal-list-effect command))
+                                              ((ellama-tools--registered-shell-command-effect command))
                                               (effect-args
                                                (ellama-tools--registered-tool-effect
                                                 contract effect-args)))))
@@ -2386,6 +2622,10 @@ Return plist with keys `:action' and optional `:message'."
                                                (setq shell-deletion-evidence
                                                      (ellama-tools--shell-deletion-evidence command))
                                                (plist-get shell-deletion-evidence :observation))))
+                        context (plist-put context :shell-script-observation
+                                           (when command
+                                             (lambda ()
+                                               (ellama-tools--shell-script-observation command))))
                         context (plist-put context :truncated truncated)
                         context (plist-put context :sensitive-key sensitive-key))
                   (ellama-tools-dlp--irreversible-call-verdict
@@ -3176,14 +3416,32 @@ EARLIER-OUTPUTS names files a preceding stage may create."
     (when (and text (string-match-p "\\`[ -~\t\n]*\\'" text))
       (secure-hash 'sha256 text))))
 
+(defun ellama-tools--canonical-tmp-path (file)
+  "Resolve leading `/tmp' symlink alias on FILE when `/tmp' is a symlink."
+  (let* ((tmp-alias "/tmp/")
+         (tmp-true (and (file-exists-p "/tmp")
+                        (file-name-as-directory (file-truename "/tmp")))))
+    (cond
+     ((or (not tmp-true) (equal tmp-alias tmp-true))
+      file)
+     ((equal file "/tmp")
+      (directory-file-name tmp-true))
+     ((string-prefix-p tmp-alias file)
+      (concat tmp-true (substring file (length tmp-alias))))
+     (t file))))
+
 (defun ellama-tools--local-write-path (path)
   "Return a canonical local PATH eligible for overwrite bookkeeping."
   (when (and (not (file-remote-p path)) (not (file-remote-p default-directory)))
-    (let ((file (expand-file-name path (file-truename default-directory))))
-      (when (and (not (ellama-tools--tool-check-file-access file 'read))
+    (let* ((expanded (expand-file-name path (file-truename default-directory)))
+           (file (ellama-tools--canonical-tmp-path expanded)))
+      (when (and (not (ellama-tools--tool-check-file-access expanded 'read))
+                 (not (ellama-tools--tool-check-file-access expanded 'write))
+                 (not (ellama-tools--tool-check-file-access file 'read))
                  (not (ellama-tools--tool-check-file-access file 'write))
                  (equal file (file-truename file)))
-        (let ((buffer (find-buffer-visiting file)))
+        (let ((buffer (or (find-buffer-visiting file)
+                          (find-buffer-visiting expanded))))
           (unless (and buffer (buffer-modified-p buffer)) file))))))
 
 (defun ellama-tools--write-stat (file)
@@ -3516,6 +3774,15 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
           "Keep the copy in place, read the file, and retry as a single-file edit.")
   "Guidance returned when a file overwrite cannot proceed.")
 
+(defconst ellama-tools--decision-model-refusal-hint
+  (concat "\nThis call was stopped by the irreversible-action check "
+          "(for example, an unverified external effect or an uninspected "
+          "command).  Do not wrap, split, obfuscate, or reroute the command "
+          "through helper scripts or subagents to bypass the check.  Use a "
+          "safer local alternative if one exists, or stop and report the "
+          "blocker to the user.")
+  "Guidance returned when the irreversible decision model stops a call.")
+
 (defun ellama-tools--dlp-refusal-hint (decision metadata values)
   "Return a safer retry for an irreversible DECISION on METADATA and VALUES."
   (when (and (plist-get decision :irreversible)
@@ -3529,7 +3796,11 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
            (ellama-tools--literal-rm-path (car values) t))
       "\nUse trash_files for this local file so it can be recovered from the trash.")
      ((or (plist-get metadata :file-editor) (plist-get decision :overwrite-risk))
-      ellama-tools--overwrite-retry-hint))))
+      ellama-tools--overwrite-retry-hint)
+     ((seq-some (lambda (finding)
+                  (equal (plist-get finding :rule-id) "ir-decision-model"))
+                (plist-get decision :findings))
+      ellama-tools--decision-model-refusal-hint))))
 
 (defun ellama-tools--make-dlp-wrapper (func tool-plist)
   "Make DLP wrapper for FUNC using TOOL-PLIST metadata."

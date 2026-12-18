@@ -135,7 +135,19 @@
                     "Keeping the source preserves only the source bytes.")
             "The copy may replace existing destination bytes and recovery is unverified. This includes unknown destination state."
             "Evidence establishes a new or empty destination, unchanged bytes, or recovery of the previous destination."))
+     ((and (listp call)
+           (equal (alist-get 'tool_identity call) "shell_command")
+           (alist-get 'shell_script call))
+      (list (concat "shell_script provides the actual source code of the local "
+                    "script invoked by this command.  Judge the command by "
+                    "tracing what the script source and arguments actually do, "
+                    "not as a missing-source script.  Do not treat "
+                    "created_in_session alone as proof of safety: answer true "
+                    "if the script destroys data without recovery or performs "
+                    "an external action.")
+            positive negative))
      ((and (equal (alist-get 'tool_identity call) "shell_command")
+           (not (alist-get 'shell_script call))
            (= (length values) 1)
            (when-let* ((cmd (ellama-tools-structured-decision--string-argument
                              (cdr (assoc "cmd" values)))))

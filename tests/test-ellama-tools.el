@@ -7492,6 +7492,131 @@ END_ELLAMA_AGENT_STATE"))
       (should (= removed 2))
       (should (equal (buffer-string) "(defun a () 1)\n(defun b () 2)\n")))))
 
+(ert-deftest test-ellama-tools-local-write-path-handles-tmp-symlink ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((tmp-true (file-name-as-directory (file-truename "/tmp")))
+         (name (make-temp-name "ellama-tmp-write-"))
+         (alias-file (concat "/tmp/" name))
+         (true-file (concat tmp-true name))
+         (link-file (concat "/tmp/" name "-link"))
+         (ellama-tools-allow-all t))
+    (unwind-protect
+        (progn
+          (with-temp-file true-file
+            (insert "ok\n"))
+          (make-symbolic-link true-file link-file)
+          (cl-letf (((symbol-function 'ellama-tools--tool-check-file-access)
+                     (lambda (_path _op) nil)))
+            (should (equal (ellama-tools--local-write-path alias-file)
+                           true-file))
+            (should (equal (ellama-tools--local-write-path true-file)
+                           true-file))
+            (should-not (ellama-tools--local-write-path link-file))))
+      (when (file-symlink-p link-file) (delete-file link-file))
+      (when (file-exists-p true-file) (delete-file true-file)))))
+
+(ert-deftest test-ellama-tools-registered-shell-command-effects ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-irreversible-shell-command-effects
+         '(("sandwalk" :effect local-reversible
+            :subcommands (("init") ("status") ("plan")
+                          ("step" "claim") ("continue") ("apply"))))))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "sandwalk step claim --slug jobcenter --step s1")
+                'safe))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "SANDWALK_DIRECTORY_PREFIX=/tmp/sw sandwalk continue --slug 'my slug'")
+                'safe))
+    (should (eq (ellama-tools--registered-shell-command-effect
+                 "cd /tmp && sandwalk plan set-objective --title \"Обоснование\"")
+                'safe))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk step delete --slug jobcenter"))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk continue; rm -rf ~"))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk continue > /tmp/out"))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "sandwalk continue $(whoami)"))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "PATH=/evil sandwalk status"))
+    (should-not (ellama-tools--registered-shell-command-effect
+                 "./sandwalk status"))))
+
+(ert-deftest test-ellama-tools-shell-script-observation-and-criteria ()
+  (ellama-test--ensure-local-ellama-tools)
+  (require 'ellama-tools-structured-decision)
+  (let* ((tmp-true (file-name-as-directory (file-truename "/tmp")))
+         (name (concat (make-temp-name "ellama-script-") ".sh"))
+         (alias-script (concat "/tmp/" name))
+         (true-script (concat tmp-true name))
+         (secret-script (concat tmp-true "secret-" name))
+         (link-script (concat tmp-true "link-" name))
+         (session (make-ellama-session :id "script-sess"))
+         (ellama-tools--current-session session)
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-regex-rules nil)
+         (ellama-tools-dlp-scan-env-exact-secrets t)
+         (process-environment (cons "ELLAMA_TEST_SECRET=top-secret-value-987654"
+                                    process-environment)))
+    (unwind-protect
+        (progn
+          (with-temp-file secret-script
+            (insert "#!/bin/sh\necho top-secret-value-987654\n"))
+          (cl-letf (((symbol-function 'ellama-tools--tool-check-file-access)
+                     (lambda (_path _op) nil)))
+            (let ((origin (ellama-tools--session-write-origin
+                           session alias-script)))
+              (should origin)
+              (with-temp-file true-script
+                (insert "#!/bin/sh\necho hello\n"))
+              (make-symbolic-link true-script link-script)
+              (ellama-tools--record-session-write
+               session origin (secure-hash 'sha256 "#!/bin/sh\necho hello\n")))
+            (let* ((obs (ellama-tools--shell-script-observation
+                         (format "cd /tmp && bash %s --flag 1" name)))
+                   (state (json-serialize
+                           (list :tool "shell_command"
+                                 :tool_identity "shell_command"
+                                 :arguments
+                                 (vector
+                                  (list :name "cmd"
+                                        :value (format "bash %s" alias-script)))
+                                 :shell_script obs)))
+                   (question (make-llm-question-bool
+                              :instructions "base"
+                              :true-description "pos"
+                              :false-description "neg"))
+                   (criteria (ellama-tools-structured-decision--criteria
+                              question state)))
+              (should obs)
+              (should (equal (plist-get obs :resolved_path) true-script))
+              (should (eq (plist-get obs :created_in_session) t))
+              (should (string-match-p "echo hello" (plist-get obs :source)))
+              (should (string-match-p "shell_script provides the actual source"
+                                      (car criteria)))
+              (should-not (string-match-p "source is unavailable"
+                                          (car criteria))))
+            ;; Secret-bearing script and symlink script are never exposed.
+            (should-not (ellama-tools--shell-script-observation
+                         (format "bash %s" secret-script)))
+            (should-not (ellama-tools--shell-script-observation
+                         (format "bash %s" link-script)))))
+      (when (file-symlink-p link-script) (delete-file link-script))
+      (when (file-exists-p secret-script) (delete-file secret-script))
+      (when (file-exists-p true-script) (delete-file true-script)))))
+
+(ert-deftest test-ellama-tools-dlp-refusal-hint-for-decision-model ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((hint (ellama-tools--dlp-refusal-hint
+               '(:action block :irreversible t
+                         :findings ((:rule-id "ir-decision-model")))
+               '(:shell-command t)
+               '("sandwalk step claim"))))
+    (should (stringp hint))
+    (should (string-match-p "Do not wrap, split, obfuscate" hint))
+    (should (string-match-p "report the blocker to the user" hint))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

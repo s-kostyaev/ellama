@@ -1202,6 +1202,11 @@ Key settings:
   (~local-copy~, ~local-batch~, ~event-publication~, ~release-publication~,
   ~money-transfer~, or ~sqlite-script~). Set this only for tools whose argument
   semantics you have verified.
+- ~ellama-tools-irreversible-shell-command-effects~: Alist mapping trusted local
+  CLI program names (such as ~"sandwalk"~) or absolute executable paths to
+  ~local-reversible~ or a plist ~(:effect local-reversible :subcommands ...)~.
+  Only simple literal shell commands without pipes, chaining, redirections, or
+  expansions match. Set this only for local CLI tools whose effects you trust.
 - ~ellama-tools-irreversible-require-typed-confirm~: Require typed phrase for
   irreversible warnings.
 - ~ellama-tools-irreversible-typed-confirm-phrase~: Exact phrase you must type
