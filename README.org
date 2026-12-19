@@ -1343,11 +1343,15 @@ model installed. Set the URL and model to match your server.
            :model "pplx-decider-flash"))
 #+END_SRC
 
-You can also assign a System One ~llm-decide~ provider to
-~ellama-tools-dlp-decision-provider~ to run a two-stage DLP sieve on residual
-text after Stage-1 regex/validator redaction:
+You can also assign a System One ~llm-decide~ provider (or wrap an
+OpenAI-compatible local chat model with
+~make-ellama-tools-structured-decision-provider~ to keep only one model in
+memory for both Stage-2/4 decisions and Stage-3 redaction) to
+~ellama-tools-dlp-decision-provider~ to run the DLP sieve on residual text after
+Stage-1 regex/validator redaction:
 
 #+BEGIN_SRC emacs-lisp
+  ;; Option A: Dedicated System One decider + optional Stage-3 local redactor
   (require 'llm-typesafe)
   (setopt ellama-tools-dlp-decision-provider
           (make-llm-typesafe-compatible
@@ -1356,6 +1360,19 @@ text after Stage-1 regex/validator redaction:
   ;; Optional Stage-3 local redactor (rescues residual PII/secrets to `redact'):
   (setopt ellama-tools-dlp-decision-redactor-provider
           (make-llm-ollama :chat-model "gemma4:e4b"))
+
+  ;; Option B: Single local OpenAI-compatible model for Stage 2/4 and Stage 3
+  (require 'llm-openai)
+  (require 'ellama-tools-structured-decision)
+  (let ((local-chat (make-llm-openai-compatible
+                     :url "http://127.0.0.1:8000/v1"
+                     :chat-model "Qwen4-35B-A3B-oQ2.5h-ngram-mtp"
+                     :default-chat-non-standard-params
+                     '((chat_template_kwargs . ((enable_thinking . :false)))))))
+    (setopt ellama-tools-dlp-decision-provider
+            (make-ellama-tools-structured-decision-provider
+             :chat-provider local-chat)
+            ellama-tools-dlp-decision-redactor-provider local-chat))
 #+END_SRC
 
 Ellama asks at most one question per eligible call. It picks a question that

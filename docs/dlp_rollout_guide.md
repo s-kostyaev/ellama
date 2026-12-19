@@ -393,9 +393,13 @@ To also catch unstructured PII, prose/encoded secrets, and indirect
 exfiltration instructions after Stage-1 redaction without paying full chat-LLM
 latency on clean traffic, attach a local System One `llm-decide` model to the
 Stage-2 sieve (and optionally a trusted local chat model to rescue residual
-PII/secrets into verified `redact` instead of hard `block`):
+PII/secrets into verified `redact` instead of hard `block`).  Alternatively,
+wrap a single local OpenAI-compatible chat model with
+`make-ellama-tools-structured-decision-provider` so only one model stays in
+memory for both Stage 2/4 structured decisions and Stage 3 span redaction:
 
 ```elisp
+;; Option A: Dedicated System One decider + optional Stage-3 local redactor
 (require 'llm-typesafe)
 (setopt ellama-tools-dlp-decision-provider
         (make-llm-typesafe-compatible
@@ -404,6 +408,19 @@ PII/secrets into verified `redact` instead of hard `block`):
 ;; Optional Stage-3 local span redactor (never falls back to `ellama-provider'):
 (setopt ellama-tools-dlp-decision-redactor-provider
         (make-llm-ollama :chat-model "gemma4:e4b"))
+
+;; Option B: Single local OpenAI-compatible model for Stage 2/4 and Stage 3
+(require 'llm-openai)
+(require 'ellama-tools-structured-decision)
+(let ((local-chat (make-llm-openai-compatible
+                   :url "http://127.0.0.1:8000/v1"
+                   :chat-model "Qwen4-35B-A3B-oQ2.5h-ngram-mtp"
+                   :default-chat-non-standard-params
+                   '((chat_template_kwargs . ((enable_thinking . :false)))))))
+  (setopt ellama-tools-dlp-decision-provider
+          (make-ellama-tools-structured-decision-provider
+           :chat-provider local-chat)
+          ellama-tools-dlp-decision-redactor-provider local-chat))
 ```
 
 For the offline data-leakage evaluation suite, live sieve ablations, checked

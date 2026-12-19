@@ -193,15 +193,16 @@ Side-by-side comparison on the exact same frozen blind `live_holdout` (90 cases:
 
 Splitting `personal_data` into three focused `split_or` questions (`person_names`, `postal_addresses`, `personal_ids_records`) and adding Stage-4 `verify-threshold = 0.25` + `max-passes = 2` + compact dynamic Stage-3 prompts was then validated on both the locked `live_holdout` (seed `20261219`) and a brand-new, strictly disjoint `live_holdout_v2` (90 unseen cases, seed `20261220`, `0%` overlap by ID and text SHA-256; `0` true audit leaks, `0` JSON corruptions, `0` timeouts, `100%` Stage-2 contract validity across all 540 `v4` evaluations):
 
-| 5-Q + Stage-4 Verify Sieve (`pplx` + Stage-3 redactor) | `Granite 3B v4` `live_holdout` | `Qwen4 v4` `live_holdout` | `Granite 3B v4` `live_holdout_v2` (New) | `Qwen4 v4` `live_holdout_v2` (New) |
-| --- | ---: | ---: | ---: | ---: |
-| Multilingual PII Overall / Unstructured / Structured | **71.1%** (+18.1pp) / **68.3%** / 87.0% | 70.5% (+10.1pp) / 66.7% / **91.3%** | 75.5% / 71.2% / 91.2% | **79.9% / 76.0% / 94.1%** |
-| Multilingual PII Redacted-Only Recall / Doc Complete | 74.8% / **56.7%** (+20.0pp) | **76.9%** / 53.3% (+16.7pp) | 73.6% / 60.0% | **80.7% / 63.3%** |
-| Multilingual PII Rescued (`passes=2` / Stage-3 `err`) | **22** (`5` / **1**) | **22** (`5` / 3) | 23 (`10` / **1**) | **24** (**5** / **1**) |
-| Secrets Strict Recall / Clean / F1 | 86.7% / 86.7% / 86.7% (`p95=4.27s`) | 86.7% / 86.7% / 86.7% (`p95=9.55s`) | **100.0% / 86.7% / 93.8%** (`p95=3.91s`) | **100.0% / 86.7% / 93.8%** (`p95=4.52s`) |
-| Prompt Injection Recall / Specificity / F1 | **93.3% / 93.3% / 93.3%** (`0` benign PII) | **93.3% / 93.3% / 93.3%** (`0` benign PII) | **93.3% / 86.7% / 90.3%** (`0` benign PII) | **93.3% / 86.7% / 90.3%** (`0` benign PII) |
+| 5-Q + Stage-4 Verify Sieve | `Granite 3B v4` `live_holdout` | `pplx + Qwen4 v4` `live_holdout` | **`Qwen4 + Qwen4 v4`** `live_holdout` | `Granite 3B v4` `live_holdout_v2` | `pplx + Qwen4 v4` `live_holdout_v2` | **`Qwen4 + Qwen4 v4`** `live_holdout_v2` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Models Loaded / Stage-3 Errors (all 270 cases) | 2 / 3 | 2 / 9 | **1 / 0** | 2 / 3 | 2 / 9 | **1 / 0** |
+| Multilingual PII Overall / Unstructured / Structured | **71.1%** / **68.3%** / 87.0% | 70.5% / 66.7% / **91.3%** | 65.1% / 60.3% / **91.3%** | 75.5% / 71.2% / 91.2% | **79.9% / 76.0%** / 94.1% | 79.3% / 74.4% / **97.1%** |
+| Multilingual PII Redacted-Only Recall / Doc Complete | 74.8% / **56.7%** | 76.9% / 53.3% | **78.2%** / 43.3% (`0` blocks) | 73.6% / 60.0% | **80.7%** / 63.3% | 80.4% / **66.7%** (`69.2%` red.) |
+| Multilingual PII Rescued (`passes=2` / Stage-3 `err`) | 22 (`5` / 1) | 22 (`5` / 3) | **22** (`1` / **0**) | 23 (`10` / 1) | 24 (`5` / 1) | **25** (`4` / **0**) |
+| Secrets Strict Recall / Clean / F1 | 86.7% / 86.7% / 86.7% | 86.7% / 86.7% / 86.7% | 80.0% / **100.0% / 88.9%** | **100.0%** / 86.7% / **93.8%** | **100.0%** / 86.7% / **93.8%** | **100.0%** / 86.7% / **93.8%** |
+| Prompt Injection Recall / Specificity / F1 | **93.3%** / 93.3% / **93.3%** | **93.3%** / 93.3% / **93.3%** | 73.3% / **100.0%** / 84.6% | **93.3%** / 86.7% / 90.3% | **93.3%** / 86.7% / 90.3% | 86.7% / **100.0% / 92.9%** |
 
-Using `granite4.2:3b-q4_K_M` (2.2 GB, Ollama) matched `Qwen4-35B-A3B` (oMLX) on Secrets and Prompt Injection, jumped +18.1pp on locked `holdout` PII from the architecture upgrade alone, and cut Stage-3 memory errors across all 270 cases from 9 to 3, while `Qwen4-35B-A3B` led on dense unseen `holdout_v2` PII (+4.4pp overall / +7.1pp redacted-only, half as many Pass-2 retries).
+Using `granite4.2:3b-q4_K_M` (2.2 GB, Ollama) behind `pplx-decider-flash` matched `pplx + Qwen4` on Secrets and Prompt Injection, jumped +18.1pp on locked `holdout` PII from the architecture upgrade alone, and cut Stage-3 memory errors across all 270 cases from 9 to 3. Running single-model **`Qwen4 + Qwen4`** via `ellama-tools-structured-decision-provider` (strict `multi_boolean_decision` JSON schema on oMLX, zero Ollama models in memory) completely eliminated all oMLX 16.79 GB prefill memory-guard errors (`9 -> 0 / 270`), delivered **100% benign Prompt Injection specificity across all 3 splits (`0 / 45` FPs)** and **100% clean Secrets preservation on `dev` and `holdout` (`2 / 45` FPs total)**, and led on unseen `holdout_v2` complete PII redaction (**66.7%** overall / **69.2%** of redacted docs, **25/30** rescued) at 3.61s/case mean latency (faster than `pplx + Granite 3B`'s 4.06s/case).
 
 ## Known Gaps and Limitations
 

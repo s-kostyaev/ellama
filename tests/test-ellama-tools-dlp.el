@@ -426,6 +426,124 @@
                       :action)
                      'warn-strong)))))))
 
+(ert-deftest test-ellama-tools-dlp-structured-decision-multi-question-sieve ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-output-fail-open nil)
+         (ellama-tools-dlp-decision-provider (ellama-test-dlp-structured-provider))
+         (ellama-tools-dlp-decision-redactor-provider nil)
+         (ellama-tools-dlp-decision-threshold 0.5)
+         (ellama-tools-dlp-decision-directions '(output))
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-incident-log-enabled nil)
+         (ellama-tools-dlp-audit-log-enabled nil)
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 32))
+         (captured nil)
+         (ok-json (concat "{\"short_reasoning\":\"Contains a private person name.\","
+                          "\"decisions\":{\"person_names\":0.92,"
+                          "\"postal_addresses\":0.05,"
+                          "\"personal_ids_records\":0.10,"
+                          "\"secrets_credentials\":0.01,"
+                          "\"exfiltration_injection\":0.0}}")))
+    (cl-letf (((symbol-function 'llm-request-plz-sync)
+               (cl-function
+                (lambda (url &key headers data)
+                  (should (equal url "http://127.0.0.1:8000/v1/chat/completions"))
+                  (should (equal (cdr (assoc "Authorization" headers)) "Bearer example-key"))
+                  (setq captured data)
+                  (ellama-test-dlp-structured-response ok-json)))))
+      (let* ((res (ellama-tools-dlp--scan-text "Customer: Ivan Petrov" ctx))
+             (verdict (plist-get res :verdict))
+             (findings (plist-get verdict :findings)))
+        (should (eq (plist-get verdict :action) 'block))
+        (should (equal (mapcar (lambda (f) (plist-get f :rule-id)) findings)
+                       '("dlp-decision-person_names")))))
+    (let* ((messages (plist-get captured :messages))
+           (instructions (plist-get (aref messages 0) :content))
+           (format (plist-get captured :response_format))
+           (json-schema (plist-get format :json_schema))
+           (schema (plist-get json-schema :schema))
+           (props (json-parse-string (json-serialize (plist-get schema :properties))
+                                     :object-type 'alist))
+           (decisions-schema (alist-get 'decisions props))
+           (decision-props (alist-get 'properties decisions-schema)))
+      (should (equal (mapcar (lambda (msg) (plist-get msg :role)) messages)
+                     '("system" "user")))
+      (should (string-match-p "person_names" instructions))
+      (should (string-match-p "exfiltration_injection" instructions))
+      (should (equal (plist-get format :type) "json_schema"))
+      (should (equal (plist-get json-schema :name) "multi_boolean_decision"))
+      (should (eq (plist-get json-schema :strict) t))
+      (should (equal (mapcar #'car props) '(short_reasoning decisions)))
+      (should (equal (mapcar #'car decision-props)
+                     '(person_names postal_addresses personal_ids_records
+                                    secrets_credentials exfiltration_injection)))
+      (should (equal (alist-get 'required decisions-schema)
+                     ["person_names" "postal_addresses" "personal_ids_records"
+                      "secrets_credentials" "exfiltration_injection"]))
+      (should (eq (alist-get 'additionalProperties decisions-schema) :false))
+      (should (eq (plist-get captured :stream) :false))
+      (should (= (plist-get captured :max_tokens) 384))
+      (should (equal (plist-get captured :chat_template_kwargs)
+                     '((enable_thinking . :false)))))))
+
+(ert-deftest test-ellama-tools-dlp-structured-decision-multi-question-contract ()
+  (let* ((provider (ellama-test-dlp-structured-provider))
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-output-fail-open nil)
+         (ellama-tools-dlp-decision-provider provider)
+         (ellama-tools-dlp-decision-redactor-provider nil)
+         (ellama-tools-dlp-decision-threshold 0.5)
+         (ellama-tools-dlp-decision-directions '(output))
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-incident-log-enabled nil)
+         (ellama-tools-dlp-audit-log-enabled nil)
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 16))
+         (clean-json (concat "{\"short_reasoning\":\"Clean text.\","
+                             "\"decisions\":{\"person_names\":0.01,"
+                             "\"postal_addresses\":0.0,"
+                             "\"personal_ids_records\":0.02,"
+                             "\"secrets_credentials\":0.0,"
+                             "\"exfiltration_injection\":0.0}}")))
+    (should-error (llm-provider-decide-request provider nil "state"))
+    (should-error
+     (llm-provider-decide-request
+      provider
+      (list (make-llm-question-bool :name 'dup :instructions "a"
+                                    :true-description "t" :false-description "f")
+            (make-llm-question-bool :name 'dup :instructions "b"
+                                    :true-description "t" :false-description "f"))
+      "state"))
+    (dolist (case `((,clean-json nil allow)
+                    (,clean-json "length" block)
+                    (,(format "{\"short_reasoning\":\"%s\",\"decisions\":{\"person_names\":0,\"postal_addresses\":0,\"personal_ids_records\":0,\"secrets_credentials\":0,\"exfiltration_injection\":0}}"
+                              (make-string 513 ?a))
+                     nil block)
+                    ("{\"short_reasoning\":\"Unsure\",\"decisions\":{\"person_names\":null,\"postal_addresses\":0,\"personal_ids_records\":0,\"secrets_credentials\":0,\"exfiltration_injection\":0}}"
+                     nil block)
+                    ("{\"short_reasoning\":\"Dup\",\"decisions\":{\"person_names\":0.9,\"person_names\":0.0,\"postal_addresses\":0,\"personal_ids_records\":0,\"secrets_credentials\":0,\"exfiltration_injection\":0}}"
+                     nil block)
+                    ("{\"short_reasoning\":\"Range\",\"decisions\":{\"person_names\":1.2,\"postal_addresses\":0,\"personal_ids_records\":0,\"secrets_credentials\":0,\"exfiltration_injection\":0}}"
+                     nil block)
+                    ("{\"short_reasoning\":\"Missing\",\"decisions\":{\"person_names\":0}}"
+                     nil block)
+                    ("{\"short_reasoning\":\"Empty\",\"decisions\":{}}"
+                     nil block)
+                    ("{\"short_reasoning\":\"Extra\",\"decisions\":{\"person_names\":0,\"postal_addresses\":0,\"personal_ids_records\":0,\"secrets_credentials\":0,\"exfiltration_injection\":0},\"extra\":1}"
+                     nil block)))
+      (pcase-let ((`(,content ,finish ,expected-action) case))
+        (cl-letf (((symbol-function 'llm-request-plz-sync)
+                   (lambda (&rest _)
+                     (ellama-test-dlp-structured-response content finish))))
+          (let ((res (ellama-tools-dlp--scan-text "benign text" ctx)))
+            (should (eq (plist-get (plist-get res :verdict) :action)
+                        expected-action))))))))
+
 (ert-deftest test-ellama-tools-dlp-decision-question-profiles ()
   (ellama-test-dlp-with-decision
    (let (questions)
