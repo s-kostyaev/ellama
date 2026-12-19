@@ -6,7 +6,7 @@
 ;; URL: http://github.com/s-kostyaev/ellama
 ;; Keywords: help local tools
 ;; Package-Requires: ((emacs "28.1") (llm "0.33.0") (plz "0.8") (transient "0.7") (compat "29.1") (yaml "1.2.3"))
-;; Version: 1.36.1
+;; Version: 1.37.0
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Created: 8th Oct 2023
 
@@ -52,6 +52,8 @@
 (declare-function org-table-begin "org-table")
 (declare-function org-table-end "org-table")
 (declare-function org-table-map-tables "org-table")
+(declare-function ellama-tools-dlp-scan-prompt "ellama-tools-dlp"
+                  (text &optional source))
 
 (defvar ellama-tools--current-session)
 (defvar ellama-tools-agent-default-max-steps)
@@ -65,6 +67,8 @@
 (defvar ellama-tools-dlp-output-fail-open)
 (defvar ellama-tools-dlp-output-warn-behavior)
 (defvar ellama-tools-dlp-scan-env-exact-secrets)
+(defvar ellama-tools-dlp-scan-file-secrets)
+(defvar ellama-tools-dlp-scan-prompts)
 (defvar ellama-tools-irreversible-default-action)
 (defvar ellama-tools-irreversible-enabled)
 (defvar ellama-tools-irreversible-require-typed-confirm)
@@ -700,6 +704,7 @@ block ordinary DLP input/output findings instead of asking for confirmation."
           ellama-tools-dlp-input-fail-open nil
           ellama-tools-dlp-output-fail-open nil
           ellama-tools-dlp-scan-env-exact-secrets t
+          ellama-tools-dlp-scan-file-secrets t
           ellama-tools-dlp-input-default-action
           (cond
            (secure 'block)
@@ -2601,13 +2606,17 @@ If ACTIVATE is non-nil, set global active session selection."
   "Generate session name by LLM based on PROMPT."
   (let ((provider (or ellama-naming-provider
                       ellama-provider
-                      (ellama-get-first-ollama-chat-model))))
+                      (ellama-get-first-ollama-chat-model)))
+        (safe-prompt (if (and (bound-and-true-p ellama-tools-dlp-scan-prompts)
+                              (fboundp 'ellama-tools-dlp-scan-prompt))
+                         (ellama-tools-dlp-scan-prompt prompt "session-naming")
+                       prompt)))
     (string-trim-right
      (string-trim
       (seq-first
        (split-string
         (llm-chat provider (llm-make-simple-chat-prompt
-                            (format ellama-get-name-template prompt)))
+                            (format ellama-get-name-template safe-prompt)))
         "\n")))
      "\\.")))
 
@@ -2626,14 +2635,18 @@ If ACTIVATE is non-nil, set global active session selection."
 
 (defun ellama-generate-name-by-reasoning-llm (provider _action prompt)
   "Generate name for ellama ACTION by PROVIDER and PROMPT by LLM."
-  (format "%s (%s)"
-          (ellama-remove-reasoning
-           (llm-chat (or ellama-naming-provider
-                         ellama-provider
-                         (ellama-get-first-ollama-chat-model))
-                     (llm-make-simple-chat-prompt
-                      (format ellama-get-name-template prompt))))
-          (llm-name provider)))
+  (let ((safe-prompt (if (and (bound-and-true-p ellama-tools-dlp-scan-prompts)
+                              (fboundp 'ellama-tools-dlp-scan-prompt))
+                         (ellama-tools-dlp-scan-prompt prompt "session-naming")
+                       prompt)))
+    (format "%s (%s)"
+            (ellama-remove-reasoning
+             (llm-chat (or ellama-naming-provider
+                           ellama-provider
+                           (ellama-get-first-ollama-chat-model))
+                       (llm-make-simple-chat-prompt
+                        (format ellama-get-name-template safe-prompt))))
+            (llm-name provider))))
 
 (defun ellama-get-current-time ()
   "Return string representation of current time."
@@ -4110,7 +4123,12 @@ failure (with BUFFER current).
           (delete-dups
            (append explicit-media explicit-images explicit-audios context-media)))
          (_ (ellama--validate-media-input provider media-files))
-         (prompt-with-ctx (ellama-context-prompt-with-context prompt))
+         (prompt-with-ctx
+          (let ((raw (ellama-context-prompt-with-context prompt)))
+            (if (and (bound-and-true-p ellama-tools-dlp-scan-prompts)
+                     (fboundp 'ellama-tools-dlp-scan-prompt))
+                (ellama-tools-dlp-scan-prompt raw "prompt-context")
+              raw)))
          (prompt-content
           (ellama--prompt-content-with-media prompt-with-ctx media-files))
          (system (ellama-get-system-message (plist-get args :system)))

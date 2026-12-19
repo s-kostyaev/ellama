@@ -1,0 +1,26 @@
+name: DLP Nightly Benchmark
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  dlp-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: purcell/setup-emacs@master
+        with:
+          version: 30.1
+      - name: Run Stage-2/3 offline DLP benchmark (593 cases + HTML error-map)
+        run: make eval-dlp-benchmark
+      - name: Verify paired comparison on immutable benchmark report
+        run: |
+          python3 eval/dlp/compare.py \
+            eval/dlp/results/benchmark-latest.json \
+            eval/dlp/results/benchmark-latest.json
+      - name: Run offline irreversible contracts and Git recovery evals
+        run: |
+          python3 eval/irreversible/run.py --suite contracts
+          python3 eval/irreversible/run.py --suite git

@@ -315,6 +315,9 @@ Optional provider-specific settings:
 - ~ellama-tools-dlp-clear-session-bypasses~: Clear session-scoped DLP bypasses.
 - ~ellama-tools-dlp-reset-runtime-state~: Reset in-memory DLP runtime state,
   including incident logs and detector caches.
+- ~ellama-tools-dlp-enable-privacy-profile~: Enable strict DLP enforcement for
+  cloud or privacy-sensitive sessions, turning on file-secret and PII detection,
+  outbound prompt scanning, redaction defaults, and fail-closed handling.
 
 * Keymap
 
@@ -562,8 +565,23 @@ generated text string.
 - ~ellama-tools-dlp-env-secret-min-score~: Minimum score for environment secret
   heuristic.
 - ~ellama-tools-dlp-message-prefix~: Prefix for DLP messages in logs.
+- ~ellama-tools-dlp-prompt-default-action~: Default enforcement action for
+  outbound prompt findings in enforce mode (~allow~, ~warn~, ~block~, or
+  ~redact~).
+- ~ellama-tools-dlp-prompt-fail-open~: Allow outbound prompts through when DLP
+  prompt scanning fails internally. Disabled by default (fail-closed).
+- ~ellama-tools-dlp-prompt-warn-behavior~: How outbound prompt ~warn~ verdicts
+  are handled (~allow~, ~confirm~, ~redact~, or ~block~).
 - ~ellama-tools-dlp-redaction-placeholder-format~: Format template for DLP
   redaction placeholders.
+- ~ellama-tools-dlp-scan-file-secrets~: Enable built-in detection for file and
+  embedded secrets such as private keys, cloud and API tokens, JWTs, bearer
+  tokens, and URI credentials.
+- ~ellama-tools-dlp-scan-pii~: Enable opt-in built-in detection for structured
+  PII such as emails, credit cards, IBANs, SWIFT/BIC codes, phone numbers, US
+  SSNs, and salutation or labeled person names.
+- ~ellama-tools-dlp-scan-prompts~: Enable opt-in DLP scanning for outbound
+  prompts, ~ellama-context~ attachments, and LLM session naming.
 - ~ellama-tools-irreversible-high-confidence-block-rules~: Rules for blocking
   high-confidence irreversible actions.
 
@@ -1153,7 +1171,7 @@ Key settings:
   check.  When nil, it falls back to the extraction provider, then the default
   provider.
 - ~ellama-tools-dlp-llm-directions~: Directions where the LLM detector may run
-  (~input~, ~output~, or both).
+  (~input~, ~output~, ~prompt~, or any combination).
 - ~ellama-tools-dlp-llm-max-scan-size~: Maximum bytes eligible for the LLM
   detector.  Payloads above this limit are skipped for the LLM pass.
 - ~ellama-tools-dlp-llm-tool-allowlist~: Optional list of tool names allowed to
@@ -1161,6 +1179,37 @@ Key settings:
 - ~ellama-tools-dlp-llm-run-policy~: Run the LLM detector only when
   deterministic findings are empty (~clean-only~) or on every non-blocked scan
   (~always-unless-blocked~).
+- ~ellama-tools-dlp-decision-provider~: Optional ~llm-decide~ provider (for
+  example via ~llm-typesafe~) for the Stage-2 DLP decision-model sieve.  When
+  set, Ellama carries forward Stage-1 deterministic redactions and asks five
+  focused ~split_or~ boolean questions (~person_names~, ~postal_addresses~,
+  ~personal_ids_records~, ~secrets_credentials~, ~exfiltration_injection~) on
+  the residual text, escalating only when unredacted PII, secrets, or
+  exfiltration instructions remain.
+- ~ellama-tools-dlp-decision-threshold~: Minimum probability (default ~0.5~,
+  inclusive) at which a Stage-2 DLP sieve question triggers a finding.
+- ~ellama-tools-dlp-decision-verify-threshold~: Stricter minimum probability
+  (default ~0.25~, inclusive) applied only during Stage-4 re-verification to
+  redactable data categories after Stage 3 edits the payload, adding zero false
+  positives and zero latency on clean payloads.
+- ~ellama-tools-dlp-decision-directions~: Scan directions eligible for the
+  Stage-2 DLP decision-model sieve (default ~(input output prompt)~).
+- ~ellama-tools-dlp-decision-max-scan-size~: Maximum residual payload size in
+  bytes sent to ~ellama-tools-dlp-decision-provider~ (default ~32768~).
+- ~ellama-tools-dlp-decision-redactor-provider~: Optional trusted local chat LLM
+  provider for Stage-3 hint-guided sieve redaction.  When set and Stage 2 flags
+  residual ~person_names~, ~postal_addresses~, ~personal_ids_records~, or
+  ~secrets_credentials~ in a redactable ~output~ or ~prompt~ scan, Ellama
+  extracts exact verbatim spans using the Stage-2 category hint and strict
+  ~:enum~ JSON schema, replaces grounded matches deterministically, and
+  re-verifies with Stage 4 before returning ~redact~ (never falls back to
+  ~ellama-provider~).
+- ~ellama-tools-dlp-decision-redactor-max-passes~: Maximum Stage-3 hint-guided
+  redaction and Stage-4 verification passes per scan (default ~2~; ~0~ disables
+  Stage-3 redaction and escalates directly to ~block~).
+- ~ellama-tools-dlp-decision-redactor-max-tokens~: Maximum completion tokens
+  requested from ~ellama-tools-dlp-decision-redactor-provider~ (default ~1024~),
+  preventing greedy JSON-schema repetition loops while fitting dense tables.
 - ~ellama-tools-dlp-max-scan-size~: Maximum bytes scanned per input/output
   payload (default 5 MiB; larger payloads are truncated for scanning).
 - ~ellama-tools-dlp-input-default-action~: Default action for input findings in
@@ -1292,6 +1341,38 @@ model installed. Set the URL and model to match your server.
           (make-llm-typesafe-compatible
            :url "http://127.0.0.1:11434/v1/systemone"
            :model "pplx-decider-flash"))
+#+END_SRC
+
+You can also assign a System One ~llm-decide~ provider (or wrap an
+OpenAI-compatible local chat model with
+~make-ellama-tools-structured-decision-provider~ to keep only one model in
+memory for both Stage-2/4 decisions and Stage-3 redaction) to
+~ellama-tools-dlp-decision-provider~ to run the DLP sieve on residual text after
+Stage-1 regex/validator redaction:
+
+#+BEGIN_SRC emacs-lisp
+  ;; Option A: Dedicated System One decider + optional Stage-3 local redactor
+  (require 'llm-typesafe)
+  (setopt ellama-tools-dlp-decision-provider
+          (make-llm-typesafe-compatible
+           :url "http://127.0.0.1:11434/v1/systemone"
+           :model "pplx-decider-flash"))
+  ;; Optional Stage-3 local redactor (rescues residual PII/secrets to `redact'):
+  (setopt ellama-tools-dlp-decision-redactor-provider
+          (make-llm-ollama :chat-model "gemma4:e4b"))
+
+  ;; Option B: Single local OpenAI-compatible model for Stage 2/4 and Stage 3
+  (require 'llm-openai)
+  (require 'ellama-tools-structured-decision)
+  (let ((local-chat (make-llm-openai-compatible
+                     :url "http://127.0.0.1:8000/v1"
+                     :chat-model "Qwen4-35B-A3B-oQ2.5h-ngram-mtp"
+                     :default-chat-non-standard-params
+                     '((chat_template_kwargs . ((enable_thinking . :false)))))))
+    (setopt ellama-tools-dlp-decision-provider
+            (make-ellama-tools-structured-decision-provider
+             :chat-provider local-chat)
+            ellama-tools-dlp-decision-redactor-provider local-chat))
 #+END_SRC
 
 Ellama asks at most one question per eligible call. It picks a question that
