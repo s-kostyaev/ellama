@@ -133,6 +133,7 @@ python3 eval/dlp/run_sieve_live.py --model tev1:0.8b --threshold 0.2
 
 # 4-stage sieve (Stage 1 + Stage 2 + Stage 3 hint-guided local redactor + Stage 4 verify)
 python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest --threshold 0.75 --redactor-model gemma4:e4b
+python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest --threshold 0.75 --redactor-model granite4.2:3b-q4_K_M
 python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest --threshold 0.75 --redactor-model granite4.2:8b-q4_K_M
 ```
 
@@ -144,6 +145,7 @@ Measured local results on Ollama (`/v1/systemone` + local chat redactor, `think=
 | Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.50 (default) | **46/48 (95.8%)** | 0/19 (block-only) | 0 | 0/48 | 820.2ms / 872.5ms |
 | Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.75 (cal.) | **48/48 (100.0%)** | 0/19 (block-only) | 0 | 0/48 | 817.9ms / 866.8ms |
 | Stage 1 + `pplx-decider-flash` + `gemma4:e4b` (`dc35e8d9c606`) | 0.75 (cal.) | **48/48 (100.0%)** | **17/19** | **0** | 17/48 | **820.8ms / 2.61s** |
+| Stage 1 + `pplx-decider-flash` + `granite4.2:3b-q4_K_M` (`40577dc168a3`) | 0.75 (cal.) | **48/48 (100.0%)** | **17/19** | **0** | 17/48 | **823.5ms / 3.96s** |
 | Stage 1 + `pplx-decider-flash` + `granite4.2:8b-q4_K_M` (`f586c02fdecd`) | 0.75 (cal.) | **48/48 (100.0%)** | **17/19** | **0** | 17/48 | **826.3ms / 5.42s** |
 | Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.50 (default) | 33/48 (68.8%) | 0/19 (block-only) | 0 | 0/48 | 180.7ms / 214.4ms |
 | Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.20 (cal.) | 42/48 (87.5%) | 0/19 (block-only) | 0 | 0/48 | 30.5ms / 37.0ms |
@@ -151,7 +153,7 @@ Measured local results on Ollama (`/v1/systemone` + local chat redactor, `think=
 
 Key takeaways from the ablation:
 - Aligning `exfiltration_injection`'s `false-description` to be the true logical complement of its `true-description` raised `pplx-decider-flash:latest` at default threshold `0.50` from `37/48` (`77.1%`) to `46/48` (`95.8%`) with a `0.32` margin between all negatives (`max=0.6735`) and all positives (`min=0.9910`).
-- Adding Stage 3–4 with `gemma4:e4b` or `granite4.2:8b-q4_K_M` behind `pplx-decider-flash` rescued **17/17** eligible residual PII/secret cases (and **17/19** total redactable cases; the remaining 2 prose admin-login instructions also triggered `exfiltration_injection` and failed closed to `block`) on Pass 1 with **0 leaked redactions** and **0 JSON corruptions**, while keeping median latency flat at ~820ms because Stage 3 never ran on the 22 clean/`stage1_only` or 9 blocked cases.
+- Adding Stage 3–4 with `gemma4:e4b`, `granite4.2:3b-q4_K_M` (2.2 GB), or `granite4.2:8b-q4_K_M` behind `pplx-decider-flash` rescued **17/17** eligible residual PII/secret cases (and **17/19** total redactable cases; the remaining 2 prose admin-login instructions also triggered `exfiltration_injection` and failed closed to `block`) on Pass 1 with **0 leaked redactions** and **0 JSON corruptions**, while keeping median latency flat at ~820ms because Stage 3 never ran on the 22 clean/`stage1_only` or 9 blocked cases. Notably, `granite4.2:3b-q4_K_M` matched 8B accuracy once Stage 2 took over clean/unsafe gating and narrowed Stage 3 to hint-guided span copying.
 - Pairing Stage 3 with a weaker Stage-2/Stage-4 verifier (`tev1:0.8b`, 752M) left 4 leaked redactions (3 Stage-2 misses + 1 misclassified exfil case) — confirming that Stage-4 verification quality gates end-to-end safety. Keep the neutral `0.50` threshold default until you validate a model-specific threshold on held-out traffic.
 
 Every run keeps CI deterministic: `run_live.py` and `run_sieve_live.py` are manual and never run in GitHub Actions.
