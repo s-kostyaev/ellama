@@ -1,3 +1,48 @@
+* Version 1.37.0
+- Add built-in file and embedded secret detection
+  (~ellama-tools-dlp-scan-file-secrets~, enabled by default) and opt-in
+  structured PII detection (~ellama-tools-dlp-scan-pii~) to tool DLP. Regex
+  rules now support ~:validator~ predicates and ~:match-group~ so labels such as
+  ~Phone:~ or ~SWIFT/BIC:~ stay intact while only the matched value is redacted.
+  Covered patterns include private keys, cloud and VCS tokens, JWTs, bearer and
+  URI credentials, CLI flags, validated credential assignments, emails, credit
+  cards (Luhn), IBANs (MOD-97), SWIFT/BIC codes, phone numbers, US SSNs, Italian
+  and Nordic national IDs, IP addresses, labeled financial codes, and salutation
+  names.
+- Add opt-in outbound prompt and context scanning
+  (~ellama-tools-dlp-scan-prompts~, fail-closed by default via
+  ~ellama-tools-dlp-prompt-fail-open~) wired into ~ellama-stream~,
+  ~ellama-get-name~, and ~ellama-generate-name-by-reasoning-llm~, along with
+  ~ellama-tools-dlp-enable-privacy-profile~ to turn on strict privacy settings
+  in one call.
+- Add a four-stage DLP decision-model sieve
+  (~ellama-tools-dlp-decision-provider~ and optional local
+  ~ellama-tools-dlp-decision-redactor-provider~). After Stage-1 deterministic
+  redaction, Stage 2 runs five focused boolean questions (~person_names~,
+  ~postal_addresses~, ~personal_ids_records~, ~secrets_credentials~, and
+  ~exfiltration_injection~) on residual text in one ~llm-decide~ call. When
+  redactable categories trigger on ~output~ or ~prompt~ scans, Stage 3 extracts
+  verbatim spans with strict schema enums and a token cap
+  (~ellama-tools-dlp-decision-redactor-max-tokens~) without falling back to
+  ~ellama-provider~ or breaking JSON, and Stage 4 re-verifies with
+  ~ellama-tools-dlp-decision-verify-threshold~ before failing closed to ~block~.
+- Extend ~ellama-tools-structured-decision-provider~ in
+  ~ellama-tools-structured-decision.el~ to handle arbitrary multi-question
+  ~llm-decide~ calls via a strict ~multi_boolean_decision~ JSON schema while
+  leaving the single ~irreversible~ wire format unchanged. A single local
+  OpenAI-compatible model can now serve both Stage 2/4 decisions and Stage 3
+  span redaction without loading two models into memory.
+- Tighten DLP LLM classifier and prompt-injection rules: add explicit ~risk~
+  enums to ~ellama-tools-dlp--llm-response-format~, allow ~prompt~ in
+  ~ellama-tools-dlp-llm-directions~, broaden prompt-injection override and
+  coercion patterns, and scope built-in file-read ~warn~ overrides to
+  prompt-injection findings (~:when-prompt-injection t~).
+- Add an offline DLP evaluation harness under ~eval/dlp/~ with oracle
+  self-tests, a 593-case deterministic benchmark generator, paired regression
+  checks, interactive HTML error-map heatmaps, manual live-model runners, and
+  deterministic CI gates (~make gate-dlp~ on pull requests and ~make
+  eval-dlp-benchmark~ nightly).
+
 * Version 1.36.1
 - Fix sub-agent tool delegation and ownership checks. ~ellama-tools--for-role~
   now honors per-session ~llm-chat-prompt-tools~ restrictions, fails closed on
