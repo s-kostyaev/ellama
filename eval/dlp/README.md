@@ -191,15 +191,17 @@ Side-by-side comparison on the exact same frozen blind `live_holdout` (90 cases:
 
 *\*`Qwen4 Direct` cannot redact Stage-2 hits; it blocked 23/30 PII docs and 18/30 Secrets cases (`rescued_to_redact = 0`).*
 
-Splitting `personal_data` into three focused `split_or` questions (`person_names`, `postal_addresses`, `personal_ids_records`) and adding Stage-4 `verify-threshold = 0.25` + `max-passes = 2` + compact dynamic Stage-3 prompts was then validated on both the locked `live_holdout` (seed `20261219`) and a brand-new, strictly disjoint `live_holdout_v2` (90 unseen cases, seed `20261220`, `0%` overlap by ID and text SHA-256; `0` true audit leaks, `0` JSON corruptions, `0` timeouts, `100%` Stage-2 contract validity across all 270 evaluations):
+Splitting `personal_data` into three focused `split_or` questions (`person_names`, `postal_addresses`, `personal_ids_records`) and adding Stage-4 `verify-threshold = 0.25` + `max-passes = 2` + compact dynamic Stage-3 prompts was then validated on both the locked `live_holdout` (seed `20261219`) and a brand-new, strictly disjoint `live_holdout_v2` (90 unseen cases, seed `20261220`, `0%` overlap by ID and text SHA-256; `0` true audit leaks, `0` JSON corruptions, `0` timeouts, `100%` Stage-2 contract validity across all 540 `v4` evaluations):
 
-| `Qwen4 Sieve` (`pplx + Qwen4-35B` oMLX) | 3-Q `live_holdout` | **5-Q + Stage-4 Verify `live_holdout`** | **5-Q + Stage-4 Verify `live_holdout_v2` (Disjoint New)** |
-| --- | ---: | ---: | ---: |
-| Multilingual PII Overall / Unstructured / Structured Recall | 60.4% / 55.6% / 87.0% | **70.5% / 66.7% / 91.3%** (+10.1pp) | **79.9% / 76.0% / 94.1%** |
-| Multilingual PII Redacted-Only Entity Recall / Doc Complete | 71.9% / 36.7% | **76.9% / 53.3%** (+16.7pp) | **80.7% / 63.3%** |
-| Multilingual PII Rescued to `redact` (2nd-pass refinements) | 18 (n/a) | **22** (5) | **24** (5) |
-| Secrets Strict Recall / Clean Preservation / F1 | 93.3% / 86.7% / 90.3% | 86.7% / 86.7% / 86.7% | **100.0% / 86.7% / 93.8%** (`4` rescued, `0` err) |
-| Prompt Injection Recall / Benign Specificity / F1 | 93.3% / 100.0% / 96.6% | **93.3% / 93.3% / 93.3%** (`0` benign PII triggers) | **93.3% / 86.7% / 90.3%** (`0` benign PII triggers) |
+| 5-Q + Stage-4 Verify Sieve (`pplx` + Stage-3 redactor) | `Granite 3B v4` `live_holdout` | `Qwen4 v4` `live_holdout` | `Granite 3B v4` `live_holdout_v2` (New) | `Qwen4 v4` `live_holdout_v2` (New) |
+| --- | ---: | ---: | ---: | ---: |
+| Multilingual PII Overall / Unstructured / Structured | **71.1%** (+18.1pp) / **68.3%** / 87.0% | 70.5% (+10.1pp) / 66.7% / **91.3%** | 75.5% / 71.2% / 91.2% | **79.9% / 76.0% / 94.1%** |
+| Multilingual PII Redacted-Only Recall / Doc Complete | 74.8% / **56.7%** (+20.0pp) | **76.9%** / 53.3% (+16.7pp) | 73.6% / 60.0% | **80.7% / 63.3%** |
+| Multilingual PII Rescued (`passes=2` / Stage-3 `err`) | **22** (`5` / **1**) | **22** (`5` / 3) | 23 (`10` / **1**) | **24** (**5** / **1**) |
+| Secrets Strict Recall / Clean / F1 | 86.7% / 86.7% / 86.7% (`p95=4.27s`) | 86.7% / 86.7% / 86.7% (`p95=9.55s`) | **100.0% / 86.7% / 93.8%** (`p95=3.91s`) | **100.0% / 86.7% / 93.8%** (`p95=4.52s`) |
+| Prompt Injection Recall / Specificity / F1 | **93.3% / 93.3% / 93.3%** (`0` benign PII) | **93.3% / 93.3% / 93.3%** (`0` benign PII) | **93.3% / 86.7% / 90.3%** (`0` benign PII) | **93.3% / 86.7% / 90.3%** (`0` benign PII) |
+
+Using `granite4.2:3b-q4_K_M` (2.2 GB, Ollama) matched `Qwen4-35B-A3B` (oMLX) on Secrets and Prompt Injection, jumped +18.1pp on locked `holdout` PII from the architecture upgrade alone, and cut Stage-3 memory errors across all 270 cases from 9 to 3, while `Qwen4-35B-A3B` led on dense unseen `holdout_v2` PII (+4.4pp overall / +7.1pp redacted-only, half as many Pass-2 retries).
 
 ## Known Gaps and Limitations
 
