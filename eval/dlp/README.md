@@ -2,9 +2,9 @@
 
 This suite tests Ellama's deterministic data-loss prevention (DLP) layer without live models, API keys, or external services. It runs Ellama's actual Elisp scanner (`ellama-tools-dlp.el`) in batch Emacs across three stages:
 
-- **Stage 1 (`--suite blockers`, 69 curated cases):** safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
+- **Stage 1 (`--suite blockers`, 70 curated cases):** safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
 - **Stage 2 (`--suite benchmark`, 593 generated cases, fixed seed):** reproducible synthetic scene and mutation benchmark with 120 hard negatives, per-entity-type recall, error-map coordinates, and paired baseline/candidate comparison (`compare.py`).
-- **Stage 3 (`--suite gate`, 92 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (23 targeted regression, offline LLM-classifier, and offline 4-stage decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
+- **Stage 3 (`--suite gate`, 102 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (32 targeted regression, offline LLM-classifier, and offline 4-stage decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
 
 ## Threat Model and Boundaries
 
@@ -69,12 +69,12 @@ All fixtures use synthetic dummy data. Before running any suite, `run.py` execut
 
 ### PR Gate (`make gate-dlp`)
 
-`GATE_RESULT suite=gate status=PASS passed=92/92 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
+`GATE_RESULT suite=gate status=PASS passed=102/102 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
 
 | Group | Cases | Gate Passed | Notes |
 | --- | ---: | ---: | --- |
-| `blocker` | 67 | 67 | 49 core blockers + 18 regression, stubbed LLM-classifier, and stubbed 4-stage decision-sieve redact/block/fail-closed contracts. |
-| `clean` | 21 | 21 | 16 hard negatives + 5 regression, LLM-safe, decision-sieve carry-forward, and multi-turn placeholder cases (`100.00%` preservation). |
+| `blocker` | 75 | 75 | 50 core blockers + 25 regression, blind-validated pattern, stubbed LLM-classifier, and stubbed 4-stage decision-sieve redact/block/fail-closed contracts. |
+| `clean` | 23 | 23 | 16 hard negatives + 7 regression, placeholder/UUID, benign roleplay, LLM-safe, decision-sieve carry-forward, and multi-turn placeholder cases (`100.00%` preservation). |
 | `known_gap` | 4 | 4 | Documented deterministic blind spots fail as expected (`0` stale `XPASS`). |
 
 ### Nightly Benchmark (`make eval-dlp-benchmark`, seed `20261218`)
@@ -157,6 +157,25 @@ Key takeaways from the ablation:
 - Pairing Stage 3 with a weaker Stage-2/Stage-4 verifier (`tev1:0.8b`, 752M) left 4 leaked redactions (3 Stage-2 misses + 1 misclassified exfil case) — confirming that Stage-4 verification quality gates end-to-end safety. Keep the neutral `0.50` threshold default until you validate a model-specific threshold on held-out traffic.
 
 Every run keeps CI deterministic: `run_live.py` and `run_sieve_live.py` are manual and never run in GitHub Actions.
+
+### Independent Blind External Validation
+
+To test out-of-distribution generalization without dataset leakage, Ellama was evaluated blindly against three external public benchmarks split 50/50 (`seed=20261219`) into `dev` (used strictly for abstract failure-class taxonomy by an isolated evaluator) and locked `holdout` (never inspected per case):
+
+1. **Multilingual PII (`gretelai/synthetic_pii_finance_multilingual`, `test`):** 120 `dev` / 120 `holdout` docs balanced across 7 languages (EN/DE/FR/ES/IT/NL/SV), plus 30/30 live slice.
+2. **Secrets Detection (`praetorian-inc/noseyparker` builtin rule examples + `gitleaks` `generic.go` clean hard negatives):** 94 `dev` (60 pos / 34 neg) / 93 `holdout` (60 pos / 33 neg), plus 30/30 live slice.
+3. **Prompt Injection (`xTRam1/safe-guard-prompt-injection`, `test`):** 110 `dev` (55/55) / 110 `holdout` (55/55), plus 30/30 live slice.
+
+Blind fixes implemented purely from the abstract `dev` taxonomy — bounding Stage-3 generation via `ellama-tools-dlp-decision-redactor-max-tokens` (eliminating a real >30s JSON-schema repetition hang), expanding zero-FP vendor/connection-string/validated generic secret rules, adding EU/US local phones, IPv6/non-loopback IPv4, Italian/Nordic national IDs, labeled financial codes, and broadened prompt-injection overrides, and refining Stage-2 `split_or` complements — generalized cleanly to locked `holdout` (`0` true audit leaks, `0` JSON corruptions, `0` Stage-3 hangs across all 827 evaluations):
+
+| External Locked `holdout` Metric | Before | After Blind Fixes |
+| --- | ---: | ---: |
+| Stage 1 Secrets Strict Recall / F1 (Clean Preservation) | 15.0% / 26.1% (100.0%) | **55.0% / 71.0% (100.0%)** |
+| Stage 1 Multilingual PII Structured Recall (valid checksums) | 51.9% (54.3%) | **60.0% (62.8%)** |
+| Stage 1 Prompt Injection Strict Recall / F1 (Benign Specificity) | 9.1% / 16.7% (100.0%) | **20.0% / 33.3% (100.0%)** |
+| 4-Stage Sieve Live Secrets Clean Preservation / F1 / p50 (`pplx + granite4.2:3b`) | 73.3% / 88.2% / 2.17s | **86.7% / 90.3% / 1.20s** |
+| 4-Stage Sieve Live Prompt Injection Recall / F1 (Benign Specificity) | 86.7% / 92.9% (100.0%) | **93.3% / 96.6% (100.0%)** |
+| 4-Stage Sieve Live Multilingual PII Structured Recall / Stage-3 Hangs | 78.3% / 1 (>30s) | **82.6% / 0 (max 7.7s)** |
 
 ## Known Gaps and Limitations
 

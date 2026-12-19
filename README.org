@@ -1199,6 +1199,9 @@ Key settings:
 - ~ellama-tools-dlp-decision-redactor-max-passes~: Maximum Stage-3 hint-guided
   redaction and Stage-4 verification passes per scan (default ~1~; ~0~ disables
   Stage-3 redaction and escalates directly to ~block~).
+- ~ellama-tools-dlp-decision-redactor-max-tokens~: Maximum completion tokens
+  requested from ~ellama-tools-dlp-decision-redactor-provider~ (default ~512~),
+  preventing greedy JSON-schema repetition loops in small local models.
 - ~ellama-tools-dlp-max-scan-size~: Maximum bytes scanned per input/output
   payload (default 5 MiB; larger payloads are truncated for scanning).
 - ~ellama-tools-dlp-input-default-action~: Default action for input findings in
