@@ -374,6 +374,41 @@ Behavior:
 - if source path is unknown, full output is saved to a temp file and the notice
   includes this filename (when overflow-file saving is enabled)
 
+## Privacy Profile (Secrets, Structured PII, and Outbound Prompts)
+
+Ellama enables file and embedded secret detection by default
+(`ellama-tools-dlp-scan-file-secrets`).  Structured PII detection
+(`ellama-tools-dlp-scan-pii`) and outbound prompt/context scanning
+(`ellama-tools-dlp-scan-prompts`) are opt-in so local Ollama workflows are not
+disrupted by false positives.
+
+To turn on enforcement, secret/PII detection, outbound prompt redaction, and
+fail-closed handling for cloud sessions in one call:
+
+```elisp
+(ellama-tools-dlp-enable-privacy-profile)
+```
+
+To also catch unstructured PII, prose/encoded secrets, and indirect
+exfiltration instructions after Stage-1 redaction without paying full chat-LLM
+latency on clean traffic, attach a local System One `llm-decide` model to the
+Stage-2 sieve (and optionally a trusted local chat model to rescue residual
+PII/secrets into verified `redact` instead of hard `block`):
+
+```elisp
+(require 'llm-typesafe)
+(setopt ellama-tools-dlp-decision-provider
+        (make-llm-typesafe-compatible
+         :url "http://127.0.0.1:11434/v1/systemone"
+         :model "pplx-decider-flash"))
+;; Optional Stage-3 local span redactor (never falls back to `ellama-provider'):
+(setopt ellama-tools-dlp-decision-redactor-provider
+        (make-llm-ollama :chat-model "gemma4:e4b"))
+```
+
+For the offline data-leakage evaluation suite, live sieve ablations, checked
+invariants, and known limitations, see [eval/dlp/README.md](../eval/dlp/README.md).
+
 ## Safety Notes
 
 - DLP internal errors default to fail-open unless configured otherwise.

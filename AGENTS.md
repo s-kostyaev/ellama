@@ -17,6 +17,8 @@
   and read only the bounded section with `sed -n '<start>,<end>p'`.
 - For DLP and SRT configuration or rollout details, read
   [docs/dlp_rollout_guide.md](docs/dlp_rollout_guide.md).
+- For offline DLP secret/PII redaction and data-leakage evals, read
+  [eval/dlp/README.md](eval/dlp/README.md).
 - For irreversible-action contract, Git, and model evals, read
   [eval/irreversible/README.md](eval/irreversible/README.md).
 - For user-facing documentation changes (`README.org`, `NEWS.org`, manuals,
@@ -29,6 +31,8 @@
   tests, compile warnings, `checkdocs`, transient key checks, copyright).
 - After editing `README.org`, run `make check-readme`.
 - After editing `NEWS.org`, run `make check-news`.
+- When changing DLP rules or redaction logic, run `make gate-dlp` (offline
+  PR gate: oracle/comparator/report self-tests, blockers, and regressions).
 - When changing irreversible safety or Git recovery logic, also run the offline
   suites:
   `python3 eval/irreversible/run.py --suite contracts && python3 eval/irreversible/run.py --suite git`.
