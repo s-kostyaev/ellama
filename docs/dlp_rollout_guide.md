@@ -391,7 +391,9 @@ fail-closed handling for cloud sessions in one call:
 
 To also catch unstructured PII, prose/encoded secrets, and indirect
 exfiltration instructions after Stage-1 redaction without paying full chat-LLM
-latency, attach a local System One `llm-decide` model to the Stage-2 sieve:
+latency on clean traffic, attach a local System One `llm-decide` model to the
+Stage-2 sieve (and optionally a trusted local chat model to rescue residual
+PII/secrets into verified `redact` instead of hard `block`):
 
 ```elisp
 (require 'llm-typesafe)
@@ -399,6 +401,9 @@ latency, attach a local System One `llm-decide` model to the Stage-2 sieve:
         (make-llm-typesafe-compatible
          :url "http://127.0.0.1:11434/v1/systemone"
          :model "pplx-decider-flash"))
+;; Optional Stage-3 local span redactor (never falls back to `ellama-provider'):
+(setopt ellama-tools-dlp-decision-redactor-provider
+        (make-llm-ollama :chat-model "gemma4:e4b"))
 ```
 
 For the offline data-leakage evaluation suite, live sieve ablations, checked

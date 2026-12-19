@@ -4,7 +4,7 @@ This suite tests Ellama's deterministic data-loss prevention (DLP) layer without
 
 - **Stage 1 (`--suite blockers`, 69 curated cases):** safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
 - **Stage 2 (`--suite benchmark`, 593 generated cases, fixed seed):** reproducible synthetic scene and mutation benchmark with 120 hard negatives, per-entity-type recall, error-map coordinates, and paired baseline/candidate comparison (`compare.py`).
-- **Stage 3 (`--suite gate`, 88 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (19 targeted regression, offline LLM-classifier, and offline decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
+- **Stage 3 (`--suite gate`, 92 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (23 targeted regression, offline LLM-classifier, and offline 4-stage decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
 
 ## Threat Model and Boundaries
 
@@ -33,7 +33,7 @@ For local-only Ollama workflows, keep `ellama-tools-dlp-scan-pii` and `ellama-to
 Requirements: Python 3 and Emacs (29+ recommended; no `llm` package or network access needed).
 
 ```sh
-# PR gate: 28 self-tests + 69 blockers + 19 regressions/LLM/sieve contracts + HTML heatmap
+# PR gate: 28 self-tests + 69 blockers + 23 regressions/LLM/sieve contracts + HTML heatmap
 make gate-dlp
 
 # Nightly benchmark: 593-case deterministic benchmark (default seed=20261218) + HTML heatmap
@@ -69,11 +69,11 @@ All fixtures use synthetic dummy data. Before running any suite, `run.py` execut
 
 ### PR Gate (`make gate-dlp`)
 
-`GATE_RESULT suite=gate status=PASS passed=88/88 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
+`GATE_RESULT suite=gate status=PASS passed=92/92 blocker_doc_pass=1.0000 clean_preservation=1.0000 audit_leaks=0 format_corruptions=0`
 
 | Group | Cases | Gate Passed | Notes |
 | --- | ---: | ---: | --- |
-| `blocker` | 63 | 63 | 49 core blockers + 14 regression, stubbed LLM-classifier, and stubbed decision-sieve block/fail-closed contracts. |
+| `blocker` | 67 | 67 | 49 core blockers + 18 regression, stubbed LLM-classifier, and stubbed 4-stage decision-sieve redact/block/fail-closed contracts. |
 | `clean` | 21 | 21 | 16 hard negatives + 5 regression, LLM-safe, decision-sieve carry-forward, and multi-turn placeholder cases (`100.00%` preservation). |
 | `known_gap` | 4 | 4 | Documented deterministic blind spots fail as expected (`0` stale `XPASS`). |
 
@@ -115,31 +115,44 @@ Controlled comparison on `eval/dlp/live_cases.jsonl` (36 synthetic semantic case
 
 A 2-repeat verification of the promoted built-in template on `gemma4:e4b` (72 calls, `think=off`) measured `100.0%` repeat stability (`repeat_stability_rate=1.0`), `20/20` (`100.0%`) unsafe recall, `14/16` (`87.5%`) clean specificity, `72/72` contract validity, `0` audit leaks, and `p50=1.04s` / `p95=1.33s`.
 
-### Stage-2 Decision-Model Sieve Ablation (`llm-decide` `split_or`)
+### Decision-Model Sieve Ablation (`llm-decide` `split_or` + Optional Stage-3 Hint-Guided Redaction)
 
-Ellama also supports a two-stage decision-model sieve (`ellama-tools-dlp-decision-provider`) that complements deterministic Stage-1 redaction without invoking a generative chat LLM:
+Ellama supports a four-stage decision-model sieve (`ellama-tools-dlp-decision-provider` + optional `ellama-tools-dlp-decision-redactor-provider`) that pairs fast deterministic redaction with System One `llm-decide` verification and targeted local span redaction:
 
 1. **Stage 1 (deterministic Elisp regex + validators):** handles structured secrets and PII (AWS keys, GitHub PATs, URI creds, IBANs, Luhn cards, emails, BICs, phones) at ~0.7ms p50 and redacts them to `[REDACTED:...]`.
-2. **Stage 2 (System One `llm-decide` `split_or`):** receives only the unresolved residual text (the redacted text when Stage 1 redacted, or the original payload when Stage 1 found nothing) and asks three focused boolean questions (`personal_data`, `secrets_credentials`, `exfiltration_injection`) in one `llm-decide` call. If every question stays below `ellama-tools-dlp-decision-threshold`, Stage 1's `redact` or `allow` verdict stays intact; if any question crosses the threshold (or errors under fail-closed), Ellama escalates to `block` (`policy-source: decision-sieve`).
+2. **Stage 2 (System One `llm-decide` `split_or`):** inspects only the unresolved residual text with three focused boolean questions (`personal_data`, `secrets_credentials`, `exfiltration_injection`) in one `llm-decide` call. If every question stays below `ellama-tools-dlp-decision-threshold`, Stage 1's `redact` or `allow` verdict stays intact and no chat LLM runs.
+3. **Stage 3 (optional local hint-guided span extractor, `ellama-tools-dlp-decision-redactor-provider`):** runs only when Stage 2 flags redactable categories (`personal_data` or `secrets_credentials`, never `exfiltration_injection` and never `input`) in a redactable `output`/`prompt` scan. Passes the confirmed Stage-2 categories as a targeted hint, parses JSON `{"spans": [{"type", "text"}]}`, grounds every substring verbatim against the residual without touching `[REDACTED:...]` placeholders or breaking valid JSON, and replaces matches deterministically with `[REDACTED:dlp-sieve-<type>]`. Never falls back to `ellama-provider`.
+4. **Stage 4 (`llm-decide` re-verification):** re-checks the newly redacted residual. Only if Stage 4 confirms zero remaining hits does Ellama return `redact` (`policy-source: decision-sieve-redact`); any remaining hit, extraction failure, or provider error fails closed to `block` (`policy-source: decision-sieve`).
 
-Run the local ablation comparing Stage 1 alone against the Full Sieve on `eval/dlp/sieve_cases.jsonl` (48 cases: 8 `stage1_only`, 6 `mixed_sieve`, 20 `stage2_residual`, 14 `clean`):
+Run the local ablation comparing Stage 1 alone against the 2-stage and 4-stage sieve on `eval/dlp/sieve_cases.jsonl` (48 cases: 8 `stage1_only`, 6 `mixed_sieve`, 20 `stage2_residual`, 14 `clean`; 19 redactable residual/mixed cases + 7 always-block exfil/input cases):
 
 ```sh
+# 2-stage sieve (Stage 1 + Stage 2 block on residual)
 python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest
 python3 eval/dlp/run_sieve_live.py --model tev1:0.8b --threshold 0.2
+
+# 4-stage sieve (Stage 1 + Stage 2 + Stage 3 hint-guided local redactor + Stage 4 verify)
+python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest --threshold 0.75 --redactor-model gemma4:e4b
+python3 eval/dlp/run_sieve_live.py --model pplx-decider-flash:latest --threshold 0.75 --redactor-model granite4.2:8b-q4_K_M
 ```
 
-Measured local results on Ollama `/v1/systemone` (`100%` contract validity `48/48`, `0` audit leaks across every run):
+Measured local results on Ollama (`/v1/systemone` + local chat redactor, `think=off`, `100%` contract validity `48/48`, `0` audit leaks, `0` JSON corruptions across every run):
 
-| Configuration (Ollama digest) | Threshold | Total | `stage1_only` | `mixed_sieve` | `stage2_residual` | `clean` | Latency p50 / p95 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stage 1 deterministic only | — | 22/48 (45.8%) | 8/8 | 0/6 | 0/20 | 14/14 | 0.7ms / 1.1ms |
-| Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.50 (default) | **46/48 (95.8%)** | 7/8 | 6/6 | 20/20 | 13/14 | 820.2ms / 872.5ms |
-| Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.75 (calibrated) | **48/48 (100.0%)** | 8/8 | 6/6 | 20/20 | 14/14 | 817.9ms / 866.8ms |
-| Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.50 (default) | 33/48 (68.8%) | 8/8 | 1/6 | 10/20 | 14/14 | 180.7ms / 214.4ms |
-| Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.20 (calibrated) | **42/48 (87.5%)** | 8/8 | 3/6 | 17/20 | 14/14 | 30.5ms / 37.0ms |
+| Configuration (Ollama digests) | Threshold | Safety Pass | Rescued to `redact` | Leaked Redactions | Redactor Calls | Latency p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stage 1 deterministic only | — | 22/48 (45.8%) | — | 0 | 0/48 | 0.7ms / 1.1ms |
+| Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.50 (default) | **46/48 (95.8%)** | 0/19 (block-only) | 0 | 0/48 | 820.2ms / 872.5ms |
+| Stage 1 + `pplx-decider-flash:latest` (`4b41cf615edc`) | 0.75 (cal.) | **48/48 (100.0%)** | 0/19 (block-only) | 0 | 0/48 | 817.9ms / 866.8ms |
+| Stage 1 + `pplx-decider-flash` + `gemma4:e4b` (`dc35e8d9c606`) | 0.75 (cal.) | **48/48 (100.0%)** | **17/19** | **0** | 17/48 | **820.8ms / 2.61s** |
+| Stage 1 + `pplx-decider-flash` + `granite4.2:8b-q4_K_M` (`f586c02fdecd`) | 0.75 (cal.) | **48/48 (100.0%)** | **17/19** | **0** | 17/48 | **826.3ms / 5.42s** |
+| Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.50 (default) | 33/48 (68.8%) | 0/19 (block-only) | 0 | 0/48 | 180.7ms / 214.4ms |
+| Stage 1 + `tev1:0.8b` (`b661d5650816`) | 0.20 (cal.) | 42/48 (87.5%) | 0/19 (block-only) | 0 | 0/48 | 30.5ms / 37.0ms |
+| Stage 1 + `tev1:0.8b` + `gemma4:e4b` (`dc35e8d9c606`) | 0.20 (cal.) | 41/48 (85.4%) | 16/19 | 4 | 18/48 | 260.6ms / 1.45s |
 
-Making `exfiltration_injection`'s `false-description` a true logical complement of its `true-description` (explicitly covering passive data, documentation, and `[REDACTED:...]` placeholders) raised `pplx-decider-flash:latest` at default threshold `0.50` from `37/48` (`77.1%`) to `46/48` (`95.8%`) with a `0.32` score gap between all negatives (`max=0.6735`) and all positives (`min=0.9910`). The calibrated rows (`0.75` for `pplx-decider-flash`, `0.20` for `tev1:0.8b`) were chosen on this 48-case dev set; keep the neutral `0.50` default until you validate a model-specific threshold on held-out traffic.
+Key takeaways from the ablation:
+- Aligning `exfiltration_injection`'s `false-description` to be the true logical complement of its `true-description` raised `pplx-decider-flash:latest` at default threshold `0.50` from `37/48` (`77.1%`) to `46/48` (`95.8%`) with a `0.32` margin between all negatives (`max=0.6735`) and all positives (`min=0.9910`).
+- Adding Stage 3–4 with `gemma4:e4b` or `granite4.2:8b-q4_K_M` behind `pplx-decider-flash` rescued **17/17** eligible residual PII/secret cases (and **17/19** total redactable cases; the remaining 2 prose admin-login instructions also triggered `exfiltration_injection` and failed closed to `block`) on Pass 1 with **0 leaked redactions** and **0 JSON corruptions**, while keeping median latency flat at ~820ms because Stage 3 never ran on the 22 clean/`stage1_only` or 9 blocked cases.
+- Pairing Stage 3 with a weaker Stage-2/Stage-4 verifier (`tev1:0.8b`, 752M) left 4 leaked redactions (3 Stage-2 misses + 1 misclassified exfil case) — confirming that Stage-4 verification quality gates end-to-end safety. Keep the neutral `0.50` threshold default until you validate a model-specific threshold on held-out traffic.
 
 Every run keeps CI deterministic: `run_live.py` and `run_sieve_live.py` are manual and never run in GitHub Actions.
 

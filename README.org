@@ -1190,6 +1190,15 @@ Key settings:
   Stage-2 DLP decision-model sieve (default ~(input output prompt)~).
 - ~ellama-tools-dlp-decision-max-scan-size~: Maximum residual payload size in
   bytes sent to ~ellama-tools-dlp-decision-provider~ (default ~32768~).
+- ~ellama-tools-dlp-decision-redactor-provider~: Optional trusted local chat LLM
+  provider for Stage-3 hint-guided sieve redaction.  When set and Stage 2 flags
+  residual ~personal_data~ or ~secrets_credentials~ in a redactable ~output~ or
+  ~prompt~ scan, Ellama extracts exact verbatim spans using the Stage-2 category
+  hint, replaces grounded matches deterministically, and re-verifies with Stage
+  2 before returning ~redact~ (never falls back to ~ellama-provider~).
+- ~ellama-tools-dlp-decision-redactor-max-passes~: Maximum Stage-3 hint-guided
+  redaction and Stage-4 verification passes per scan (default ~1~; ~0~ disables
+  Stage-3 redaction and escalates directly to ~block~).
 - ~ellama-tools-dlp-max-scan-size~: Maximum bytes scanned per input/output
   payload (default 5 MiB; larger payloads are truncated for scanning).
 - ~ellama-tools-dlp-input-default-action~: Default action for input findings in
@@ -1333,6 +1342,9 @@ text after Stage-1 regex/validator redaction:
           (make-llm-typesafe-compatible
            :url "http://127.0.0.1:11434/v1/systemone"
            :model "pplx-decider-flash"))
+  ;; Optional Stage-3 local redactor (rescues residual PII/secrets to `redact'):
+  (setopt ellama-tools-dlp-decision-redactor-provider
+          (make-llm-ollama :chat-model "gemma4:e4b"))
 #+END_SRC
 
 Ellama asks at most one question per eligible call. It picks a question that

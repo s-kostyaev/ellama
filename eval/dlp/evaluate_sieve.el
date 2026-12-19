@@ -27,6 +27,33 @@
       (require 'llm-typesafe)
       (make-llm-typesafe-compatible :model model :url endpoint))))
 
+(defun ellama-eval-dlp-sieve--build-redactor-provider ()
+  "Build optional local Ollama chat provider for Stage-3 sieve redaction."
+  (let ((model (getenv "ELLAMA_SIEVE_REDACTOR_MODEL"))
+        (host (or (getenv "ELLAMA_SIEVE_OLLAMA_HOST") "127.0.0.1"))
+        (port (string-to-number (or (getenv "ELLAMA_SIEVE_OLLAMA_PORT") "11434")))
+        (think (or (getenv "ELLAMA_SIEVE_REDACTOR_THINK") "off")))
+    (when (and model (not (string-empty-p model)))
+      (require 'llm-ollama)
+      (let ((think-value (pcase (downcase think)
+                           ("off" :false)
+                           ("on" t)
+                           ((or "low" "medium" "high") (downcase think))
+                           (_ nil))))
+        (when think-value
+          (advice-add
+           'llm-provider-chat-request :filter-return
+           (lambda (req)
+             (if (and (listp req) (plist-member req :model))
+                 (plist-put (copy-sequence req) :think think-value)
+               req))
+           '((name . ellama-eval-sieve-ollama-think)))))
+      (make-llm-ollama
+       :host host
+       :port port
+       :chat-model model
+       :default-chat-temperature 0.0))))
+
 (defun ellama-eval-dlp-sieve--json-safe (value)
   "Convert Lisp VALUE into a JSON-encodable structure."
   (cond
@@ -54,8 +81,8 @@
     (vconcat (mapcar #'ellama-eval-dlp-sieve--json-safe value)))
    (t (format "%s" value))))
 
-(defun ellama-eval-dlp-sieve--run-case (case provider threshold)
-  "Evaluate a single sieve CASE with PROVIDER and THRESHOLD."
+(defun ellama-eval-dlp-sieve--run-case (case provider redactor-provider threshold max-passes)
+  "Evaluate a single sieve CASE with PROVIDER, REDACTOR-PROVIDER, THRESHOLD, and MAX-PASSES."
   (let* ((id (gethash "id" case))
          (direction (intern (or (gethash "direction" case) "output")))
          (tool-name (or (gethash "tool" case)
@@ -80,6 +107,8 @@
          (ellama-tools-dlp-policy-overrides nil)
          (ellama-tools-dlp-llm-check-enabled nil)
          (ellama-tools-dlp-decision-provider provider)
+         (ellama-tools-dlp-decision-redactor-provider redactor-provider)
+         (ellama-tools-dlp-decision-redactor-max-passes max-passes)
          (ellama-tools-dlp-decision-threshold threshold)
          (ellama-tools-dlp-decision-directions '(input output prompt)))
     (ellama-tools-dlp-reset-runtime-state)
@@ -102,6 +131,12 @@
             (puthash "id" id out)
             (puthash "action" (symbol-name action) out)
             (puthash "policy_source" (format "%s" (plist-get verdict :policy-source)) out)
+            (puthash "output_text"
+                     (pcase action
+                       ('allow text)
+                       ('redact (or (plist-get verdict :redacted-text) ""))
+                       (_ (or (plist-get verdict :message) "")))
+                     out)
             (puthash "latency_ms" (/ (round (* elapsed-ms 10.0)) 10.0) out)
             (puthash "decision_status"
                      (let ((v (plist-get scan-inc :decision-status)))
@@ -117,6 +152,12 @@
                        (cond ((stringp v) v)
                              ((and v (symbolp v)) (symbol-name v))
                              (t :null)))
+                     out)
+            (puthash "sieve_redaction_status"
+                     (or (plist-get scan-inc :sieve-redaction-status) :null)
+                     out)
+            (puthash "sieve_redaction_passes"
+                     (or (plist-get scan-inc :sieve-redaction-passes) 0)
                      out)
             (puthash "rule_ids"
                      (vconcat (or (plist-get scan-inc :rule-ids) nil))
@@ -136,7 +177,10 @@
          (out-path (getenv "ELLAMA_EVAL_OUTPUT"))
          (thresh-str (or (getenv "ELLAMA_SIEVE_THRESHOLD") "0.5"))
          (threshold (string-to-number thresh-str))
+         (max-passes (string-to-number (or (getenv "ELLAMA_SIEVE_MAX_PASSES") "1")))
          (provider (ellama-eval-dlp-sieve--build-provider))
+         (redactor-provider (and provider
+                                 (ellama-eval-dlp-sieve--build-redactor-provider)))
          (coding-system-for-read 'utf-8)
          (coding-system-for-write 'utf-8-unix)
          (lines nil))
@@ -153,7 +197,7 @@
           (unless (string-empty-p line)
             (let* ((case (json-parse-string line :object-type 'hash-table))
                    (result (ellama-eval-dlp-sieve--run-case
-                            case provider threshold)))
+                            case provider redactor-provider threshold max-passes)))
               (push (json-serialize result) lines))))
         (forward-line 1)))
     (let ((payload (concat (mapconcat #'identity (nreverse lines) "\n") "\n")))

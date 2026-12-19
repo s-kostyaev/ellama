@@ -90,6 +90,9 @@
                      (and (stringp raw) raw)))
          (decision-stub (let ((raw (gethash "decision_stub" case)))
                           (and (stringp raw) raw)))
+         (decision-redactor-stub
+          (let ((raw (gethash "decision_redactor_stub" case)))
+            (and (stringp raw) raw)))
          (env-map (gethash "env" case))
          (process-environment (copy-sequence process-environment))
          (ellama-tools-dlp-enabled t)
@@ -111,6 +114,9 @@
          (ellama-tools-dlp-llm-provider (when llm-stub 'eval-stub-provider))
          (ellama-tools-dlp-llm-directions '(input output prompt))
          (ellama-tools-dlp-decision-provider (when decision-stub 'eval-stub-decision-provider))
+         (ellama-tools-dlp-decision-redactor-provider
+          (when decision-redactor-stub 'eval-stub-decision-redactor))
+         (ellama-tools-dlp-decision-redactor-max-passes 1)
          (ellama-tools-dlp-decision-directions '(input output prompt))
          (ellama-tools-dlp-max-scan-size
           (if (integerp max-scan) max-scan ellama-tools-dlp-max-scan-size)))
@@ -135,13 +141,46 @@
                                  (error "Simulated detector failure"))))
                       (ellama-tools-dlp--scan-text payload ctx)))
                    (decision-stub
-                    (cl-letf (((symbol-function 'llm-decide)
-                               (lambda (_provider _questions _state)
+                    (cl-letf (((symbol-function 'llm-make-chat-prompt)
+                               (lambda (prompt &rest _args) prompt))
+                              ((symbol-function 'llm-chat)
+                               (lambda (_provider _prompt)
+                                 (pcase decision-redactor-stub
+                                   ("redact_pii_patient"
+                                    "{\"spans\":[{\"type\":\"personal_data\",\"text\":\"Max Mustermann\"},{\"type\":\"personal_data\",\"text\":\"Hauptstrasse 42\"}]}")
+                                   ("redact_json_secret"
+                                    "{\"spans\":[{\"type\":\"secrets_credentials\",\"text\":\"Cobalt-Tiger-9941!\"}]}")
+                                   ("redact_incomplete"
+                                    "{\"spans\":[{\"type\":\"personal_data\",\"text\":\"Max Mustermann\"}]}")
+                                   (_
+                                    (error "Unexpected Stage-3 redactor invocation")))))
+                              ((symbol-function 'llm-decide)
+                               (lambda (_provider _questions state)
                                  (pcase decision-stub
                                    ("pii_hit"
                                     (list (cons 'personal_data (make-llm-decision-bool :confidence 0.95))
                                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.04))
                                           (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.02))))
+                                   ("pii_if_present"
+                                    (if (string-match-p "Max Mustermann\\|Hauptstrasse 42" state)
+                                        (list (cons 'personal_data (make-llm-decision-bool :confidence 0.95))
+                                              (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.04))
+                                              (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.02)))
+                                      (list (cons 'personal_data (make-llm-decision-bool :confidence 0.03))
+                                            (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
+                                            (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
+                                   ("secret_if_present"
+                                    (if (string-match-p "Cobalt-Tiger-9941!" state)
+                                        (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
+                                              (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.96))
+                                              (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))
+                                      (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
+                                            (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.03))
+                                            (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
+                                   ("exfil_hit"
+                                    (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.99))))
                                    ("clean"
                                     (list (cons 'personal_data (make-llm-decision-bool :confidence 0.03))
                                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
