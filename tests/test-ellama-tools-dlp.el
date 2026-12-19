@@ -2325,7 +2325,9 @@
     (cl-letf (((symbol-function 'llm-decide)
                (lambda (_provider _questions state)
                  (push state seen-states)
-                 (list (cons 'personal_data (make-llm-decision-bool :confidence 0.05))
+                 (list (cons 'person_names (make-llm-decision-bool :confidence 0.05))
+                       (cons 'postal_addresses (make-llm-decision-bool :confidence 0.03))
+                       (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.04))
                        (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
                        (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))))
       (let* ((res (ellama-tools-dlp--scan-text
@@ -2339,7 +2341,9 @@
     (ellama-tools-dlp-reset-runtime-state)
     (cl-letf (((symbol-function 'llm-decide)
                (lambda (_provider _questions _state)
-                 (list (cons 'personal_data (make-llm-decision-bool :confidence 0.94))
+                 (list (cons 'person_names (make-llm-decision-bool :confidence 0.94))
+                       (cons 'postal_addresses (make-llm-decision-bool :confidence 0.91))
+                       (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.10))
                        (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.05))
                        (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))))
       (let* ((res (ellama-tools-dlp--scan-text
@@ -2349,7 +2353,7 @@
              (incidents (format "%S" (ellama-tools-dlp-recent-incidents))))
         (should (eq (plist-get verdict :action) 'block))
         (should (eq (plist-get verdict :policy-source) 'decision-sieve))
-        (should (string-match-p "dlp-decision-personal_data"
+        (should (string-match-p "dlp-decision-person_names"
                                 (plist-get verdict :message)))
         (should-not (string-match-p "Max Mustermann" incidents))
         (should-not (string-match-p "DE89 3704" incidents))))
@@ -2388,8 +2392,9 @@
          (ellama-tools-dlp-output-fail-open nil)
          (ellama-tools-dlp-decision-provider 'fake-decision-provider)
          (ellama-tools-dlp-decision-redactor-provider 'fake-local-redactor)
-         (ellama-tools-dlp-decision-redactor-max-passes 1)
-         (ellama-tools-dlp-decision-threshold 0.5)
+         (ellama-tools-dlp-decision-redactor-max-passes 2)
+         (ellama-tools-dlp-decision-threshold 0.75)
+         (ellama-tools-dlp-decision-verify-threshold 0.25)
          (ellama-tools-dlp-decision-directions '(input output prompt))
          (ellama-tools-dlp-log-targets '(memory))
          (ellama-tools-dlp-policy-overrides nil)
@@ -2400,32 +2405,41 @@
                    :arg-name nil
                    :payload-length 0
                    :truncated nil)))
-    ;; 1. Stage 1 redacts IBAN, Stage 2 flags personal_data, Stage 3 gets hint
-    ;;    and extracts verbatim spans, Stage 4 sees clean text -> redact.
+    ;; 1. Stage 1 redacts IBAN, Stage 2 flags person_names + postal_addresses,
+    ;;    Pass 1 removes name only -> Stage 4 flags postal_addresses at p=0.45
+    ;;    (below Stage-2 0.75 but >= Stage-4 verify-threshold 0.25!) -> Pass 2
+    ;;    removes address -> Stage 4 clean -> redact.
     (ellama-tools-dlp-reset-runtime-state)
     (let ((decide-calls 0)
           (redactor-prompts nil)
           (captured-max-tokens nil)
-          (captured-format nil))
+          (captured-formats nil))
       (cl-letf (((symbol-function 'llm-decide)
                  (lambda (_provider _questions state)
                    (setq decide-calls (1+ decide-calls))
-                   (if (string-match-p "Max Mustermann\\|Hauptstrasse 42" state)
-                       (list (cons 'personal_data (make-llm-decision-bool :confidence 0.96))
-                             (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
-                             (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))
-                     (list (cons 'personal_data (make-llm-decision-bool :confidence 0.03))
-                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
-                           (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))))
+                   (list
+                    (cons 'person_names
+                          (make-llm-decision-bool
+                           :confidence (if (string-match-p "Max Mustermann" state) 0.96 0.03)))
+                    (cons 'postal_addresses
+                          (make-llm-decision-bool
+                           :confidence (if (string-match-p "Hauptstrasse 42" state)
+                                           (if (= decide-calls 1) 0.92 0.45)
+                                         0.02)))
+                    (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
+                    (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
+                    (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
                 ((symbol-function 'llm-make-chat-prompt)
                  (lambda (prompt &rest args)
                    (setq captured-max-tokens (plist-get args :max-tokens))
-                   (setq captured-format (plist-get args :response-format))
+                   (push (plist-get args :response-format) captured-formats)
                    prompt))
                 ((symbol-function 'llm-chat)
                  (lambda (_provider prompt)
                    (push prompt redactor-prompts)
-                   "{\"spans\":[{\"type\":\"personal_data\",\"text\":\"Max Mustermann\"},{\"type\":\"personal_data\",\"text\":\"Hauptstrasse 42\"}]}")))
+                   (if (= (length redactor-prompts) 1)
+                       "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Max Mustermann\"}]}"
+                     "{\"spans\":[{\"type\":\"postal_addresses\",\"text\":\"Hauptstrasse 42\"}]}"))))
         (let* ((res (ellama-tools-dlp--scan-text
                      "Patient Max Mustermann (Hauptstrasse 42) paid via DE89 3704 0044 0532 0130 00."
                      context))
@@ -2434,29 +2448,32 @@
                (incidents (format "%S" (ellama-tools-dlp-recent-incidents))))
           (should (eq (plist-get verdict :action) 'redact))
           (should (eq (plist-get verdict :policy-source) 'decision-sieve-redact))
-          (should (= decide-calls 2))
-          (should (= (length redactor-prompts) 1))
+          (should (= decide-calls 3))
+          (should (= (length redactor-prompts) 2))
           (should (= captured-max-tokens ellama-tools-dlp-decision-redactor-max-tokens))
-          (should (equal (plist-get (plist-get (plist-get (plist-get (plist-get (plist-get captured-format :properties) :spans) :items) :properties) :type) :enum)
-                         ["personal_data"]))
-          (should-not (plist-member captured-format :additionalProperties))
-          (should (string-match-p "personal_data" (car redactor-prompts)))
+          ;; Pass 2 schema enum narrows to only remaining postal_addresses!
+          (should (equal (plist-get (plist-get (plist-get (plist-get (plist-get (plist-get (car captured-formats) :properties) :spans) :items) :properties) :type) :enum)
+                         ["postal_addresses"]))
+          (should-not (plist-member (car captured-formats) :additionalProperties))
           (should (string-match-p "\\[REDACTED:pii-iban\\]" redacted))
-          (should (string-match-p "\\[REDACTED:dlp-sieve-personal_data\\]" redacted))
+          (should (string-match-p "\\[REDACTED:dlp-sieve-person_names\\]" redacted))
+          (should (string-match-p "\\[REDACTED:dlp-sieve-postal_addresses\\]" redacted))
           (should (string-match-p "paid via" redacted))
           (should-not (string-match-p "Max Mustermann\\|Hauptstrasse 42\\|DE89" redacted))
           (should-not (string-match-p "Max Mustermann\\|Hauptstrasse 42\\|DE89" incidents)))))
     ;; 2. Incomplete redaction still fails Stage-4 verification -> fail-closed block.
     (cl-letf (((symbol-function 'llm-decide)
                (lambda (_provider _questions _state)
-                 (list (cons 'personal_data (make-llm-decision-bool :confidence 0.92))
+                 (list (cons 'person_names (make-llm-decision-bool :confidence 0.92))
+                       (cons 'postal_addresses (make-llm-decision-bool :confidence 0.40))
+                       (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
                        (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
                        (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
               ((symbol-function 'llm-make-chat-prompt)
                (lambda (prompt &rest _args) prompt))
               ((symbol-function 'llm-chat)
                (lambda (_provider _prompt)
-                 "{\"spans\":[{\"type\":\"personal_data\",\"text\":\"Max Mustermann\"}]}")))
+                 "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Max Mustermann\"}]}")))
       (let* ((res (ellama-tools-dlp--scan-text
                    "Patient Max Mustermann lives at Hauptstrasse 42."
                    context))
@@ -2467,7 +2484,9 @@
     (let ((redactor-calls 0))
       (cl-letf (((symbol-function 'llm-decide)
                  (lambda (_provider _questions _state)
-                   (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
+                   (list (cons 'person_names (make-llm-decision-bool :confidence 0.02))
+                         (cons 'postal_addresses (make-llm-decision-bool :confidence 0.02))
+                         (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
                          (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.99)))))
                 ((symbol-function 'llm-make-chat-prompt)

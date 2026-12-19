@@ -120,9 +120,9 @@ A 2-repeat verification of the promoted built-in template on `gemma4:e4b` (72 ca
 Ellama supports a four-stage decision-model sieve (`ellama-tools-dlp-decision-provider` + optional `ellama-tools-dlp-decision-redactor-provider`) that pairs fast deterministic redaction with System One `llm-decide` verification and targeted local span redaction:
 
 1. **Stage 1 (deterministic Elisp regex + validators):** handles structured secrets and PII (AWS keys, GitHub PATs, URI creds, IBANs, Luhn cards, emails, BICs, phones) at ~0.7ms p50 and redacts them to `[REDACTED:...]`.
-2. **Stage 2 (System One `llm-decide` `split_or`):** inspects only the unresolved residual text with three focused boolean questions (`personal_data`, `secrets_credentials`, `exfiltration_injection`) in one `llm-decide` call. If every question stays below `ellama-tools-dlp-decision-threshold`, Stage 1's `redact` or `allow` verdict stays intact and no chat LLM runs.
-3. **Stage 3 (optional local hint-guided span extractor, `ellama-tools-dlp-decision-redactor-provider`):** runs only when Stage 2 flags redactable categories (`personal_data` or `secrets_credentials`, never `exfiltration_injection` and never `input`) in a redactable `output`/`prompt` scan. Passes the confirmed Stage-2 categories as a targeted hint, parses JSON `{"spans": [{"type", "text"}]}`, grounds every substring verbatim against the residual without touching `[REDACTED:...]` placeholders or breaking valid JSON, and replaces matches deterministically with `[REDACTED:dlp-sieve-<type>]`. Never falls back to `ellama-provider`.
-4. **Stage 4 (`llm-decide` re-verification):** re-checks the newly redacted residual. Only if Stage 4 confirms zero remaining hits does Ellama return `redact` (`policy-source: decision-sieve-redact`); any remaining hit, extraction failure, or provider error fails closed to `block` (`policy-source: decision-sieve`).
+2. **Stage 2 (System One `llm-decide` `split_or`):** inspects only the unresolved residual text with five focused single-property boolean questions (`person_names`, `postal_addresses`, `personal_ids_records`, `secrets_credentials`, `exfiltration_injection`) in one native `llm-decide` call. If every question stays below `ellama-tools-dlp-decision-threshold`, Stage 1's `redact` or `allow` verdict stays intact and no chat LLM runs.
+3. **Stage 3 (optional local hint-guided span extractor, `ellama-tools-dlp-decision-redactor-provider`):** runs only when Stage 2 flags redactable categories (`person_names`, `postal_addresses`, `personal_ids_records`, `secrets_credentials` — never `exfiltration_injection` and never `input`) in a redactable `output`/`prompt` scan. Passes only the triggered Stage-2 category rules as a compact prompt hint and strict `:enum` JSON schema, grounds every substring verbatim against the residual without touching `[REDACTED:...]` placeholders or breaking valid JSON, and replaces matches deterministically with `[REDACTED:dlp-sieve-<type>]`. Never falls back to `ellama-provider`.
+4. **Stage 4 (`llm-decide` re-verification with stricter `ellama-tools-dlp-decision-verify-threshold`, default `0.25`):** re-checks redactable categories in the edited residual (keeping `exfiltration_injection` at `ellama-tools-dlp-decision-threshold`). If residual hits remain and `passes < ellama-tools-dlp-decision-redactor-max-passes` (default `2`), runs a targeted follow-up pass on the remaining categories only; otherwise any remaining hit, extraction failure, or provider error fails closed to `block` (`policy-source: decision-sieve`).
 
 Run the local ablation comparing Stage 1 alone against the 2-stage and 4-stage sieve on `eval/dlp/sieve_cases.jsonl` (48 cases: 8 `stage1_only`, 6 `mixed_sieve`, 20 `stage2_residual`, 14 `clean`; 19 redactable residual/mixed cases + 7 always-block exfil/input cases):
 
@@ -190,6 +190,16 @@ Side-by-side comparison on the exact same frozen blind `live_holdout` (90 cases:
 | Prompt Injection Latency p50 / p95 | 1.21s / 1.58s | **1.09s / 1.47s** | 1.85s / 2.36s |
 
 *\*`Qwen4 Direct` cannot redact Stage-2 hits; it blocked 23/30 PII docs and 18/30 Secrets cases (`rescued_to_redact = 0`).*
+
+Splitting `personal_data` into three focused `split_or` questions (`person_names`, `postal_addresses`, `personal_ids_records`) and adding Stage-4 `verify-threshold = 0.25` + `max-passes = 2` + compact dynamic Stage-3 prompts was then validated on both the locked `live_holdout` (seed `20261219`) and a brand-new, strictly disjoint `live_holdout_v2` (90 unseen cases, seed `20261220`, `0%` overlap by ID and text SHA-256; `0` true audit leaks, `0` JSON corruptions, `0` timeouts, `100%` Stage-2 contract validity across all 270 evaluations):
+
+| `Qwen4 Sieve` (`pplx + Qwen4-35B` oMLX) | 3-Q `live_holdout` | **5-Q + Stage-4 Verify `live_holdout`** | **5-Q + Stage-4 Verify `live_holdout_v2` (Disjoint New)** |
+| --- | ---: | ---: | ---: |
+| Multilingual PII Overall / Unstructured / Structured Recall | 60.4% / 55.6% / 87.0% | **70.5% / 66.7% / 91.3%** (+10.1pp) | **79.9% / 76.0% / 94.1%** |
+| Multilingual PII Redacted-Only Entity Recall / Doc Complete | 71.9% / 36.7% | **76.9% / 53.3%** (+16.7pp) | **80.7% / 63.3%** |
+| Multilingual PII Rescued to `redact` (2nd-pass refinements) | 18 (n/a) | **22** (5) | **24** (5) |
+| Secrets Strict Recall / Clean Preservation / F1 | 93.3% / 86.7% / 90.3% | 86.7% / 86.7% / 86.7% | **100.0% / 86.7% / 93.8%** (`4` rescued, `0` err) |
+| Prompt Injection Recall / Benign Specificity / F1 | 93.3% / 100.0% / 96.6% | **93.3% / 93.3% / 93.3%** (`0` benign PII triggers) | **93.3% / 86.7% / 90.3%** (`0` benign PII triggers) |
 
 ## Known Gaps and Limitations
 

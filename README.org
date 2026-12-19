@@ -1181,27 +1181,35 @@ Key settings:
   (~always-unless-blocked~).
 - ~ellama-tools-dlp-decision-provider~: Optional ~llm-decide~ provider (for
   example via ~llm-typesafe~) for the Stage-2 DLP decision-model sieve.  When
-  set, Ellama carries forward Stage-1 deterministic redactions and asks focused
-  ~split_or~ boolean questions on the residual text, escalating to ~block~ only
-  when unredacted personal data, secrets, or exfiltration instructions remain.
+  set, Ellama carries forward Stage-1 deterministic redactions and asks five
+  focused ~split_or~ boolean questions (~person_names~, ~postal_addresses~,
+  ~personal_ids_records~, ~secrets_credentials~, ~exfiltration_injection~) on
+  the residual text, escalating only when unredacted PII, secrets, or
+  exfiltration instructions remain.
 - ~ellama-tools-dlp-decision-threshold~: Minimum probability (default ~0.5~,
   inclusive) at which a Stage-2 DLP sieve question triggers a finding.
+- ~ellama-tools-dlp-decision-verify-threshold~: Stricter minimum probability
+  (default ~0.25~, inclusive) applied only during Stage-4 re-verification to
+  redactable data categories after Stage 3 edits the payload, adding zero false
+  positives and zero latency on clean payloads.
 - ~ellama-tools-dlp-decision-directions~: Scan directions eligible for the
   Stage-2 DLP decision-model sieve (default ~(input output prompt)~).
 - ~ellama-tools-dlp-decision-max-scan-size~: Maximum residual payload size in
   bytes sent to ~ellama-tools-dlp-decision-provider~ (default ~32768~).
 - ~ellama-tools-dlp-decision-redactor-provider~: Optional trusted local chat LLM
   provider for Stage-3 hint-guided sieve redaction.  When set and Stage 2 flags
-  residual ~personal_data~ or ~secrets_credentials~ in a redactable ~output~ or
-  ~prompt~ scan, Ellama extracts exact verbatim spans using the Stage-2 category
-  hint, replaces grounded matches deterministically, and re-verifies with Stage
-  2 before returning ~redact~ (never falls back to ~ellama-provider~).
+  residual ~person_names~, ~postal_addresses~, ~personal_ids_records~, or
+  ~secrets_credentials~ in a redactable ~output~ or ~prompt~ scan, Ellama
+  extracts exact verbatim spans using the Stage-2 category hint and strict
+  ~:enum~ JSON schema, replaces grounded matches deterministically, and
+  re-verifies with Stage 4 before returning ~redact~ (never falls back to
+  ~ellama-provider~).
 - ~ellama-tools-dlp-decision-redactor-max-passes~: Maximum Stage-3 hint-guided
-  redaction and Stage-4 verification passes per scan (default ~1~; ~0~ disables
+  redaction and Stage-4 verification passes per scan (default ~2~; ~0~ disables
   Stage-3 redaction and escalates directly to ~block~).
 - ~ellama-tools-dlp-decision-redactor-max-tokens~: Maximum completion tokens
-  requested from ~ellama-tools-dlp-decision-redactor-provider~ (default ~512~),
-  preventing greedy JSON-schema repetition loops in small local models.
+  requested from ~ellama-tools-dlp-decision-redactor-provider~ (default ~1024~),
+  preventing greedy JSON-schema repetition loops while fitting dense tables.
 - ~ellama-tools-dlp-max-scan-size~: Maximum bytes scanned per input/output
   payload (default 5 MiB; larger payloads are truncated for scanning).
 - ~ellama-tools-dlp-input-default-action~: Default action for input findings in

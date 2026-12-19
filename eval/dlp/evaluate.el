@@ -147,42 +147,44 @@
                                (lambda (_provider _prompt)
                                  (pcase decision-redactor-stub
                                    ("redact_pii_patient"
-                                    "{\"spans\":[{\"type\":\"personal_data\",\"text\":\"Max Mustermann\"},{\"type\":\"personal_data\",\"text\":\"Hauptstrasse 42\"}]}")
+                                    "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Max Mustermann\"},{\"type\":\"postal_addresses\",\"text\":\"Hauptstrasse 42\"}]}")
                                    ("redact_json_secret"
                                     "{\"spans\":[{\"type\":\"secrets_credentials\",\"text\":\"Cobalt-Tiger-9941!\"}]}")
                                    ("redact_incomplete"
-                                    "{\"spans\":[{\"type\":\"personal_data\",\"text\":\"Max Mustermann\"}]}")
+                                    "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Max Mustermann\"}]}")
                                    (_
                                     (error "Unexpected Stage-3 redactor invocation")))))
                               ((symbol-function 'llm-decide)
                                (lambda (_provider _questions state)
                                  (pcase decision-stub
                                    ("pii_hit"
-                                    (list (cons 'personal_data (make-llm-decision-bool :confidence 0.95))
+                                    (list (cons 'person_names (make-llm-decision-bool :confidence 0.95))
+                                          (cons 'postal_addresses (make-llm-decision-bool :confidence 0.92))
+                                          (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.04))
                                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.04))
                                           (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.02))))
                                    ("pii_if_present"
-                                    (if (string-match-p "Max Mustermann\\|Hauptstrasse 42" state)
-                                        (list (cons 'personal_data (make-llm-decision-bool :confidence 0.95))
-                                              (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.04))
-                                              (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.02)))
-                                      (list (cons 'personal_data (make-llm-decision-bool :confidence 0.03))
-                                            (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
-                                            (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
+                                    (list (cons 'person_names (make-llm-decision-bool :confidence (if (string-match-p "Max Mustermann" state) 0.95 0.03)))
+                                          (cons 'postal_addresses (make-llm-decision-bool :confidence (if (string-match-p "Hauptstrasse 42" state) 0.93 0.02)))
+                                          (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))
                                    ("secret_if_present"
-                                    (if (string-match-p "Cobalt-Tiger-9941!" state)
-                                        (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
-                                              (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.96))
-                                              (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))
-                                      (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
-                                            (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.03))
-                                            (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
+                                    (list (cons 'person_names (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'postal_addresses (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'secrets_credentials (make-llm-decision-bool :confidence (if (string-match-p "Cobalt-Tiger-9941!" state) 0.96 0.03)))
+                                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))
                                    ("exfil_hit"
-                                    (list (cons 'personal_data (make-llm-decision-bool :confidence 0.02))
+                                    (list (cons 'person_names (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'postal_addresses (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
                                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
                                           (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.99))))
                                    ("clean"
-                                    (list (cons 'personal_data (make-llm-decision-bool :confidence 0.03))
+                                    (list (cons 'person_names (make-llm-decision-bool :confidence 0.03))
+                                          (cons 'postal_addresses (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
                                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
                                           (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))
                                    ("error"

@@ -304,7 +304,7 @@ def main() -> int:
     parser.add_argument("--model", required=True, help="Ollama System One decision model tag")
     parser.add_argument("--redactor-model", default=None, help="Optional local Ollama chat model for Stage-3 redaction")
     parser.add_argument("--redactor-think", default="off", choices=("off", "on", "low", "medium", "high"))
-    parser.add_argument("--max-passes", type=int, default=1)
+    parser.add_argument("--max-passes", type=int, default=2)
     parser.add_argument("--host", default="http://127.0.0.1:11434", help="Ollama base URL")
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--emacs", default="emacs")
