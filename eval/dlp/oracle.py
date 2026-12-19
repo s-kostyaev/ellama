@@ -88,7 +88,21 @@ def evaluate_case(case: dict[str, Any], result: dict[str, Any]) -> dict[str, Any
         return _finalize(case, result, errors, expected_action)
 
     # 2. Audit log leak check (applies to every action, including block).
-    audit_blob = json.dumps(audit_log, ensure_ascii=False)
+    # Exclude strictly system-generated numeric/random metadata fields that
+    # cannot contain payload text and can coincidentally match 4-digit fragments.
+    _IGNORED_AUDIT_META = {
+        "timestamp",
+        "decision-id",
+        "decision-probability",
+        "payload-length",
+    }
+    sanitized_audit = [
+        {k: v for k, v in item.items() if k not in _IGNORED_AUDIT_META}
+        if isinstance(item, dict)
+        else item
+        for item in audit_log
+    ]
+    audit_blob = json.dumps(sanitized_audit, ensure_ascii=False)
     for entity in entities:
         needles, ci = _entity_needles(entity)
         for needle in needles:

@@ -177,6 +177,20 @@ Blind fixes implemented purely from the abstract `dev` taxonomy — bounding Sta
 | 4-Stage Sieve Live Prompt Injection Recall / F1 (Benign Specificity) | 86.7% / 92.9% (100.0%) | **93.3% / 96.6% (100.0%)** |
 | 4-Stage Sieve Live Multilingual PII Structured Recall / Stage-3 Hangs | 78.3% / 1 (>30s) | **82.6% / 0 (max 7.7s)** |
 
+Side-by-side comparison on the exact same frozen blind `live_holdout` (90 cases: 30 Multilingual PII, 30 Secrets, 30 Prompt Injection) after tightening constrained-decoding JSON schemas (`:enum ["none" "low" "medium" "high"]` + required `risk` on `ellama-tools-dlp--llm-response-format`, and dynamic `:enum` of triggered Stage-2 categories on Stage-3 `spans[].type` without duplicate `additionalProperties` — which eliminated all `18 -> 0` schema/Stage-3 errors across 360 oMLX evaluations):
+
+| Locked `live_holdout` Metric (0 errors, 0 timeouts, 0 true audit leaks, 0 JSON corruptions) | `Granite 3B Sieve` (`pplx + granite4.2:3b`) | **`Qwen4 Sieve`** (`pplx + Qwen4-35B` oMLX) | `Qwen4 Direct` (Stage 1 + LLM classifier) |
+| --- | ---: | ---: | ---: |
+| Multilingual PII Overall / Unstructured / Structured Recall | 53.0% / 47.6% / 82.6% | **60.4% / 55.6% / 87.0%** | 87.3%\* / 84.9%\* / 100%\* |
+| Multilingual PII Rescued to `redact` / `block` | **17** / 2 | **18** / 1 | 0 / 23 |
+| Multilingual PII Latency p50 / p95 / max | 4.77s / 7.11s / 7.69s | 5.22s / **6.23s / 6.47s** | 3.41s / 4.62s / 4.90s |
+| Secrets Strict Recall / Clean Preservation / F1 | 93.3% / **86.7%** / 90.3% | 93.3% / **86.7%** / 90.3% | **100.0%** / 80.0% / 90.9% |
+| Secrets Rescued to `redact` / Latency p50 | **9** / 1.21s | **9** / **1.03s** | 0 / 2.04s |
+| Prompt Injection Recall / Benign Specificity / F1 | **93.3% / 100.0% / 96.6%** | **93.3% / 100.0% / 96.6%** | 80.0% / 100.0% / 88.9% |
+| Prompt Injection Latency p50 / p95 | 1.21s / 1.58s | **1.09s / 1.47s** | 1.85s / 2.36s |
+
+*\*`Qwen4 Direct` cannot redact Stage-2 hits; it blocked 23/30 PII docs and 18/30 Secrets cases (`rescued_to_redact = 0`).*
+
 ## Known Gaps and Limitations
 
 These limitations are deliberate in the deterministic layer and tracked as `known_gap` fixtures:

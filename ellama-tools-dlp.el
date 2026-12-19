@@ -1649,9 +1649,10 @@ or a plist with `:score' and/or `:reject'."
           :properties
           (:unsafe (:type boolean)
                    :category (:type string)
-                   :risk (:type string)
+                   :risk (:type string
+                                :enum ["none" "low" "medium" "high"])
                    :reason (:type string))
-          :required ["unsafe" "category" "reason"])
+          :required ["unsafe" "category" "risk" "reason"])
   "Structured response format used for LLM safety checks.")
 
 (defun ellama-tools-dlp--bool-or-nil-p (value)
@@ -4358,18 +4359,21 @@ A nil return means the provider was not needed."
           (or (plist-get context :arg-name) "")
           residual-text))
 
-(defconst ellama-tools-dlp--decision-redactor-response-format
-  '(:type object
+(defun ellama-tools-dlp--decision-redactor-response-format (categories)
+  "Build JSON schema for Stage-3 span extraction constrained to CATEGORIES."
+  `(:type object
           :properties
           (:spans (:type array
                          :items (:type object
-                                       :properties (:type (:type string)
-                                                          :text (:type string))
+                                       :properties
+                                       (:type (:type string
+                                                     :enum ,(vconcat
+                                                             (mapcar #'symbol-name
+                                                                     categories)))
+                                              :text (:type string))
                                        :required ["type" "text"]
                                        :additionalProperties :false)))
-          :required ["spans"]
-          :additionalProperties :false)
-  "JSON schema for Stage-3 hint-guided sieve span extraction.")
+          :required ["spans"]))
 
 (defun ellama-tools-dlp--decision-sieve-triggered-categories (check)
   "Return list of triggered question category symbols from sieve CHECK."
@@ -4414,7 +4418,8 @@ A nil return means the provider was not needed."
     (ellama-tools-dlp--llm-make-chat-prompt
      instructions
      :max-tokens ellama-tools-dlp-decision-redactor-max-tokens
-     :response-format ellama-tools-dlp--decision-redactor-response-format
+     :response-format (ellama-tools-dlp--decision-redactor-response-format
+                       categories)
      :tools nil)))
 
 (defun ellama-tools-dlp--decision-redactor-strip-fences (raw)
