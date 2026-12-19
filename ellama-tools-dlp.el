@@ -489,7 +489,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
       (error nil))))
 
 (defun ellama-tools-dlp--uri-creds-valid-p (match-text _text _start _end)
-  "Return non-nil when MATCH-TEXT contains embedded URI credentials."
+  "Return non-nil when MATCH-TEXT has embedded URI credentials."
   (when (string-match "://\\([^:@]+\\):\\([^@]+\\)@\\'" match-text)
     (let ((password (match-string 2 match-text)))
       (and (>= (length password) 4)
@@ -4506,7 +4506,7 @@ Return a list of (TYPE . TEXT) pairs, or signal an error on invalid JSON."
            ranges))
 
 (defun ellama-tools-dlp--decision-redactor-json-valid-p (text)
-  "Return non-nil when TEXT parses cleanly as a JSON object or array."
+  "Return non-nil when TEXT is a valid JSON object or array."
   (let ((trimmed (ellama-tools-dlp--trim-string text)))
     (and (> (length trimmed) 1)
          (memq (aref trimmed 0) '(?{ ?\[))
@@ -5121,17 +5121,18 @@ Return TEXT (possibly redacted) or signal `user-error' when blocked."
 Turns on enforcement mode, file-secret and PII detection, outbound prompt
 scanning, fail-closed handling, and redaction defaults."
   (interactive)
-  (setopt ellama-tools-dlp-enabled t
-          ellama-tools-dlp-mode 'enforce
-          ellama-tools-dlp-scan-env-exact-secrets t
-          ellama-tools-dlp-scan-file-secrets t
-          ellama-tools-dlp-scan-pii t
-          ellama-tools-dlp-scan-prompts t
-          ellama-tools-dlp-output-default-action 'redact
-          ellama-tools-dlp-prompt-default-action 'redact
-          ellama-tools-dlp-input-fail-open nil
-          ellama-tools-dlp-output-fail-open nil
-          ellama-tools-dlp-prompt-fail-open nil))
+  (dolist (entry '((ellama-tools-dlp-enabled . t)
+                   (ellama-tools-dlp-mode . enforce)
+                   (ellama-tools-dlp-scan-env-exact-secrets . t)
+                   (ellama-tools-dlp-scan-file-secrets . t)
+                   (ellama-tools-dlp-scan-pii . t)
+                   (ellama-tools-dlp-scan-prompts . t)
+                   (ellama-tools-dlp-output-default-action . redact)
+                   (ellama-tools-dlp-prompt-default-action . redact)
+                   (ellama-tools-dlp-input-fail-open . nil)
+                   (ellama-tools-dlp-output-fail-open . nil)
+                   (ellama-tools-dlp-prompt-fail-open . nil)))
+    (customize-set-variable (car entry) (cdr entry))))
 
 (provide 'ellama-tools-dlp)
 ;;; ellama-tools-dlp.el ends here

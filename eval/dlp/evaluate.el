@@ -94,7 +94,7 @@
           (let ((raw (gethash "decision_redactor_stub" case)))
             (and (stringp raw) raw)))
          (env-map (gethash "env" case))
-         (process-environment (copy-sequence process-environment))
+         (process-environment nil)
          (ellama-tools-dlp-enabled t)
          (ellama-tools-dlp-mode 'enforce)
          (ellama-tools-dlp-scan-env-exact-secrets t)
