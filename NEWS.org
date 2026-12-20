@@ -1,3 +1,32 @@
+* Version 1.38.0
+- Support resolver functions in ~ellama-naming-provider~,
+  ~ellama-tools-irreversible-decision-provider~,
+  ~ellama-tools-dlp-decision-provider~,
+  ~ellama-tools-dlp-decision-redactor-provider~, and
+  ~ellama-tools-dlp-llm-provider~. A 1-argument function receives the active
+  session provider (or ~ellama-provider~), and a 0-argument function runs
+  without arguments. Returning ~nil~ skips the optional stage cleanly; errors in
+  DLP resolvers still fail closed. ~ellama-transient~ now resolves
+  function-valued providers when loading or updating provider settings.
+- Add ~ellama-provider-without-reasoning~ and
+  ~ellama-tools-structured-decision-provider-for~ so session naming and safety
+  checks follow whichever model is active without unloading and reloading local
+  models in memory. For local and LAN OpenAI-compatible servers (such as oMLX,
+  vLLM, and llama.cpp), ~ellama-provider-without-reasoning~ returns a copy with
+  ~chat_template_kwargs.enable_thinking~ set to ~:false~ without mutating the
+  original provider. ~ellama-get-name~ also passes ~:reasoning none~ when the
+  provider supports it safely.
+- Generalize ~ellama-tools-structured-decision-provider~ in
+  ~ellama-tools-structured-decision.el~ to work with any
+  ~llm-standard-chat-provider~ (including Ollama, Claude, DeepSeek, Vertex,
+  Gemini, and OpenAI in addition to OpenAI-compatible endpoints) using strict
+  JSON schemas, completion-status checks, and tool-call rejection.
+  ~ellama-tools-structured-decision-provider-for~ uses native ~llm-decide~
+  directly when a provider advertises the ~decision~ capability and wraps other
+  chat providers automatically.
+- Simplify the default ~ellama-get-name-template~ by removing the redundant
+  example block and trailing ~Topic:~ line.
+
 * Version 1.37.0
 - Add built-in file and embedded secret detection
   (~ellama-tools-dlp-scan-file-secrets~, enabled by default) and opt-in

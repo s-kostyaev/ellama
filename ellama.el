@@ -6,7 +6,7 @@
 ;; URL: http://github.com/s-kostyaev/ellama
 ;; Keywords: help local tools
 ;; Package-Requires: ((emacs "28.1") (llm "0.33.0") (plz "0.8") (transient "0.7") (compat "29.1") (yaml "1.2.3"))
-;; Version: 1.37.0
+;; Version: 1.38.0
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Created: 8th Oct 2023
 
@@ -529,14 +529,9 @@ Improved the feature abd by adding a new module xyz.
   :type 'string)
 
 (defcustom ellama-get-name-template "I will provide you with a user query, and you should return only a short topic describing the conversation's subject. NEVER respond to the query itself. The topic must be short and concise. Do not add extra words like \"the topic is\"; respond with the topic alone. NEVER answer with an empty line or space only.
-<EXAMPLE>
-Query: Why is the sky blue?
-Topic: Blue sky
-</EXAMPLE>
 <QUERY>
 %s
 </QUERY>
-Topic:
 "
   "Prompt template for `ellama-get-name'."
   :type 'string)
@@ -1218,8 +1213,15 @@ This filter contains only subset of markdown syntax to be good enough."
            (define-key global-map (kbd ellama-keymap-prefix) nil))))
 
 (defcustom ellama-naming-provider nil
-  "LLM provider for generating names."
-  :type '(sexp :validate llm-standard-provider-p))
+  "LLM provider for generating names.
+Can be an `llm' provider or a function returning a provider or nil.
+When a function accepts an argument, it receives the session provider
+\(or `ellama-provider').  When nil or when the function returns nil,
+fall back to the session provider, `ellama-provider', or the first
+available Ollama chat model."
+  :type '(choice (const :tag "Default" nil)
+                 (function :tag "Provider resolver function")
+                 (sexp :validate llm-standard-provider-p)))
 
 (defcustom ellama-always-show-chain-steps nil
   "Always show ellama chain buffers."
@@ -2602,21 +2604,52 @@ If ACTIVATE is non-nil, set global active session selection."
             (format "(%s)" (llm-name provider))))
      " ")))
 
-(defun ellama-get-name (prompt)
-  "Generate session name by LLM based on PROMPT."
-  (let ((provider (or ellama-naming-provider
-                      ellama-provider
-                      (ellama-get-first-ollama-chat-model)))
-        (safe-prompt (if (and (bound-and-true-p ellama-tools-dlp-scan-prompts)
-                              (fboundp 'ellama-tools-dlp-scan-prompt))
-                         (ellama-tools-dlp-scan-prompt prompt "session-naming")
-                       prompt)))
+;;;###autoload
+(defun ellama-provider-without-reasoning (&optional provider)
+  "Return a copy of PROVIDER configured without reasoning when supported.
+When PROVIDER is nil, use `ellama-provider'.  Suitable as a value for
+`ellama-naming-provider' so session naming follows the active provider
+without model swapping or reasoning overhead."
+  (ellama-tools-dlp--provider-without-reasoning provider))
+
+(defun ellama--resolve-provider-value (provider &optional base-provider)
+  "Resolve PROVIDER, calling it when it is a function.
+When PROVIDER is a function, call it with BASE-PROVIDER if it accepts an
+argument, or with no arguments otherwise."
+  (if (functionp provider)
+      (let ((max-args (cdr (func-arity provider))))
+        (if (and (integerp max-args) (= max-args 0))
+            (funcall provider)
+          (funcall provider base-provider)))
+    provider))
+
+(defun ellama--resolve-naming-provider (&optional session-provider)
+  "Return provider for generating session names.
+SESSION-PROVIDER is the provider of the session being named."
+  (let ((base-provider (or session-provider ellama-provider)))
+    (or (ellama--resolve-provider-value ellama-naming-provider base-provider)
+        base-provider
+        (ellama-get-first-ollama-chat-model))))
+
+(defun ellama-get-name (prompt &optional provider)
+  "Generate session name by LLM based on PROMPT.
+When PROVIDER is non-nil, pass it as the session provider when resolving
+`ellama-naming-provider'."
+  (let* ((provider (ellama--resolve-naming-provider provider))
+         (safe-prompt (if (and (bound-and-true-p ellama-tools-dlp-scan-prompts)
+                               (fboundp 'ellama-tools-dlp-scan-prompt))
+                          (ellama-tools-dlp-scan-prompt prompt "session-naming")
+                        prompt))
+         (text (format ellama-get-name-template safe-prompt))
+         (chat-prompt (if (ellama-tools-dlp--provider-supports-no-reasoning-p
+                           provider)
+                          (llm-make-chat-prompt text :reasoning 'none)
+                        (llm-make-simple-chat-prompt text))))
     (string-trim-right
      (string-trim
       (seq-first
        (split-string
-        (llm-chat provider (llm-make-simple-chat-prompt
-                            (format ellama-get-name-template safe-prompt)))
+        (llm-chat provider chat-prompt)
         "\n")))
      "\\.")))
 
@@ -2630,7 +2663,7 @@ If ACTIVATE is non-nil, set global active session selection."
 (defun ellama-generate-name-by-llm (provider _action prompt)
   "Generate name for ellama ACTION by PROVIDER and PROMPT by LLM."
   (format "%s (%s)"
-          (ellama-get-name prompt)
+          (ellama-get-name prompt provider)
           (llm-name provider)))
 
 (defun ellama-generate-name-by-reasoning-llm (provider _action prompt)
@@ -2641,9 +2674,7 @@ If ACTIVATE is non-nil, set global active session selection."
                        prompt)))
     (format "%s (%s)"
             (ellama-remove-reasoning
-             (llm-chat (or ellama-naming-provider
-                           ellama-provider
-                           (ellama-get-first-ollama-chat-model))
+             (llm-chat (ellama--resolve-naming-provider provider)
                        (llm-make-simple-chat-prompt
                         (format ellama-get-name-template safe-prompt))))
             (llm-name provider))))

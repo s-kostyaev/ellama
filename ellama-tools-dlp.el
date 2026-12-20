@@ -28,9 +28,14 @@
 (require 'cl-lib)
 (require 'json)
 (require 'llm)
+(require 'llm-provider-utils nil t)
 (require 'project nil t)
+(require 'subr-x)
+(require 'url-parse)
 
 (declare-function ellama-get-first-ollama-chat-model "ellama" ())
+(declare-function ellama-session-provider "ellama" (session))
+(declare-function ellama-tools--active-session "ellama-tools" ())
 (declare-function llm-capabilities "llm" (provider))
 (declare-function llm-chat "llm" (provider prompt &optional multi-output))
 (declare-function llm-decide "llm" (provider questions state))
@@ -38,6 +43,23 @@
 (declare-function llm-decision-bool-p "llm" (object))
 (declare-function llm-decision-bool-confidence "llm" (object))
 (declare-function llm-make-chat-prompt "llm" (prompt &rest args))
+(declare-function llm-standard-chat-provider-p "ext:llm-provider-utils" (object))
+(declare-function llm-standard-chat-provider-default-chat-non-standard-params
+                  "ext:llm-provider-utils" (provider))
+(declare-function (setf llm-standard-chat-provider-default-chat-non-standard-params)
+                  "ext:llm-provider-utils" (value provider))
+(declare-function llm-gemini-chat-model "ext:llm-gemini" (provider))
+(declare-function llm-gemini-p "ext:llm-gemini" (object))
+(declare-function llm-google-p "ext:llm-vertex" (object))
+(declare-function llm-model-capabilities "ext:llm-models" (model))
+(declare-function llm-model-symbol "ext:llm-models" (model))
+(declare-function llm-models-match "ext:llm-models" (name))
+(declare-function llm-ollama-chat-model "ext:llm-ollama" (provider))
+(declare-function llm-ollama-p "ext:llm-ollama" (object))
+(declare-function llm-openai-compatible-p "ext:llm-openai" (object))
+(declare-function llm-openai-compatible-url "ext:llm-openai" (provider))
+(declare-function llm-vertex-chat-model "ext:llm-vertex" (provider))
+(declare-function llm-vertex-p "ext:llm-vertex" (object))
 
 (defvar ellama-extraction-provider)
 (defvar ellama-provider)
@@ -1220,9 +1242,11 @@ to `warn-strong' in monitor mode."
 
 (defcustom ellama-tools-irreversible-decision-provider nil
   "Optional decision provider for irreversible tool input checks.
-Use nil to keep the local checks only.  Use llm 0.33.0 or later
-with a provider that supports `llm-decide'.  For a chat model with JSON
-Schema output, use `make-ellama-tools-structured-decision-provider'.
+Use nil to keep the local checks only.  Can be an `llm' provider that
+supports `llm-decide' (llm 0.33.0 or later) or a function returning a
+provider or nil; when the function accepts an argument, it receives the
+active session provider (or `ellama-provider').  For a chat model with
+JSON Schema output, use `make-ellama-tools-structured-decision-provider'.
 The request contains tool metadata and argument names and values.
 It omits chat history and tool definitions.
 A positive verdict or failed request uses the irreversible policy.
@@ -1360,7 +1384,10 @@ allowlist while `ellama-tools-dlp-mode' stays in `monitor'."
 
 (defcustom ellama-tools-dlp-llm-provider nil
   "Provider used for isolated LLM safety checks.
-When nil, fall back to extraction provider, then default provider, then the
+Can be an `llm' provider or a function returning a provider or nil; when
+the function accepts an argument, it receives the active session
+provider (or `ellama-provider').  When nil or when the function returns
+nil, fall back to extraction provider, then default provider, then the
 first available Ollama chat model."
   :type 'sexp
   :group 'ellama-tools-dlp)
@@ -1374,10 +1401,13 @@ first available Ollama chat model."
 
 (defcustom ellama-tools-dlp-decision-provider nil
   "Optional System One (`llm-decide') provider for the DLP sieve stage.
-When non-nil, payloads that survive deterministic rules (including the
-already-redacted residual text after Stage 1 redaction) are checked with a
-single multi-question `llm-decide' call for residual personal data,
-credentials, and exfiltration instructions."
+Can be an `llm' decision provider or a function returning a provider or
+nil; when the function accepts an argument, it receives the active session
+provider (or `ellama-provider').  When non-nil, payloads that survive
+deterministic rules (including the already-redacted residual text after
+Stage 1 redaction) are checked with a single multi-question `llm-decide'
+call for residual personal data, credentials, and exfiltration
+instructions."
   :type 'sexp
   :group 'ellama-tools-dlp)
 
@@ -1408,15 +1438,17 @@ positives and zero latency on clean payloads."
 
 (defcustom ellama-tools-dlp-decision-redactor-provider nil
   "Optional local chat LLM provider for Stage-3 hint-guided sieve redaction.
-When non-nil and Stage 2 (`ellama-tools-dlp-decision-provider') detects
-residual personal names, postal addresses, personal IDs/records, or
-credentials in a redactable direction (`output' or `prompt'), Ellama asks
-this provider to extract exact verbatim substrings to redact, replaces
-grounded matches deterministically, and re-verifies the residual with
-Stage 2 before allowing the redacted payload.  Never falls back to
-`ellama-provider'; configure only a trusted local model.  Exfiltration and
-prompt-injection hits, `input' direction, or any failure still fail closed
-to `block'."
+Can be an `llm' chat provider or a function returning a provider or nil;
+when the function accepts an argument, it receives the active session
+provider (or `ellama-provider').  When non-nil and Stage 2
+\(`ellama-tools-dlp-decision-provider') detects residual personal names,
+postal addresses, personal IDs/records, or credentials in a redactable
+direction (`output' or `prompt'), Ellama asks this provider to extract
+exact verbatim substrings to redact, replaces grounded matches
+deterministically, and re-verifies the residual with Stage 2 before
+allowing the redacted payload.  Never falls back to `ellama-provider';
+configure only a trusted local model.  Exfiltration and prompt-injection
+hits, `input' direction, or any failure still fail closed to `block'."
   :type 'sexp
   :group 'ellama-tools-dlp)
 
@@ -1785,9 +1817,127 @@ RECOVERABLE-INPUT marks a built-in tool with a recoverable operation."
   (and (fboundp 'llm-chat)
        (fboundp 'llm-make-chat-prompt)))
 
+(defun ellama-tools-dlp--local-host-p (host)
+  "Return non-nil when HOST refers to a local or private-network address."
+  (when (stringp host)
+    (let ((normalized (downcase (string-trim host "\\[" "\\]"))))
+      (and (> (length normalized) 0)
+           (or (member normalized '("localhost" "::1" "0.0.0.0"))
+               (string-prefix-p "127." normalized)
+               (string-prefix-p "10." normalized)
+               (string-prefix-p "192.168." normalized)
+               (string-match-p
+                "\\`172\\.\\(?:1[6-9]\\|2[0-9]\\|3[0-1]\\)\\." normalized)
+               (string-match-p
+                "\\`f\\(?:[cd][0-9a-f][0-9a-f]\\|e[89ab][0-9a-f]\\):"
+                normalized)
+               (string-suffix-p ".local" normalized)
+               (string-suffix-p ".localhost" normalized)
+               (not (string-match-p "\\." normalized)))))))
+
+(defun ellama-tools-dlp--local-openai-compatible-p (provider)
+  "Return non-nil when PROVIDER is a local OpenAI-compatible chat provider."
+  (when (and provider
+             (fboundp 'llm-openai-compatible-p)
+             (llm-openai-compatible-p provider))
+    (let ((type (type-of provider)))
+      (cond
+       ((eq type 'llm-openai-compatible)
+        (when-let* ((url (and (fboundp 'llm-openai-compatible-url)
+                              (llm-openai-compatible-url provider)))
+                    ((stringp url))
+                    (host (url-host (url-generic-parse-url url))))
+          (ellama-tools-dlp--local-host-p host)))
+       ((memq type '(llm-llamacpp llm-gpt4all))
+        (let ((host (or (when-let* ((offset
+                                     (condition-case nil
+                                         (cl-struct-slot-offset type 'host)
+                                       (error nil))))
+                          (aref provider offset))
+                        "localhost")))
+          (ellama-tools-dlp--local-host-p host)))))))
+
+(defun ellama-tools-dlp--provider-supports-no-reasoning-p (provider)
+  "Return non-nil when PROVIDER safely accepts `:reasoning none'."
+  (when provider
+    (cond
+     ;; `llm-ollama' errors in llm 0.34.x when `:reasoning' is set for a
+     ;; model unknown to `llm-models-match', and does not list `reasoning'
+     ;; in `llm-capabilities'.
+     ((and (fboundp 'llm-ollama-p) (llm-ollama-p provider))
+      (when-let* ((chat-model (and (fboundp 'llm-ollama-chat-model)
+                                   (llm-ollama-chat-model provider)))
+                  (model (and (fboundp 'llm-models-match)
+                              (llm-models-match chat-model))))
+        (and (fboundp 'llm-model-capabilities)
+             (memq 'reasoning (llm-model-capabilities model)))))
+     ;; `llm-vertex' / `llm-gemini' warns for models that cannot disable
+     ;; reasoning (`gemini-2.5-pro', `gemini-3-pro').
+     ((and (fboundp 'llm-google-p) (llm-google-p provider))
+      (when (and (fboundp 'llm-capabilities)
+                 (memq 'reasoning (llm-capabilities provider)))
+        (let* ((chat-model
+                (cond
+                 ((and (fboundp 'llm-gemini-p) (llm-gemini-p provider)
+                       (fboundp 'llm-gemini-chat-model))
+                  (llm-gemini-chat-model provider))
+                 ((and (fboundp 'llm-vertex-p) (llm-vertex-p provider)
+                       (fboundp 'llm-vertex-chat-model))
+                  (llm-vertex-chat-model provider))))
+               (model (and chat-model (fboundp 'llm-models-match)
+                           (llm-models-match chat-model))))
+          (not (and model (fboundp 'llm-model-symbol)
+                    (memq (llm-model-symbol model)
+                          '(gemini-2.5-pro gemini-3-pro)))))))
+     ((fboundp 'llm-capabilities)
+      (memq 'reasoning (llm-capabilities provider))))))
+
+(defun ellama-tools-dlp--provider-without-reasoning (&optional provider)
+  "Return a copy of PROVIDER configured without reasoning when supported.
+When PROVIDER is nil, use `ellama-provider'.  For local OpenAI-compatible
+providers, set `chat_template_kwargs.enable_thinking' to `:false' on a
+copy without mutating PROVIDER.  For other providers, return PROVIDER
+unchanged so callers can disable reasoning via `:reasoning none'."
+  (let ((provider (or provider (and (boundp 'ellama-provider) ellama-provider))))
+    (if (and (ellama-tools-dlp--local-openai-compatible-p provider)
+             (fboundp 'llm-standard-chat-provider-p)
+             (llm-standard-chat-provider-p provider))
+        (let* ((copy (copy-sequence provider))
+               (params
+                (copy-tree
+                 (llm-standard-chat-provider-default-chat-non-standard-params
+                  copy)))
+               (kwargs (copy-tree (alist-get 'chat_template_kwargs params))))
+          (setf (alist-get 'enable_thinking kwargs) :false)
+          (setf (alist-get 'chat_template_kwargs params) kwargs)
+          (setf (llm-standard-chat-provider-default-chat-non-standard-params
+                 copy)
+                params)
+          copy)
+      provider)))
+
+(defun ellama-tools-dlp--active-chat-provider ()
+  "Return the active session chat provider, or `ellama-provider'."
+  (or (when (and (fboundp 'ellama-tools--active-session)
+                 (fboundp 'ellama-session-provider))
+        (when-let* ((session (ellama-tools--active-session)))
+          (ellama-session-provider session)))
+      (and (boundp 'ellama-provider) ellama-provider)))
+
+(defun ellama-tools-dlp--resolve-provider (provider)
+  "Resolve PROVIDER, calling it when it is a function.
+When PROVIDER is a function, call it with the active chat provider if it
+accepts an argument, or with no arguments otherwise."
+  (if (functionp provider)
+      (let ((max-args (cdr (func-arity provider))))
+        (if (and (integerp max-args) (= max-args 0))
+            (funcall provider)
+          (funcall provider (ellama-tools-dlp--active-chat-provider))))
+    provider))
+
 (defun ellama-tools-dlp--llm-provider ()
   "Return provider used for isolated LLM safety check."
-  (or ellama-tools-dlp-llm-provider
+  (or (ellama-tools-dlp--resolve-provider ellama-tools-dlp-llm-provider)
       (and (boundp 'ellama-extraction-provider)
            ellama-extraction-provider)
       (and (boundp 'ellama-provider)
@@ -4067,74 +4217,79 @@ Errors contain no provider message or payload."
          ((when-let* ((observe (plist-get context :observe-effect))
                       (rule (funcall observe)))
             (list :status 'local :rule-id (unless (eq rule 'safe) rule))))
-         ((not ellama-tools-irreversible-decision-provider) nil)
-         ((plist-get context :sensitive-key)
-          (list :status 'error :error-type 'sensitive-key))
-         ((not (fboundp 'llm-decide))
-          (list :status 'error :error-type 'runtime-unavailable))
          (t
-          (let* ((outputs (plist-get context :shell-outputs))
-                 (sql-steps (plist-get context :sql-transaction-steps))
-                 (observe-deletion (plist-get context :shell-deletion-observation))
-                 (deletion (and observe-deletion (funcall observe-deletion)))
-                 (observe-script (plist-get context :shell-script-observation))
-                 (script (and observe-script (funcall observe-script)))
-                 (trusted-cli (plist-get context :trusted-local-cli))
-                 (call (list :tool (plist-get context :tool-name)
-                             :tool_identity (plist-get context :tool-identity)
-                             :arguments
-                             (vconcat
-                              (mapcar (lambda (arg)
-                                        (list :name (car arg) :value (cdr arg)))
-                                      (funcall argument-details)))))
-                 (base-call
-                  (cond (outputs (plist-put (copy-sequence call) :shell_outputs (vconcat outputs)))
-                        (deletion (plist-put (copy-sequence call) :shell_deletion deletion))
-                        (sql-steps (plist-put (copy-sequence call) :sql_transaction_steps (vconcat sql-steps)))
-                        (t call)))
-                 (base-call
-                  (if (and trusted-cli (> (length trusted-cli) 0))
-                      (let* ((with-cli (plist-put (copy-sequence base-call)
-                                                  :trusted_local_cli trusted-cli))
-                             (with-cli-state (json-serialize with-cli)))
-                        (if (<= (string-bytes with-cli-state)
-                                ellama-tools-irreversible-decision-max-scan-size)
-                            with-cli
-                          base-call))
-                    base-call))
-                 (base-state (json-serialize base-call))
-                 (script-state
-                  (when script
-                    (let ((candidate
-                           (json-serialize
-                            (plist-put (copy-sequence base-call)
-                                       :shell_script script))))
-                      (when (<= (string-bytes candidate)
-                                ellama-tools-irreversible-decision-max-scan-size)
-                        candidate))))
-                 (state (or script-state base-state))
-                 (size (string-bytes state)))
-            (if (> size ellama-tools-irreversible-decision-max-scan-size)
-                (list :status 'error :error-type 'oversized :payload-length size)
-              (unless (and (numberp ellama-tools-irreversible-decision-threshold)
-                           (<= 0 ellama-tools-irreversible-decision-threshold 1))
-                (error "Invalid irreversible decision threshold"))
-              (append (ellama-tools-dlp--request-irreversible-decision
-                       (decode-coding-string state 'utf-8)
-                       (cond
-                        ((and (eq (plist-get context :tool-origin) 'builtin)
-                              (equal (plist-get context :tool-name) "shell_command"))
-                         (cond (outputs 'shell-output)
-                               (deletion 'shell-deletion)
-                               (t (pcase (plist-get context :shell-literal-shape)
-                                    ('printer 'literal-printer)
-                                    ('nil 'shell)
-                                    (_ 'literal-shell)))))
-                        (sql-steps 'sql-transaction-end)
-                        ((eq (plist-get context :sql-statement) 'transaction) 'sql-transaction)
-                        ((plist-get context :sql-statement) 'sql)
-                        ((plist-get context :backup-options) 'backup-options)))
-                      (list :payload-length size))))))
+          (when-let* ((decision-provider
+                       (ellama-tools-dlp--resolve-provider
+                        ellama-tools-irreversible-decision-provider)))
+            (cond
+             ((plist-get context :sensitive-key)
+              (list :status 'error :error-type 'sensitive-key))
+             ((not (fboundp 'llm-decide))
+              (list :status 'error :error-type 'runtime-unavailable))
+             (t
+              (let* ((outputs (plist-get context :shell-outputs))
+                     (sql-steps (plist-get context :sql-transaction-steps))
+                     (observe-deletion (plist-get context :shell-deletion-observation))
+                     (deletion (and observe-deletion (funcall observe-deletion)))
+                     (observe-script (plist-get context :shell-script-observation))
+                     (script (and observe-script (funcall observe-script)))
+                     (trusted-cli (plist-get context :trusted-local-cli))
+                     (call (list :tool (plist-get context :tool-name)
+                                 :tool_identity (plist-get context :tool-identity)
+                                 :arguments
+                                 (vconcat
+                                  (mapcar (lambda (arg)
+                                            (list :name (car arg) :value (cdr arg)))
+                                          (funcall argument-details)))))
+                     (base-call
+                      (cond (outputs (plist-put (copy-sequence call) :shell_outputs (vconcat outputs)))
+                            (deletion (plist-put (copy-sequence call) :shell_deletion deletion))
+                            (sql-steps (plist-put (copy-sequence call) :sql_transaction_steps (vconcat sql-steps)))
+                            (t call)))
+                     (base-call
+                      (if (and trusted-cli (> (length trusted-cli) 0))
+                          (let* ((with-cli (plist-put (copy-sequence base-call)
+                                                      :trusted_local_cli trusted-cli))
+                                 (with-cli-state (json-serialize with-cli)))
+                            (if (<= (string-bytes with-cli-state)
+                                    ellama-tools-irreversible-decision-max-scan-size)
+                                with-cli
+                              base-call))
+                        base-call))
+                     (base-state (json-serialize base-call))
+                     (script-state
+                      (when script
+                        (let ((candidate
+                               (json-serialize
+                                (plist-put (copy-sequence base-call)
+                                           :shell_script script))))
+                          (when (<= (string-bytes candidate)
+                                    ellama-tools-irreversible-decision-max-scan-size)
+                            candidate))))
+                     (state (or script-state base-state))
+                     (size (string-bytes state)))
+                (if (> size ellama-tools-irreversible-decision-max-scan-size)
+                    (list :status 'error :error-type 'oversized :payload-length size)
+                  (unless (and (numberp ellama-tools-irreversible-decision-threshold)
+                               (<= 0 ellama-tools-irreversible-decision-threshold 1))
+                    (error "Invalid irreversible decision threshold"))
+                  (append (ellama-tools-dlp--request-irreversible-decision
+                           (decode-coding-string state 'utf-8)
+                           (cond
+                            ((and (eq (plist-get context :tool-origin) 'builtin)
+                                  (equal (plist-get context :tool-name) "shell_command"))
+                             (cond (outputs 'shell-output)
+                                   (deletion 'shell-deletion)
+                                   (t (pcase (plist-get context :shell-literal-shape)
+                                        ('printer 'literal-printer)
+                                        ('nil 'shell)
+                                        (_ 'literal-shell)))))
+                            (sql-steps 'sql-transaction-end)
+                            ((eq (plist-get context :sql-statement) 'transaction) 'sql-transaction)
+                            ((plist-get context :sql-statement) 'sql)
+                            ((plist-get context :backup-options) 'backup-options))
+                           decision-provider)
+                          (list :payload-length size)))))))))
       (error (list :status 'error :error-type 'decision-check-error)))))
 
 (defun ellama-tools-dlp--irreversible-question-criteria (profile)
@@ -4256,9 +4411,11 @@ Errors contain no provider message or payload."
             "Only reads, prints, simulates, rolls back, makes a recoverable "
             "local change or retains an unsent draft.")))))
 
-(defun ellama-tools-dlp--request-irreversible-decision (state &optional profile)
+(defun ellama-tools-dlp--request-irreversible-decision (state &optional profile provider)
   "Ask the configured decision provider to classify tool call STATE.
-Use PROFILE to select a question for the tool input."
+Use PROFILE to select a question for the tool input.  When PROVIDER is
+non-nil, use it instead of resolving
+`ellama-tools-irreversible-decision-provider'."
   (pcase-let* ((`(,instructions ,positive ,negative)
                 (ellama-tools-dlp--irreversible-question-criteria profile))
                (question (make-llm-question-bool
@@ -4266,8 +4423,12 @@ Use PROFILE to select a question for the tool input."
                           :instructions instructions
                           :true-description positive
                           :false-description negative))
+               (decision-provider
+                (or provider
+                    (ellama-tools-dlp--resolve-provider
+                     ellama-tools-irreversible-decision-provider)))
                (llm-log nil)
-               (answers (llm-decide ellama-tools-irreversible-decision-provider
+               (answers (llm-decide decision-provider
                                     (list question) state))
                (answer (alist-get 'irreversible answers))
                (probability (and (llm-decision-bool-p answer)
@@ -4562,7 +4723,10 @@ SPANS is a list of (TYPE . SUBSTRING) pairs.  Return a plist with keys
                            ('prompt ellama-tools-dlp-prompt-default-action)
                            (_ nil)))
          (cats (ellama-tools-dlp--decision-sieve-triggered-categories check)))
-    (and ellama-tools-dlp-decision-redactor-provider
+    (and (condition-case nil
+             (ellama-tools-dlp--resolve-provider
+              ellama-tools-dlp-decision-redactor-provider)
+           (error nil))
          (integerp ellama-tools-dlp-decision-redactor-max-passes)
          (> ellama-tools-dlp-decision-redactor-max-passes 0)
          (eq ellama-tools-dlp-mode 'enforce)
@@ -4593,11 +4757,15 @@ Return a plist with `:status' (`redacted', `still-unsafe', `no-spans', or
                               :verify-check current-check))
           (setq passes (1+ passes))
           (condition-case nil
-              (let* ((prompt (ellama-tools-dlp--decision-redactor-prompt
+              (let* ((redactor
+                      (or (ellama-tools-dlp--resolve-provider
+                           ellama-tools-dlp-decision-redactor-provider)
+                          (error "No redactor provider")))
+                     (prompt (ellama-tools-dlp--decision-redactor-prompt
                               current cats))
                      (llm-log nil)
                      (raw (ellama-tools-dlp--llm-chat-call
-                           ellama-tools-dlp-decision-redactor-provider prompt))
+                           redactor prompt))
                      (spans (ellama-tools-dlp--decision-redactor-parse-spans
                              raw cats))
                      (applied (and spans
@@ -4662,38 +4830,41 @@ otherwise, for CONTEXT.  Return nil when skipped, or a status plist."
                (memq direction ellama-tools-dlp-decision-directions)
                (not (plist-get context :truncated))
                (<= (string-bytes residual) ellama-tools-dlp-decision-max-scan-size))
-      (if (not (and (fboundp 'llm-decide)
-                    (fboundp 'make-llm-question-bool)
-                    (fboundp 'llm-decision-bool-p)
-                    (fboundp 'llm-decision-bool-confidence)))
-          (list :status 'error :error-type 'runtime-unavailable)
-        (condition-case nil
-            (let* ((questions (ellama-tools-dlp--decision-sieve-questions))
-                   (state (ellama-tools-dlp--decision-sieve-state residual context))
-                   (llm-log nil)
-                   (answers (llm-decide ellama-tools-dlp-decision-provider
-                                        questions state))
-                   (scores nil)
-                   (max-prob 0.0)
-                   (valid t))
-              (dolist (spec ellama-tools-dlp--decision-sieve-question-specs)
-                (let* ((qname (nth 0 spec))
-                       (answer (alist-get qname answers))
-                       (prob (and (llm-decision-bool-p answer)
-                                  (llm-decision-bool-confidence answer))))
-                  (if (and (numberp prob) (<= 0 prob 1))
-                      (progn
-                        (push (cons qname prob) scores)
-                        (when (> prob max-prob)
-                          (setq max-prob prob)))
-                    (setq valid nil))))
-              (if valid
-                  (list :status 'ok
-                        :probability max-prob
-                        :scores (nreverse scores))
-                (list :status 'error :error-type 'invalid-response)))
-          (error
-           (list :status 'error :error-type 'provider-call-error)))))))
+      (condition-case nil
+          (when-let* ((decision-provider
+                       (ellama-tools-dlp--resolve-provider
+                        ellama-tools-dlp-decision-provider)))
+            (if (not (and (fboundp 'llm-decide)
+                          (fboundp 'make-llm-question-bool)
+                          (fboundp 'llm-decision-bool-p)
+                          (fboundp 'llm-decision-bool-confidence)))
+                (list :status 'error :error-type 'runtime-unavailable)
+              (let* ((questions (ellama-tools-dlp--decision-sieve-questions))
+                     (state (ellama-tools-dlp--decision-sieve-state residual context))
+                     (llm-log nil)
+                     (answers (llm-decide decision-provider
+                                          questions state))
+                     (scores nil)
+                     (max-prob 0.0)
+                     (valid t))
+                (dolist (spec ellama-tools-dlp--decision-sieve-question-specs)
+                  (let* ((qname (nth 0 spec))
+                         (answer (alist-get qname answers))
+                         (prob (and (llm-decision-bool-p answer)
+                                    (llm-decision-bool-confidence answer))))
+                    (if (and (numberp prob) (<= 0 prob 1))
+                        (progn
+                          (push (cons qname prob) scores)
+                          (when (> prob max-prob)
+                            (setq max-prob prob)))
+                      (setq valid nil))))
+                (if valid
+                    (list :status 'ok
+                          :probability max-prob
+                          :scores (nreverse scores))
+                  (list :status 'error :error-type 'invalid-response)))))
+        (error
+         (list :status 'error :error-type 'provider-call-error))))))
 
 (defun ellama-tools-dlp--decision-sieve-findings (context check &optional verify-p)
   "Return findings list for DLP decision-model sieve CHECK in CONTEXT.

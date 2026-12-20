@@ -600,6 +600,29 @@
       (ellama-transient-main-menu)
       (should (= fill-calls 1)))))
 
+(ert-deftest test-ellama-transient-resolves-provider-functions ()
+  (let* ((base (make-llm-openai-compatible
+                :url "http://127.0.0.1:8000/v1"
+                :chat-model "model-a"))
+         (ellama-provider base)
+         (ellama-naming-provider
+          (lambda (provider)
+            (let ((copy (copy-llm-openai-compatible provider)))
+              (setf (llm-openai-compatible-chat-model copy) "model-a-fast")
+              copy)))
+         (ellama-transient-provider nil)
+         (ellama-transient-model-name ""))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _args)
+                 (ellama-transient--provider-label 'ellama-naming-provider))))
+      (ellama-transient-model-get-from-provider)
+      (should (equal ellama-transient-model-name "model-a-fast")))
+    (should (cl-some (lambda (provider)
+                       (and (llm-openai-compatible-p provider)
+                            (equal (llm-openai-compatible-chat-model provider)
+                                   "model-a-fast")))
+                     (ellama-transient--configured-providers)))))
+
 (provide 'test-ellama-transient)
 
 ;;; test-ellama-transient.el ends here

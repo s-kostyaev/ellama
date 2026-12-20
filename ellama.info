@@ -751,7 +751,11 @@ argument generated text string.
      automatic session context compaction.
    • ‘ellama-naming-scheme’: How to name new sessions.
    • ‘ellama-naming-provider’: LLM provider for generating session names
-     by LLM.  If not set ‘ellama-provider’ will be used.
+     by LLM, or a function returning a provider or nil (called with the
+     session provider when it accepts an argument).  Set it to
+     ‘#'ellama-provider-without-reasoning’ to follow the active model
+     with reasoning disabled and avoid swapping local models in memory.
+     If not set, ‘ellama-provider’ will be used.
 
 
 File: ellama.info,  Node: Task Providers and Media,  Next: Display Context and Reasoning,  Prev: Sessions and Naming,  Up: Option Reference
@@ -1574,8 +1578,9 @@ Key settings:
    • ‘ellama-tools-dlp-llm-check-enabled’: Enable the optional isolated
      LLM safety classifier (disabled by default).
    • ‘ellama-tools-dlp-llm-provider’: Provider used for the isolated LLM
-     safety check.  When nil, it falls back to the extraction provider,
-     then the default provider.
+     safety check, or a resolver function returning a provider or nil.
+     When nil, it falls back to the extraction provider, then the
+     default provider.
    • ‘ellama-tools-dlp-llm-directions’: Directions where the LLM
      detector may run (‘input’, ‘output’, ‘prompt’, or any combination).
    • ‘ellama-tools-dlp-llm-max-scan-size’: Maximum bytes eligible for
@@ -1587,13 +1592,14 @@ Key settings:
      deterministic findings are empty (‘clean-only’) or on every
      non-blocked scan (‘always-unless-blocked’).
    • ‘ellama-tools-dlp-decision-provider’: Optional ‘llm-decide’
-     provider (for example via ‘llm-typesafe’) for the Stage-2 DLP
-     decision-model sieve.  When set, Ellama carries forward Stage-1
-     deterministic redactions and asks five focused ‘split_or’ boolean
-     questions (‘person_names’, ‘postal_addresses’,
-     ‘personal_ids_records’, ‘secrets_credentials’,
-     ‘exfiltration_injection’) on the residual text, escalating only
-     when unredacted PII, secrets, or exfiltration instructions remain.
+     provider (for example via ‘llm-typesafe’) or a resolver function
+     returning a provider or nil for the Stage-2 DLP decision-model
+     sieve.  When set, Ellama carries forward Stage-1 deterministic
+     redactions and asks five focused ‘split_or’ boolean questions
+     (‘person_names’, ‘postal_addresses’, ‘personal_ids_records’,
+     ‘secrets_credentials’, ‘exfiltration_injection’) on the residual
+     text, escalating only when unredacted PII, secrets, or exfiltration
+     instructions remain.
    • ‘ellama-tools-dlp-decision-threshold’: Minimum probability (default
      ‘0.5’, inclusive) at which a Stage-2 DLP sieve question triggers a
      finding.
@@ -1609,9 +1615,9 @@ Key settings:
      size in bytes sent to ‘ellama-tools-dlp-decision-provider’ (default
      ‘32768’).
    • ‘ellama-tools-dlp-decision-redactor-provider’: Optional trusted
-     local chat LLM provider for Stage-3 hint-guided sieve redaction.
-     When set and Stage 2 flags residual ‘person_names’,
-     ‘postal_addresses’, ‘personal_ids_records’, or
+     local chat LLM provider or resolver function for Stage-3
+     hint-guided sieve redaction.  When set and Stage 2 flags residual
+     ‘person_names’, ‘postal_addresses’, ‘personal_ids_records’, or
      ‘secrets_credentials’ in a redactable ‘output’ or ‘prompt’ scan,
      Ellama extracts exact verbatim spans using the Stage-2 category
      hint and strict ‘:enum’ JSON schema, replaces grounded matches
@@ -1657,8 +1663,11 @@ Key settings:
    • ‘ellama-tools-irreversible-default-action’: Default irreversible
      action (‘warn’ or ‘block’, with monitor downgrade to
      ‘warn-strong’).
-   • ‘ellama-tools-irreversible-decision-provider’: Optional provider
-     for the decision API in llm 0.33.0 or later.  Nil leaves the local
+   • ‘ellama-tools-irreversible-decision-provider’: Optional provider or
+     resolver function for the decision API in llm 0.33.0 or later.  Set
+     it to ‘#'ellama-tools-structured-decision-provider-for’ to reuse
+     the active chat provider with reasoning disabled (or native
+     ‘llm-decide’ when the provider supports it).  Nil leaves the local
      checks in charge.
    • ‘ellama-tools-irreversible-decision-threshold’: Minimum probability
      for an irreversible finding (default ‘0.5’, inclusive).
@@ -1786,11 +1795,24 @@ the named model installed.  Set the URL and model to match your server.
               :url "http://127.0.0.1:11434/v1/systemone"
               :model "pplx-decider-flash"))
 
-You can also assign a System One ‘llm-decide’ provider (or wrap an
-OpenAI-compatible local chat model with
-‘make-ellama-tools-structured-decision-provider’ to keep only one model
-in memory for both Stage-2/4 decisions and Stage-3 redaction) to
-‘ellama-tools-dlp-decision-provider’ to run the DLP sieve on residual
+To reuse whichever model is currently active (avoiding local model swaps
+when switching ‘ellama-provider’ interactively), pass
+‘#'ellama-tools-structured-decision-provider-for’ and
+‘#'ellama-provider-without-reasoning’.
+‘ellama-tools-structured-decision-provider’ works with any
+‘llm-standard-chat-provider’ (local OpenAI-compatible servers, Ollama,
+Claude, DeepSeek, Vertex, and others), while providers that natively
+implement ‘llm-decide’ (such as OpenAI and Gemini) are used directly:
+
+     (require 'ellama-tools-structured-decision)
+     (setopt ellama-naming-provider #'ellama-provider-without-reasoning)
+     (setopt ellama-tools-irreversible-decision-provider
+             #'ellama-tools-structured-decision-provider-for)
+
+You can also assign a System One ‘llm-decide’ provider (or wrap a chat
+model with ‘make-ellama-tools-structured-decision-provider’ to keep only
+one model in memory for both Stage-2/4 decisions and Stage-3 redaction)
+to ‘ellama-tools-dlp-decision-provider’ to run the DLP sieve on residual
 text after Stage-1 regex/validator redaction:
 
      ;; Option A: Dedicated System One decider + optional Stage-3 local redactor
@@ -3249,56 +3271,56 @@ Node: Configuration26740
 Node: Option Reference27335
 Node: Core Behavior and Providers27864
 Node: Sessions and Naming29474
-Node: Task Providers and Media32617
-Node: Display Context and Reasoning33550
-Node: Blueprints Prompts and Conversion36653
-Node: Tool Prompts and Edit Behavior37954
-Node: DLP and Irreversible Actions38781
-Node: Transient Menus Community Prompts and Diagnostics41012
-Node: Tool Access and Sandboxing42442
-Node: Task Templates Blueprints and Skills46330
-Node: Agent and Subagent Loops47709
-Node: Session Provider Keys49168
-Node: Session Compaction50613
-Node: Image Input53663
-Node: Audio Input55978
-Node: macOS microphone permission58646
-Node: Task Tool Subagents60807
-Node: Plan-and-Act Agent Loop65780
-Node: Edit Tool Shell Hooks68361
-Node: DLP for Tool Input/Output70654
-Node: How Ellama handles findings81402
-Node: The irreversible-action decision model82760
-Node: File overwrites and backups87511
-Node: Moving files to the trash90042
-Node: SRT Filesystem Policy for Tools99314
-Node: Context Management104985
-Node: Transient Menus for Context Management106053
-Node: Managing the Context108127
-Node: Considerations108902
-Node: Minor modes109229
-Node: ellama-context-header-line-mode109741
-Node: ellama-context-header-line-global-mode110359
-Node: ellama-context-mode-line-mode110763
-Node: ellama-context-mode-line-global-mode111342
-Node: ellama-session-header-line-mode111736
-Node: ellama-session-mode-line-mode112240
-Node: Using Blueprints112667
-Node: Key Components113063
-Node: Creating and Managing113422
-Node: Blueprint Files114060
-Node: Variables114479
-Node: Keymap and Mode114815
-Node: Transient Menus115339
-Node: Running Blueprints Programmatically115853
-Node: MCP Integration116407
-Node: Agent Skills118201
-Node: Directory Structure118600
-Node: Creating a Skill119580
-Node: How It Works119970
-Node: Acknowledgments120376
-Node: Contributions121062
-Node: GNU Free Documentation License121587
+Node: Task Providers and Media32890
+Node: Display Context and Reasoning33823
+Node: Blueprints Prompts and Conversion36926
+Node: Tool Prompts and Edit Behavior38227
+Node: DLP and Irreversible Actions39054
+Node: Transient Menus Community Prompts and Diagnostics41285
+Node: Tool Access and Sandboxing42715
+Node: Task Templates Blueprints and Skills46603
+Node: Agent and Subagent Loops47982
+Node: Session Provider Keys49441
+Node: Session Compaction50886
+Node: Image Input53936
+Node: Audio Input56251
+Node: macOS microphone permission58919
+Node: Task Tool Subagents61080
+Node: Plan-and-Act Agent Loop66053
+Node: Edit Tool Shell Hooks68634
+Node: DLP for Tool Input/Output70927
+Node: How Ellama handles findings82028
+Node: The irreversible-action decision model83386
+Node: File overwrites and backups88868
+Node: Moving files to the trash91399
+Node: SRT Filesystem Policy for Tools100671
+Node: Context Management106342
+Node: Transient Menus for Context Management107410
+Node: Managing the Context109484
+Node: Considerations110259
+Node: Minor modes110586
+Node: ellama-context-header-line-mode111098
+Node: ellama-context-header-line-global-mode111716
+Node: ellama-context-mode-line-mode112120
+Node: ellama-context-mode-line-global-mode112699
+Node: ellama-session-header-line-mode113093
+Node: ellama-session-mode-line-mode113597
+Node: Using Blueprints114024
+Node: Key Components114420
+Node: Creating and Managing114779
+Node: Blueprint Files115417
+Node: Variables115836
+Node: Keymap and Mode116172
+Node: Transient Menus116696
+Node: Running Blueprints Programmatically117210
+Node: MCP Integration117764
+Node: Agent Skills119558
+Node: Directory Structure119957
+Node: Creating a Skill120937
+Node: How It Works121327
+Node: Acknowledgments121733
+Node: Contributions122419
+Node: GNU Free Documentation License122944
 
 End Tag Table
 

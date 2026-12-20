@@ -68,6 +68,8 @@
                   (audio prompt &optional create-session &rest args))
 (declare-function ellama-chat-with-audio-recording "ellama"
                   (duration prompt &optional create-session &rest args))
+(declare-function ellama--resolve-provider-value "ellama"
+                  (provider &optional base-provider))
 (declare-function ellama--provider-slot-offset "ellama" (provider slot))
 (declare-function ellama--provider-slot-value "ellama" (provider slot))
 (declare-function ellama--provider-with-slot-value "ellama"
@@ -268,7 +270,10 @@ strings, because they may contain API keys."
     (lambda (provider)
       (when-let* ((symbol (ellama-transient--provider-symbol provider)))
         (when (and (boundp symbol) (symbol-value symbol))
-          (list (symbol-value symbol)))))
+          (when-let* ((resolved (ellama--resolve-provider-value
+                                 (symbol-value symbol)
+                                 ellama-provider)))
+            (list resolved)))))
     ellama-provider-list)
    (mapcar #'cdr ellama-providers)))
 
@@ -304,7 +309,9 @@ strings, because they may contain API keys."
   "Fill transient model from provider."
   (interactive)
   (ellama-fill-transient-model
-   (symbol-value (ellama-transient--read-provider-symbol))))
+   (ellama--resolve-provider-value
+    (symbol-value (ellama-transient--read-provider-symbol))
+    ellama-provider)))
 
 (transient-define-suffix ellama-transient-model-get-from-current-session ()
   "Fill transient model from current session."
@@ -320,7 +327,8 @@ strings, because they may contain API keys."
          (base-provider
           (if ellama-transient-provider-type-selected-p
               ellama-transient-provider
-            (symbol-value provider)))
+            (ellama--resolve-provider-value
+             (symbol-value provider) ellama-provider)))
          (new-provider
           (let ((ellama-transient-provider base-provider))
             (ellama-construct-provider-from-transient))))
