@@ -3762,6 +3762,105 @@ region, season, or type)! 🍎🍊"))))
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
+(ert-deftest test-ellama-naming-provider-function-follows-session-provider ()
+  (let ((ellama-provider :default-provider)
+        (ellama-tools-dlp-scan-prompts nil)
+        seen-base
+        seen-chat-provider)
+    (cl-letf (((symbol-function 'llm-name)
+               (lambda (provider) (format "%s" provider)))
+              ((symbol-function 'llm-chat)
+               (lambda (provider _prompt &optional _multi-output)
+                 (setq seen-chat-provider provider)
+                 "Short title")))
+      (let ((ellama-naming-provider
+             (lambda (provider)
+               (setq seen-base provider)
+               (list :no-thinking provider))))
+        (should (equal (ellama-generate-name-by-llm
+                        :session-provider 'chat "hello")
+                       "Short title (:session-provider)"))
+        (should (eq seen-base :session-provider))
+        (should (equal seen-chat-provider '(:no-thinking :session-provider))))
+      (let ((ellama-naming-provider (lambda () :zero-arg-provider)))
+        (should (equal (ellama-generate-name-by-reasoning-llm
+                        :session-provider 'chat "hello")
+                       "Short title (:session-provider)"))
+        (should (eq seen-chat-provider :zero-arg-provider)))
+      (let ((ellama-naming-provider (lambda (_provider) nil)))
+        (should (equal (ellama-generate-name-by-llm
+                        :session-provider 'chat "hello")
+                       "Short title (:session-provider)"))
+        (should (eq seen-chat-provider :session-provider))))))
+
+(ert-deftest test-ellama-provider-without-reasoning-all-providers ()
+  (require 'llm-openai)
+  (require 'llm-ollama)
+  (require 'llm-claude)
+  (require 'llm-gemini)
+  (require 'llm-deepseek)
+  ;; Local and LAN OpenAI-compatible providers get enable_thinking=false
+  ;; without mutating the original provider.
+  (dolist (url '("http://127.0.0.1:8000/v1"
+                 "http://[::1]:8000/v1"
+                 "http://localhost:8000/v1"
+                 "http://192.168.1.50:8000/v1"))
+    (let* ((orig (make-llm-openai-compatible
+                  :url url
+                  :chat-model "Qwen4-35B"
+                  :default-chat-non-standard-params
+                  '((top_p . 0.9)
+                    (chat_template_kwargs . ((foo . t))))))
+           (derived (ellama-provider-without-reasoning orig))
+           (params (llm-standard-chat-provider-default-chat-non-standard-params
+                    derived)))
+      (should-not (eq derived orig))
+      (should (equal (alist-get 'top_p params) 0.9))
+      (should (eq (alist-get 'foo (alist-get 'chat_template_kwargs params)) t))
+      (should (eq (alist-get 'enable_thinking
+                             (alist-get 'chat_template_kwargs params))
+                  :false))
+      (should-not (alist-get
+                   'enable_thinking
+                   (alist-get
+                    'chat_template_kwargs
+                    (llm-standard-chat-provider-default-chat-non-standard-params
+                     orig))))))
+  ;; Remote OpenAI-compatible and OpenRouter are not modified with
+  ;; chat_template_kwargs.
+  (let* ((remote (make-llm-openai-compatible
+                  :url "https://api.example.com/v1"
+                  :chat-model "remote-model"))
+         (or-prov (make-llm-openrouter
+                   :chat-model "anthropic/claude-sonnet-4"
+                   :key "k")))
+    (should (eq (ellama-provider-without-reasoning remote) remote))
+    (should (eq (ellama-provider-without-reasoning or-prov) or-prov)))
+  ;; `ellama-get-name' passes `:reasoning none' only when safe.
+  (let ((ellama-tools-dlp-scan-prompts nil)
+        (ellama-naming-provider #'ellama-provider-without-reasoning)
+        captured-reasoning)
+    (cl-letf (((symbol-function 'llm-chat)
+               (lambda (_provider prompt &optional _multi-output)
+                 (setq captured-reasoning (llm-chat-prompt-reasoning prompt))
+                 "Title")))
+      (dolist (case (list
+                     (cons (make-llm-claude :chat-model "claude-sonnet-4-6" :key "k")
+                           'none)
+                     (cons (make-llm-ollama :chat-model "deepseek-r1:8b")
+                           'none)
+                     (cons (make-llm-ollama :chat-model "custom-unknown:latest")
+                           nil)
+                     (cons (make-llm-gemini :chat-model "gemini-2.5-flash" :key "k")
+                           'none)
+                     (cons (make-llm-gemini :chat-model "gemini-2.5-pro" :key "k")
+                           nil)
+                     (cons (make-llm-deepseek :chat-model "deepseek-reasoner" :key "k")
+                           'none)))
+        (setq captured-reasoning :unset)
+        (should (equal (ellama-get-name "hello" (car case)) "Title"))
+        (should (eq captured-reasoning (cdr case)))))))
+
 (provide 'test-ellama)
 
 ;;; test-ellama.el ends here
