@@ -1214,6 +1214,16 @@ Key settings:
 - ~ellama-tools-dlp-decision-redactor-max-tokens~: Maximum completion tokens
   requested from ~ellama-tools-dlp-decision-redactor-provider~ (default ~1024~),
   preventing greedy JSON-schema repetition loops while fitting dense tables.
+- ~ellama-tools-dlp-decision-redactor-chunk-size~: Maximum characters per chunk
+  sent to ~ellama-tools-dlp-decision-redactor-provider~ (default ~1800~; ~0~
+  disables chunking). Payloads at or below this length run in one call; longer
+  payloads split on line/word boundaries with overlapping windows.
+- ~ellama-tools-dlp-decision-redactor-chunk-overlap~: Overlap in characters
+  between consecutive Stage-3 redactor chunks (default ~200~, capped to one
+  third of the chunk size).
+- ~ellama-tools-dlp-decision-redactor-max-chunks~: Maximum Stage-3 redactor
+  chunks allowed per pass (default ~16~); longer payloads fail closed to ~block~
+  instead of skipping the tail.
 - ~ellama-tools-dlp-max-scan-size~: Maximum bytes scanned per input/output
   payload (default 5 MiB; larger payloads are truncated for scanning).
 - ~ellama-tools-dlp-input-default-action~: Default action for input findings in

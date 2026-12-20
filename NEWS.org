@@ -1,3 +1,28 @@
+* Version 1.39.0
+- Add PDF kerning index-map normalization (~ellama-tools-dlp--dekern-with-map~)
+  to tool DLP so uppercase tokens and labels split by PDF extraction spaces
+  (such as ~A KIA...~ or ~S WIFT:~) match secret and PII rules and map back to
+  exact source offsets without touching ordinary text or irreversible rules.
+- Expand opt-in structured PII rules (~ellama-tools-dlp-scan-pii~) with German
+  ELSTER Steuernummer (13-digit federal and regional formats), German Steuer-ID
+  and VAT IDs, DIN-5008 multi-line salutation names (~Herr\nMax Mustermann~),
+  and DE-IBAN derived bare account number detection
+  (~pii-iban-derived-account~).
+- Add document-wide person-name coreference (~First Last~ and ~Last, First~) in
+  both Stage 1 (~pii-person-coref~) and Stage 3, plus adjacent floor/apartment
+  unit-line extension (~4. Etage, re~, ~Apt. 7B~, ~Whg. 12~) on plain-text
+  Stage-3 ~postal_addresses~ matches.
+- Add overlapping chunking for long Stage-3 sieve redactor payloads via
+  ~ellama-tools-dlp-decision-redactor-chunk-size~ (default ~1800~),
+  ~ellama-tools-dlp-decision-redactor-chunk-overlap~ (default ~200~), and
+  ~ellama-tools-dlp-decision-redactor-max-chunks~ (default ~16~, fail-closed).
+  Short payloads still run in a single call while longer documents split on line
+  or word boundaries and skip already-redacted chunks.
+- Expand the offline DLP evaluation suites in ~eval/dlp/~ (111-case PR gate and
+  617-case nightly benchmark) and ERT coverage for PDF kerning, German tax IDs,
+  DIN-5008 coreference, DE-IBAN account expansion, and chunked Stage-3
+  redaction.
+
 * Version 1.38.0
 - Support resolver functions in ~ellama-naming-provider~,
   ~ellama-tools-irreversible-decision-provider~,
