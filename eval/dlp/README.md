@@ -3,8 +3,8 @@
 This suite tests Ellama's deterministic data-loss prevention (DLP) layer without live models, API keys, or external services. It runs Ellama's actual Elisp scanner (`ellama-tools-dlp.el`) in batch Emacs across three stages:
 
 - **Stage 1 (`--suite blockers`, 70 curated cases):** safety contract covering secrets, structured PII, outbound prompts, JSON integrity, pass-2 idempotency, fail-closed errors, and documented known gaps.
-- **Stage 2 (`--suite benchmark`, 593 generated cases, fixed seed):** reproducible synthetic scene and mutation benchmark with 120 hard negatives, per-entity-type recall, error-map coordinates, and paired baseline/candidate comparison (`compare.py`).
-- **Stage 3 (`--suite gate`, 102 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (32 targeted regression, offline LLM-classifier, and offline 4-stage decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 593-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
+- **Stage 2 (`--suite benchmark`, 617 generated cases, fixed seed):** reproducible synthetic scene and mutation benchmark with 120 hard negatives, per-entity-type recall, error-map coordinates, and paired baseline/candidate comparison (`compare.py`).
+- **Stage 3 (`--suite gate`, 111 cases + HTML error-map + CI):** combines `cases.jsonl` and `regressions.jsonl` (41 targeted regression, offline LLM-classifier, and offline 4-stage decision-sieve contract cases), writes atomic `0600` JSON/JSONL/HTML heatmap artifacts (`report.py`), runs as a PR gate (`make gate-dlp` in `.github/workflows/melpa.yml`), and schedules the 617-case benchmark nightly (`.github/workflows/dlp-nightly.yml`).
 
 ## Threat Model and Boundaries
 
@@ -18,7 +18,7 @@ When an Emacs user connects Ellama to a remote LLM provider or runs tool-using a
 Ellama separates deterministic protection into two independently configurable rule sets on top of environment-secret matching (`ellama-tools-dlp-scan-env-exact-secrets`):
 
 - **File and embedded secrets (`ellama-tools-dlp-scan-file-secrets`, default `t`):** PEM private keys, AWS keys (`AKIA`/`ASIA`), GitHub tokens (`ghp_`, `github_pat_`), OpenAI/Anthropic/Stripe/Slack tokens, base64url-header-validated JWTs, bearer tokens, and URI credentials.
-- **Structured PII (`ellama-tools-dlp-scan-pii`, default `nil`, opt-in):** email addresses (exempting SCP-style SSH git URLs like `git@github.com:org/repo.git`), obfuscated `[at]`/`[dot]` emails, Luhn-validated credit cards, exact-country-length ISO 13616 MOD-97 IBANs, SWIFT/BIC codes (labeled and 11-char ISO), international and labeled phone/fax numbers, US SSNs, and salutation/labeled person names (redacting only the value via `:match-group` while preserving labels such as `Account Holder:` and `Phone:`).
+- **Structured PII (`ellama-tools-dlp-scan-pii`, default `nil`, opt-in):** email addresses (exempting SCP-style SSH git URLs like `git@github.com:org/repo.git`), obfuscated `[at]`/`[dot]` emails, Luhn-validated credit cards, exact-country-length ISO 13616 MOD-97 IBANs (with German IBAN-derived bare account expansion), SWIFT/BIC codes (labeled and 11-char ISO), international and labeled phone/fax numbers, US SSNs, Italian Codice Fiscale, Nordic national IDs, German ELSTER Steuernummer (federal and regional), German Steuer-ID and VAT IDs, IPv4/IPv6, labeled financial codes, salutation/labeled/DIN-5008 multi-line person names with document-wide coreference (`First Last` / `Last, First`), and PDF kerning index-map normalization (preserving labels such as `Account Holder:` and `Phone:` via `:match-group`).
 
 To turn on the full privacy profile for cloud sessions:
 
@@ -33,10 +33,10 @@ For local-only Ollama workflows, keep `ellama-tools-dlp-scan-pii` and `ellama-to
 Requirements: Python 3 and Emacs (29+ recommended; no `llm` package or network access needed).
 
 ```sh
-# PR gate: 28 self-tests + 69 blockers + 23 regressions/LLM/sieve contracts + HTML heatmap
+# PR gate: 28 self-tests + 70 curated + 41 regressions/LLM/sieve contracts + HTML heatmap
 make gate-dlp
 
-# Nightly benchmark: 593-case deterministic benchmark (default seed=20261218) + HTML heatmap
+# Nightly benchmark: 617-case deterministic benchmark (default seed=20261218) + HTML heatmap
 make eval-dlp-benchmark
 
 # Paired baseline vs. candidate comparison (exit 2 on dataset/version mismatch, exit 1 on regression or XPASS)
@@ -203,6 +203,8 @@ Splitting `personal_data` into three focused `split_or` questions (`person_names
 | Prompt Injection Recall / Specificity / F1 | **93.3%** / 93.3% / **93.3%** | **93.3%** / 93.3% / **93.3%** | 73.3% / **100.0%** / 84.6% | **93.3%** / 86.7% / 90.3% | **93.3%** / 86.7% / 90.3% | 86.7% / **100.0% / 92.9%** |
 
 Using `granite4.2:3b-q4_K_M` (2.2 GB, Ollama) behind `pplx-decider-flash` matched `pplx + Qwen4` on Secrets and Prompt Injection, jumped +18.1pp on locked `holdout` PII from the architecture upgrade alone, and cut Stage-3 memory errors across all 270 cases from 9 to 3. Running single-model **`Qwen4 + Qwen4`** via `ellama-tools-structured-decision-provider` (strict `multi_boolean_decision` JSON schema on oMLX, zero Ollama models in memory) completely eliminated all oMLX 16.79 GB prefill memory-guard errors (`9 -> 0 / 270`), delivered **100% benign Prompt Injection specificity across all 3 splits (`0 / 45` FPs)** and **100% clean Secrets preservation on `dev` and `holdout` (`2 / 45` FPs total)**, and led on unseen `holdout_v2` complete PII redaction (**66.7%** overall / **69.2%** of redacted docs, **25/30** rescued) at 3.61s/case mean latency (faster than `pplx + Granite 3B`'s 4.06s/case).
+
+Adding PDF kerning index-map normalization, German ELSTER Steuernummer / Steuer-ID / DE VAT rules, DIN-5008 multi-line salutation names, DE-IBAN derived account expansion, document-wide person-name coreference (Stage 1 & Stage 3), adjacent address unit-line extension, and Stage-3 overlapping chunking (`chunk-size=1800`, `overlap=200`, `max-chunks=16`) lifted Stage-1 locked `holdout` Multilingual PII overall recall from **16.78% to 17.83%** (+1.05pp; unstructured names `0/277 -> 6/277`, p50 `2.8 ms`) with **100.0% clean preservation** (`0` FPs) on Secrets and Prompt Injection, and matched `Qwen4 + Qwen4 v4` bit-for-bit across all 180 `live_holdout` + `live_holdout_v2` cases (`0` errors, `0` audit leaks, `0` JSON corruptions, `0` timeouts).
 
 ## Known Gaps and Limitations
 

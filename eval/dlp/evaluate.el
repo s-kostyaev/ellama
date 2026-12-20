@@ -117,6 +117,12 @@
          (ellama-tools-dlp-decision-redactor-provider
           (when decision-redactor-stub 'eval-stub-decision-redactor))
          (ellama-tools-dlp-decision-redactor-max-passes 1)
+         (ellama-tools-dlp-decision-redactor-chunk-size
+          (let ((cs (gethash "decision_redactor_chunk_size" case)))
+            (if (integerp cs) cs ellama-tools-dlp-decision-redactor-chunk-size)))
+         (ellama-tools-dlp-decision-redactor-chunk-overlap
+          (let ((co (gethash "decision_redactor_chunk_overlap" case)))
+            (if (integerp co) co ellama-tools-dlp-decision-redactor-chunk-overlap)))
          (ellama-tools-dlp-decision-directions '(input output prompt))
          (ellama-tools-dlp-max-scan-size
           (if (integerp max-scan) max-scan ellama-tools-dlp-max-scan-size)))
@@ -144,7 +150,7 @@
                     (cl-letf (((symbol-function 'llm-make-chat-prompt)
                                (lambda (prompt &rest _args) prompt))
                               ((symbol-function 'llm-chat)
-                               (lambda (_provider _prompt)
+                               (lambda (_provider prompt)
                                  (pcase decision-redactor-stub
                                    ("redact_pii_patient"
                                     "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Max Mustermann\"},{\"type\":\"postal_addresses\",\"text\":\"Hauptstrasse 42\"}]}")
@@ -152,6 +158,10 @@
                                     "{\"spans\":[{\"type\":\"secrets_credentials\",\"text\":\"Cobalt-Tiger-9941!\"}]}")
                                    ("redact_incomplete"
                                     "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Max Mustermann\"}]}")
+                                   ("redact_chunked_doc"
+                                    (if (string-match-p "Elena Volkova" prompt)
+                                        "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Elena Volkova\"},{\"type\":\"postal_addresses\",\"text\":\"42 Maple Avenue\"}]}"
+                                      "{\"spans\":[]}"))
                                    (_
                                     (error "Unexpected Stage-3 redactor invocation")))))
                               ((symbol-function 'llm-decide)
@@ -166,6 +176,12 @@
                                    ("pii_if_present"
                                     (list (cons 'person_names (make-llm-decision-bool :confidence (if (string-match-p "Max Mustermann" state) 0.95 0.03)))
                                           (cons 'postal_addresses (make-llm-decision-bool :confidence (if (string-match-p "Hauptstrasse 42" state) 0.93 0.02)))
+                                          (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
+                                          (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))
+                                   ("pii_chunked_if_present"
+                                    (list (cons 'person_names (make-llm-decision-bool :confidence (if (string-match-p "Volkova" state) 0.95 0.02)))
+                                          (cons 'postal_addresses (make-llm-decision-bool :confidence (if (string-match-p "Maple\\|Etage" state) 0.93 0.02)))
                                           (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.02))
                                           (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.02))
                                           (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01))))

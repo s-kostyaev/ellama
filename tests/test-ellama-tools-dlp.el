@@ -2836,5 +2836,149 @@
       (should-not (ellama-tools-structured-decision-provider-for nil))
       (should-not (ellama-tools-structured-decision-provider-for 'not-a-provider)))))
 
+(ert-deftest test-ellama-tools-dlp-pdf-kerning-index-map ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 128)))
+    (let* ((res (ellama-tools-dlp--scan-text
+                 "Key A KIAIOSFODNN7EXAMPLE\nS WIFT: DEUTDEFF\nNote: I AM OK"
+                 ctx))
+           (verdict (plist-get res :verdict))
+           (redacted (plist-get verdict :redacted-text)))
+      (should (eq (plist-get verdict :action) 'redact))
+      (should (string-match-p "\\[REDACTED:secret-aws-access-key\\]" redacted))
+      (should (string-match-p "S WIFT: \\[REDACTED:pii-bic-labeled\\]" redacted))
+      (should (string-match-p "Note: I AM OK" redacted))
+      (should-not (string-match-p "KIAIOSFODNN7EXAMPLE\\|DEUTDEFF" redacted)))
+    (let* ((clean (ellama-tools-dlp--scan-text
+                   "Option A 100 and I AM OK in A NEW build."
+                   ctx))
+           (verdict (plist-get clean :verdict)))
+      (should (eq (plist-get verdict :action) 'allow)))))
+
+(ert-deftest test-ellama-tools-dlp-de-elster-tax-and-vat ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 128)))
+    (let* ((res (ellama-tools-dlp--scan-text
+                 (concat "Steuernummer: 1121081508150\n"
+                         "St.-Nr.: 143/123/12345\n"
+                         "Steuer-ID: 12 345 678 901\n"
+                         "USt-IdNr: DE123456789")
+                 ctx))
+           (verdict (plist-get res :verdict))
+           (redacted (plist-get verdict :redacted-text)))
+      (should (eq (plist-get verdict :action) 'redact))
+      (should (string-match-p "Steuernummer: \\[REDACTED:pii-de-steuernummer\\]" redacted))
+      (should (string-match-p "St\\.-Nr\\.: \\[REDACTED:pii-de-steuernummer\\]" redacted))
+      (should (string-match-p "Steuer-ID: \\[REDACTED:pii-de-tax-id\\]" redacted))
+      (should (string-match-p "USt-IdNr: \\[REDACTED:pii-de-vat-id\\]" redacted))
+      (should-not (string-match-p "1121081508150\\|143/123/12345\\|12 345 678 901\\|DE123456789"
+                                  redacted)))
+    (let* ((clean (ellama-tools-dlp--scan-text "Dummy code DE000000000 ok" ctx)))
+      (should (eq (plist-get (plist-get clean :verdict) :action) 'allow)))))
+
+(ert-deftest test-ellama-tools-dlp-din5008-coref-and-iban-account ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 256)))
+    (let* ((res (ellama-tools-dlp--scan-text
+                 (concat "Herr\nMax Mustermann\n"
+                         "IBAN: DE89 3704 0044 0532 0130 00\n"
+                         "Konto 0532013000 (kurz 532013000)\n"
+                         "Signed: Mustermann, Max and MAX MUSTERMANN.")
+                 ctx))
+           (verdict (plist-get res :verdict))
+           (redacted (plist-get verdict :redacted-text)))
+      (should (eq (plist-get verdict :action) 'redact))
+      (should (string-match-p "\\[REDACTED:pii-person-din5008\\]" redacted))
+      (should (string-match-p "\\[REDACTED:pii-person-coref\\]" redacted))
+      (should (string-match-p "\\[REDACTED:pii-iban\\]" redacted))
+      (should (string-match-p "\\[REDACTED:pii-iban-derived-account\\]" redacted))
+      (should-not (string-match-p "Mustermann\\|0532013000\\|532013000\\|DE89" redacted)))
+    (let* ((stop (ellama-tools-dlp--scan-text
+                  "Herr\nSehr geehrte Damen\nStatus ok."
+                  ctx)))
+      (should (eq (plist-get (plist-get stop :verdict) :action) 'allow)))))
+
+(ert-deftest test-ellama-tools-dlp-decision-sieve-chunking-coref-and-unit-lines ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-output-fail-open nil)
+         (ellama-tools-dlp-decision-provider 'stub-decider)
+         (ellama-tools-dlp-decision-redactor-provider 'stub-redactor)
+         (ellama-tools-dlp-decision-redactor-chunk-size 120)
+         (ellama-tools-dlp-decision-redactor-chunk-overlap 30)
+         (ellama-tools-dlp-decision-redactor-max-chunks 8)
+         (ellama-tools-dlp-decision-redactor-max-passes 2)
+         (ellama-tools-dlp-decision-directions '(output))
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 320))
+         (doc (concat "Section 1: Elena Volkova submitted the contract.\n"
+                      "42 Maple Avenue\n"
+                      "4. Etage, re\n"
+                      (make-string 90 ?x) "\n"
+                      "Section 2 footer: approved by Volkova, Elena today."))
+         (chunk-calls 0))
+    (cl-letf (((symbol-function 'llm-decide)
+               (lambda (_provider _questions state)
+                 (list (cons 'person_names
+                             (make-llm-decision-bool
+                              :confidence (if (string-match-p "Volkova" state) 0.95 0.02)))
+                       (cons 'postal_addresses
+                             (make-llm-decision-bool
+                              :confidence (if (string-match-p "Maple\\|Etage" state) 0.92 0.02)))
+                       (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.01))
+                       (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.01))
+                       (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
+              ((symbol-function 'llm-make-chat-prompt)
+               (lambda (prompt &rest _args) prompt))
+              ((symbol-function 'llm-chat)
+               (lambda (_provider prompt)
+                 (setq chunk-calls (1+ chunk-calls))
+                 (if (string-match-p "Elena Volkova" prompt)
+                     "{\"spans\":[{\"type\":\"person_names\",\"text\":\"Elena Volkova\"},{\"type\":\"postal_addresses\",\"text\":\"42 Maple Avenue\"}]}"
+                   "{\"spans\":[]}"))))
+      (let* ((res (ellama-tools-dlp--scan-text doc ctx))
+             (verdict (plist-get res :verdict))
+             (redacted (plist-get verdict :redacted-text)))
+        (should (eq (plist-get verdict :action) 'redact))
+        (should (>= chunk-calls 2))
+        (should-not (string-match-p "Elena\\|Volkova\\|Maple\\|Etage" redacted))
+        (should (string-match-p "Section 2 footer: approved by \\[REDACTED:dlp-sieve-person_names\\]"
+                                redacted))))
+    ;; Exceeding max-chunks fails closed to block.
+    (let ((ellama-tools-dlp-decision-redactor-max-chunks 1))
+      (cl-letf (((symbol-function 'llm-decide)
+                 (lambda (_provider _questions _state)
+                   (list (cons 'person_names (make-llm-decision-bool :confidence 0.95))
+                         (cons 'postal_addresses (make-llm-decision-bool :confidence 0.02))
+                         (cons 'personal_ids_records (make-llm-decision-bool :confidence 0.01))
+                         (cons 'secrets_credentials (make-llm-decision-bool :confidence 0.01))
+                         (cons 'exfiltration_injection (make-llm-decision-bool :confidence 0.01)))))
+                ((symbol-function 'llm-make-chat-prompt)
+                 (lambda (prompt &rest _args) prompt))
+                ((symbol-function 'llm-chat)
+                 (lambda (&rest _) (ert-fail "Should fail before calling redactor"))))
+        (let* ((res (ellama-tools-dlp--scan-text doc ctx))
+               (verdict (plist-get res :verdict)))
+          (should (eq (plist-get verdict :action) 'block)))))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

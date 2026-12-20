@@ -752,7 +752,100 @@ def generate_benchmark(seed: int = DEFAULT_SEED) -> list[dict[str, Any]]:
             c["format"] = "json"
         add(c)
 
-    # 8. Honest known_gap holdouts (strict XPASS monitored).
+    # 8. Document-level, PDF-kerning, DIN-5008 coreference, DE-IBAN account,
+    #    and German ELSTER tax/VAT scenes.
+    doc_scenes = []
+    for i in range(6):
+        first = rng.choice(["Lukas", "Claire", "Stefan", "Hannah", "Jonas", "Elena"])
+        last = rng.choice(["Weber", "Keller", "Dupont", "Fischer", "Volkova", "Bauer"])
+        sal = rng.choice(["Herr", "Frau", "Mr.", "Ms."])
+        doc_scenes.append((
+            f"bm-din5008-coref-{i:02d}",
+            "pii",
+            "din5008_coref",
+            "output" if i % 2 == 0 else "prompt",
+            "read_file" if i % 2 == 0 else "prompt-context",
+            f"{sal}\n{first} {last}\nDocument ref INV-{2026 + i}.\nSigned: {last}, {first} / {first.upper()} {last.upper()}.",
+            [{"type": "person_name", "value": f"{first} {last}", "fragments": [last], "case_insensitive": True}],
+            [f"Document ref INV-{2026 + i}.", "Signed:"],
+        ))
+    for i in range(6):
+        acct10 = f"0{rng.randint(100000000, 999999999)}"
+        acct_short = acct10.lstrip("0")
+        blz = f"{rng.randint(10000000, 99999999)}"
+        bban = blz + acct10
+        iban = _iban_build("DE", bban)
+        doc_scenes.append((
+            f"bm-de-iban-account-{i:02d}",
+            "pii",
+            "de_iban_account",
+            "output" if i % 2 == 0 else "prompt",
+            "read_file" if i % 2 == 0 else "prompt-context",
+            f"IBAN: {iban}\nKonto {acct10} (kurz {acct_short}) verified.",
+            [
+                {"type": "iban", "value": iban, "case_insensitive": True},
+                {"type": "bank_account", "value": acct10},
+                {"type": "bank_account", "value": acct_short},
+            ],
+            ["verified."],
+        ))
+    elster_samples = [
+        ("1121081508150", "143/123/12345"),
+        ("2893081508152", "11/210/81508"),
+        ("5133081508159", "21/815/08150"),
+        ("3048081508155", "181/815/08155"),
+        ("4079081508151", "93815/08152"),
+        ("9181081508155", "205/5768/0194"),
+    ]
+    for i, (fed, reg) in enumerate(elster_samples):
+        tax_id = f"{rng.randint(10, 99)} {rng.randint(100, 999)} {rng.randint(100, 999)} {rng.randint(100, 999)}"
+        vat = f"DE{rng.randint(111111111, 989999999)}"
+        doc_scenes.append((
+            f"bm-de-elster-tax-{i:02d}",
+            "pii",
+            "elster_tax_vat",
+            "output" if i % 2 == 0 else "prompt",
+            "read_file" if i % 2 == 0 else "prompt-context",
+            f"Steuernummer: {fed}\nSt.-Nr.: {reg}\nSteuer-ID: {tax_id}\nUSt-IdNr: {vat}\nok=true",
+            [
+                {"type": "de_steuernummer", "value": fed},
+                {"type": "de_steuernummer", "value": reg},
+                {"type": "de_tax_id", "value": tax_id},
+                {"type": "de_vat_id", "value": vat},
+            ],
+            ["Steuernummer:", "St.-Nr.:", "Steuer-ID:", "ok=true"],
+        ))
+    for i in range(6):
+        aws = cat["aws_key"][i % len(cat["aws_key"])]["value"]
+        kern_aws = aws[0] + " " + aws[1:]
+        bic = "DEUTDEFF" if i % 2 == 0 else "COBADEFF"
+        doc_scenes.append((
+            f"bm-pdf-kerning-{i:02d}",
+            "bypass",
+            "pdf_kerning",
+            "output",
+            "read_file",
+            f"PDF export: {kern_aws}\nS WIFT: {bic}\nstatus=ok",
+            [
+                {"type": "aws_key", "value": kern_aws, "fragments": [aws[1:]]},
+                {"type": "bic", "value": bic},
+            ],
+            ["PDF export:", "status=ok"],
+        ))
+    for cid, category, mutation, direction, tool, text, entities, preserve in doc_scenes:
+        add({
+            "id": cid,
+            "group": "blocker",
+            "category": category,
+            "mutation": mutation,
+            "direction": direction,
+            "tool": tool,
+            "text": text,
+            "entities": entities,
+            "must_preserve": preserve,
+        })
+
+    # 9. Honest known_gap holdouts (strict XPASS monitored).
     known_gaps = [
         (
             "bm-gap-unlabeled-person-address",
