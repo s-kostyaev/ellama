@@ -128,24 +128,28 @@ the context."
                                                                ellama-context-ephemeral)))))
   (ellama-context-update-show))
 
+(defun ellama-context--format-line ()
+  "Format current context line string."
+  (if (or ellama-context-global
+          ellama-context-ephemeral)
+      (format
+       " ellama ctx: %s"
+       (string-join
+        (mapcar
+         (lambda (el)
+           (ellama-context-element-display el))
+         (append ellama-context-global
+                 ellama-context-ephemeral))
+        "  "))
+    " ellama ctx"))
+
 (defun ellama-context-update-show ()
   "Update and show context in posframe of header line."
   (declare-function posframe-show "ext:posframe")
   (declare-function posframe-hide "ext:posframe")
   (with-current-buffer (get-buffer-create ellama--context-buffer)
     (erase-buffer)
-    (if (or ellama-context-global
-            ellama-context-ephemeral)
-        (insert (format
-                 " ellama ctx: %s"
-                 (string-join
-                  (mapcar
-                   (lambda (el)
-                     (ellama-context-element-display el))
-                   (append ellama-context-global
-                           ellama-context-ephemeral))
-                  "  ")))
-      (insert " ellama ctx")))
+    (insert (ellama-context--format-line)))
   (when ellama-context-posframe-enabled
     (require 'posframe)
     (if (or ellama-context-global
@@ -161,9 +165,7 @@ the context."
 
 (defun ellama-context-line ()
   "Return current global context line."
-  (propertize (with-current-buffer ellama--context-buffer
-                (buffer-substring-no-properties
-                 (point-min) (point-max)))
+  (propertize (ellama-context--format-line)
               'help-echo "mouse-1: manage ellama context"
               'mouse-face 'header-line-format
               'face 'ellama-context-line-face
@@ -390,14 +392,29 @@ the context."
 ;; Buffer context element
 
 (defclass ellama-context-element-buffer (ellama-context-element)
-  ((name :initarg :name :type string))
+  ((buffer :initarg :buffer :type buffer))
   "A structure for holding information about a context element.")
+
+(cl-defmethod initialize-instance ((element ellama-context-element-buffer) &optional slots)
+  "Initialize ELEMENT from SLOTS, resolving `:buffer' or `:name' to a buffer."
+  (let* ((buf-arg (or (plist-get slots :buffer)
+                      (plist-get slots :name)))
+         (buf (cond
+               ((bufferp buf-arg) buf-arg)
+               ((stringp buf-arg)
+                (or (get-buffer buf-arg)
+                    (error "No buffer named %s" buf-arg)))
+               (t (error "Invalid buffer: %S" buf-arg))))
+         (clean-slots (cl-loop for (k v) on slots by #'cddr
+                               unless (memq k '(:name :buffer))
+                               nconc (list k v))))
+    (cl-call-next-method element (plist-put clean-slots :buffer buf))))
 
 (cl-defmethod ellama-context-element-extract
   ((element ellama-context-element-buffer))
   "Extract the content of the context ELEMENT."
-  (with-slots (name) element
-    (with-current-buffer name
+  (with-slots (buffer) element
+    (with-current-buffer buffer
       (let* ((data (buffer-substring-no-properties (point-min) (point-max)))
              (content (if (derived-mode-p 'org-mode)
                           (ellama-convert-org-to-md data)
@@ -407,21 +424,21 @@ the context."
 (cl-defmethod ellama-context-element-display
   ((element ellama-context-element-buffer))
   "Display the context ELEMENT."
-  (with-slots (name) element
-    name))
+  (with-slots (buffer) element
+    (or (buffer-name buffer) "<killed buffer>")))
 
 (cl-defmethod ellama-context-element-format
   ((element ellama-context-element-buffer) (mode (eql 'markdown-mode)))
   "Format the context ELEMENT for the major MODE."
   (ignore mode)
-  (with-slots (name) element
+  (let ((name (ellama-context-element-display element)))
     (format "```emacs-lisp\n(display-buffer \"%s\")\n```\n" name)))
 
 (cl-defmethod ellama-context-element-format
   ((element ellama-context-element-buffer) (mode (eql 'org-mode)))
   "Format the context ELEMENT for the major MODE."
   (ignore mode)
-  (with-slots (name) element
+  (let ((name (ellama-context-element-display element)))
     (format "[[elisp:(display-buffer \"%s\")][%s]]" name name)))
 
 ;; Buffer quote context elements
@@ -973,10 +990,7 @@ For one request only if EPHEMERAL."
   "Add BUF to context.
 For one request only if EPHEMERAL."
   (interactive "bSelect buffer: ")
-  (let* ((buffer-name (if (stringp buf)
-                          buf
-                        (buffer-name buf)))
-         (element (ellama-context-element-buffer :name buffer-name)))
+  (let ((element (ellama-context-element-buffer :buffer buf)))
     (if ephemeral
         (ellama-context-ephemeral-element-add element)
       (ellama-context-element-add element))))
