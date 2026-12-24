@@ -1,3 +1,11 @@
+* Version 1.39.1
+- Track buffer objects instead of buffer name strings in
+  ~ellama-context-element-buffer~ so buffers renamed by ~uniquify~ or
+  ~rename-buffer~ remain readable, formatted with their current name, and
+  deduplicated when added again. ~ellama-context-line~ now formats the active
+  context directly so renamed buffers update in the header and mode line and
+  killed buffers display safely as ~<killed buffer>~.
+
 * Version 1.39.0
 - Add PDF kerning index-map normalization (~ellama-tools-dlp--dekern-with-map~)
   to tool DLP so uppercase tokens and labels split by PDF extraction spaces

@@ -175,6 +175,100 @@
     (let ((element (ellama-context-element-buffer :name (buffer-name))))
       (should (equal "123" (ellama-context-element-extract element))))))
 
+(ert-deftest test-ellama-context-element-buffer-tracks-rename ()
+  (let ((buf (generate-new-buffer "PostsController.php")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (insert "<?php class PostsController {}"))
+          (let ((element (ellama-context-element-buffer :name (buffer-name buf))))
+            (with-current-buffer buf
+              (rename-buffer "PostsController.php<Controller>" t))
+            (let ((new-name (buffer-name buf)))
+              (should (equal "<?php class PostsController {}"
+                             (ellama-context-element-extract element)))
+              (should (equal new-name
+                             (ellama-context-element-display element)))
+              (should (equal (format "```emacs-lisp\n(display-buffer \"%s\")\n```\n"
+                                     new-name)
+                             (ellama-context-element-format element 'markdown-mode)))
+              (should (equal (format "[[elisp:(display-buffer \"%s\")][%s]]"
+                                     new-name new-name)
+                             (ellama-context-element-format element 'org-mode))))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest test-ellama-context-buffer-uniquify-rename-and-status-line ()
+  (require 'uniquify)
+  (let* ((tmp-dir (make-temp-file "ellama-ctx-uniquify-" t))
+         (ctrl-dir (expand-file-name "Controller" tmp-dir))
+         (admin-dir (expand-file-name "Admin" ctrl-dir))
+         (file1 (expand-file-name "PostsController.php" ctrl-dir))
+         (file2 (expand-file-name "PostsController.php" admin-dir))
+         (ellama-context-global nil)
+         (ellama-context-ephemeral nil)
+         (ellama-context-posframe-enabled nil)
+         (uniquify-buffer-name-style 'post-forward-angle-brackets)
+         buf1 buf2)
+    (make-directory admin-dir t)
+    (with-temp-file file1
+      (insert "controller-v1"))
+    (with-temp-file file2
+      (insert "admin-controller-v2"))
+    (unwind-protect
+        (progn
+          (setq buf1 (find-file-noselect file1))
+          (let ((orig-name (buffer-name buf1)))
+            (ellama-context-add-buffer orig-name)
+            (should (string-match-p (regexp-quote orig-name)
+                                    (ellama-context-line)))
+            (setq buf2 (find-file-noselect file2))
+            (let ((renamed (buffer-name buf1)))
+              (should-not (equal orig-name renamed))
+              (should (equal "Context:\ncontroller-v1\n\nExplain"
+                             (ellama-context-prompt-with-context "Explain")))
+              (should (string-match-p (regexp-quote renamed)
+                                      (ellama-context-line)))
+              ;; Re-adding the same renamed buffer must not duplicate it.
+              (ellama-context-add-buffer renamed)
+              (should (= 1 (length ellama-context-global)))
+              ;; Removing by current display name removes the renamed buffer.
+              (ellama-context--element-remove-by-name renamed)
+              (should (null ellama-context-global)))))
+      (when (buffer-live-p buf1)
+        (kill-buffer buf1))
+      (when (buffer-live-p buf2)
+        (kill-buffer buf2))
+      (delete-directory tmp-dir t))))
+
+(ert-deftest test-ellama-context-line-and-killed-buffer ()
+  (let ((buf (generate-new-buffer "ellama-killed-buf-test"))
+        (ellama-context-global nil)
+        (ellama-context-ephemeral nil)
+        (ellama-context-posframe-enabled nil)
+        other-buf)
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (insert "original"))
+          (let ((orig-name (buffer-name buf)))
+            (ellama-context-add-buffer buf)
+            (kill-buffer buf)
+            ;; Status line and display must not error for killed buffers.
+            (should (stringp (ellama-context-element-display
+                              (car ellama-context-global))))
+            (should (stringp (ellama-context-line)))
+            ;; A new unrelated buffer with the same name must not be read.
+            (setq other-buf (get-buffer-create orig-name))
+            (with-current-buffer other-buf
+              (insert "unrelated"))
+            (should-error (ellama-context-element-extract
+                           (car ellama-context-global)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf))
+      (when (buffer-live-p other-buf)
+        (kill-buffer other-buf)))))
+
 (ert-deftest test-ellama-context-element-extract-file ()
   (let* ((filename (expand-file-name "LICENSE" (locate-dominating-file "." ".git")))
          (element (ellama-context-element-file :name filename)))
