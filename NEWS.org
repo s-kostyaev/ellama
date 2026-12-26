@@ -1,3 +1,19 @@
+* Version 1.40.0
+- Add ~ellama-request-start-hook~, a normal hook run once in the target output
+  buffer right before an LLM request starts in ~ellama-stream~. It does not
+  re-run on tool-result continuations or retries, so callers can record
+  per-buffer state such as request start time and read it in
+  ~ellama-chat-done-callback~.
+- Fix auto-scroll stopping when point moves off-screen in the selected window by
+  calling ~ellama--scroll~ outside ~save-excursion~ in ~ellama--insert~,
+  ~ellama-chat~, ~ellama-plan-and-act~, and agent prompt and status helpers.
+- Pause auto-scroll automatically whenever the window point moves away from the
+  insertion point (via keyboard navigation, mouse clicks, or trackpad/wheel
+  scrolling) and resume when point returns to the end of output.
+  ~ellama--scroll~ now checks buffer-local ~ellama--stop-scroll~ consistently,
+  new chat turns clear ~ellama--stop-scroll~, and ~ellama-disable-scroll~
+  handles zero-argument calls and wheel events safely.
+
 * Version 1.39.1
 - Track buffer objects instead of buffer name strings in
   ~ellama-context-element-buffer~ so buffers renamed by ~uniquify~ or
