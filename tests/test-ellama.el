@@ -3934,6 +3934,49 @@ region, season, or type)! 🍎🍊"))))
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
+(ert-deftest test-ellama-request-start-hook-runs-once-before-llm-call ()
+  (let* ((buffer (generate-new-buffer " *ellama-start-hook-test*"))
+         (provider (make-llm-fake :chat-action-func (lambda () "ok")))
+         (ellama-response-process-method 'streaming)
+         (ellama-spinner-enabled nil)
+         (ellama-fill-paragraphs nil)
+         (events nil)
+         (stream-callbacks nil)
+         (hook-fn (lambda ()
+                    (push (list 'start (current-buffer)) events)
+                    (setq-local ellama-test-start-marker 'recorded)))
+         (ellama-request-start-hook (list hook-fn))
+         (ellama-chat-done-callback
+          (lambda (text)
+            (push (list 'done (current-buffer)
+                        (bound-and-true-p ellama-test-start-marker)
+                        text)
+                  events))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'llm-chat-streaming)
+                   (lambda (_provider _prompt _partial response-cb _err-cb &optional _multi)
+                     (push (list 'llm (current-buffer)) events)
+                     (push response-cb stream-callbacks)
+                     'fake-request)))
+          (ellama-stream "Hello"
+                         :buffer buffer
+                         :provider provider
+                         :on-done #'ellama-chat-done)
+          (should (= (length stream-callbacks) 1))
+          ;; Tool-result continuation must not re-fire the start hook.
+          (funcall (car stream-callbacks)
+                   '(:text "Checking"
+                           :tool-results (("read_file" . "ok"))))
+          (should (= (length stream-callbacks) 2))
+          (funcall (car stream-callbacks) '(:text "Final answer"))
+          (should (equal (nreverse events)
+                         (list (list 'start buffer)
+                               (list 'llm buffer)
+                               (list 'llm buffer)
+                               (list 'done buffer 'recorded "Final answer")))))
+      (when (buffer-live-p buffer)
+        (kill-buffer buffer)))))
+
 (provide 'test-ellama)
 
 ;;; test-ellama.el ends here

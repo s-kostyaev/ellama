@@ -606,6 +606,12 @@ Input ends with `# User:` → Output ends with translated `# User:`"
   "LLM provider for data extraction."
   :type '(sexp :validate llm-standard-provider-p))
 
+(defcustom ellama-request-start-hook nil
+  "Hook run right before an LLM request starts in `ellama-stream'.
+Each function is called with no arguments with the target output buffer
+current."
+  :type 'hook)
+
 (defcustom ellama-chat-done-callback nil
   "Callback that will be called on ellama chat response generation done.
 It should be a function with single argument generated text string."
@@ -4234,6 +4240,7 @@ failure (with BUFFER current).
                  (ellama--normalize-prompt-tool-use-args llm-prompt)
                  (when (not request-started)
                    (setq request-started t)
+                   (run-hooks 'ellama-request-start-hook)
                    (setq ellama--change-group (prepare-change-group))
                    (activate-change-group ellama--change-group)
                    (when replace-region-p
