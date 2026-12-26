@@ -55,6 +55,7 @@
 (declare-function ellama-get-nick-prefix-for-mode "ellama" ())
 (declare-function ellama--fill-long-lines "ellama" (string))
 (declare-function ellama--scroll "ellama" (&optional buffer point))
+(declare-function ellama--window-following-p "ellama" (buffer pos))
 (declare-function ellama-image-file-p "ellama" (file-name))
 (declare-function ellama--image-mime-type "ellama" (file-name))
 (declare-function ellama-audio-file-p "ellama" (file-name))
@@ -7148,7 +7149,9 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
   "Insert visible plan-and-act note with TITLE and BODY into BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (let (scroll-point)
+      (let ((should-scroll
+             (ellama--window-following-p buffer (point-max)))
+            scroll-point)
         (save-excursion
           (goto-char (point-max))
           (unless (bobp)
@@ -7163,7 +7166,8 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                   (or body "")
                   "\n\n")
           (setq scroll-point (point)))
-        (ellama--scroll buffer scroll-point)))))
+        (when should-scroll
+          (ellama--scroll buffer scroll-point))))))
 
 (defun ellama-tools--agent-insert-state (session buffer title)
   "Insert SESSION plan-and-act state into BUFFER with TITLE."
@@ -7363,24 +7367,27 @@ result/blocked fields instead."
 (defun ellama-tools--insert-agent-prompt (buffer prompt)
   "Insert controller PROMPT into BUFFER and return insertion point."
   (with-current-buffer buffer
-    (let ((insert-point
-           (save-excursion
-             (goto-char (point-max))
-             (unless (bobp)
-               (unless (bolp)
-                 (insert "\n"))
-               (unless (save-excursion
-                         (forward-line -1)
-                         (looking-at-p "[[:space:]]*$"))
-                 (insert "\n")))
-             (insert (ellama-get-nick-prefix-for-mode)
-                     " Agent controller:\n"
-                     (ellama--fill-long-lines prompt)
-                     "\n\n"
-                     (ellama-get-nick-prefix-for-mode)
-                     " " ellama-assistant-nick ":\n")
-             (point))))
-      (ellama--scroll buffer insert-point)
+    (let* ((should-scroll
+            (ellama--window-following-p buffer (point-max)))
+           (insert-point
+            (save-excursion
+              (goto-char (point-max))
+              (unless (bobp)
+                (unless (bolp)
+                  (insert "\n"))
+                (unless (save-excursion
+                          (forward-line -1)
+                          (looking-at-p "[[:space:]]*$"))
+                  (insert "\n")))
+              (insert (ellama-get-nick-prefix-for-mode)
+                      " Agent controller:\n"
+                      (ellama--fill-long-lines prompt)
+                      "\n\n"
+                      (ellama-get-nick-prefix-for-mode)
+                      " " ellama-assistant-nick ":\n")
+              (point))))
+      (when should-scroll
+        (ellama--scroll buffer insert-point))
       insert-point)))
 
 (defun ellama-tools--agent-apply-text-update (session text)
@@ -7623,22 +7630,25 @@ SYSTEM and TOOLS can override the stored runtime values."
   "Insert sub-agent DESCRIPTION into BUFFER as a main-agent turn.
 Return insertion point for sub-agent response."
   (with-current-buffer buffer
-    (let ((insert-point
-           (save-excursion
-             (goto-char (point-max))
-             (let ((prefix (ellama-get-nick-prefix-for-mode)))
-               (unless (bobp)
-                 (unless (bolp)
-                   (insert "\n"))
-                 (unless (save-excursion
-                           (forward-line -1)
-                           (looking-at-p "[[:space:]]*$"))
-                   (insert "\n")))
-               (insert prefix " Main agent:\n"
-                       (ellama--fill-long-lines description) "\n\n"
-                       prefix " " ellama-assistant-nick ":\n")
-               (point)))))
-      (ellama--scroll buffer insert-point)
+    (let* ((should-scroll
+            (ellama--window-following-p buffer (point-max)))
+           (insert-point
+            (save-excursion
+              (goto-char (point-max))
+              (let ((prefix (ellama-get-nick-prefix-for-mode)))
+                (unless (bobp)
+                  (unless (bolp)
+                    (insert "\n"))
+                  (unless (save-excursion
+                            (forward-line -1)
+                            (looking-at-p "[[:space:]]*$"))
+                    (insert "\n")))
+                (insert prefix " Main agent:\n"
+                        (ellama--fill-long-lines description) "\n\n"
+                        prefix " " ellama-assistant-nick ":\n")
+                (point)))))
+      (when should-scroll
+        (ellama--scroll buffer insert-point))
       insert-point)))
 
 (defun ellama-tools--subagent-session-id (session)

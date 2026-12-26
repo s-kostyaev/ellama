@@ -3532,17 +3532,35 @@ MSG is a text that will be included in the resulting system message."
   "Disable auto scroll.
 EVENT is an argument for mweel scroll."
   (declare-function mwheel-event-window "mwheel")
-  (with-current-buffer
-      (window-buffer
-       (if (windowp (caadar event))
-           (caadar event)
-         (mwheel-event-window event)))
-    (setq ellama--stop-scroll t)))
+  (let* ((ev (car event))
+         (win (cond
+               ((windowp (caadar event)) (caadar event))
+               ((and ev (fboundp 'mwheel-event-window))
+                (mwheel-event-window ev))
+               (t (selected-window)))))
+    (when (window-live-p win)
+      (with-current-buffer (window-buffer win)
+        (setq ellama--stop-scroll t)))))
 
 ;;;###autoload
 (defun ellama-enable-scroll (&rest _)
   "Enable auto scroll."
   (setq ellama--stop-scroll nil))
+
+(defun ellama--window-following-p (buffer pos)
+  "Return non-nil if BUFFER should auto-scroll after inserting at POS.
+When BUFFER is displayed in a window, return non-nil only if that
+window's point is at POS (or `point-max' for chat buffers)."
+  (if-let* ((window (get-buffer-window buffer)))
+      (let ((win-pt (if (eq window (selected-window))
+                        (with-current-buffer buffer
+                          (point))
+                      (window-point window))))
+        (or (= win-pt pos)
+            (and (ellama-chat-buffer-p buffer)
+                 (= win-pt (with-current-buffer buffer
+                             (point-max))))))
+    t))
 
 (defun ellama-max-common-prefix (s1 s2)
   "Return the maximum common prefix of strings S1 and S2."
@@ -3596,7 +3614,9 @@ FILTER is a function for text transformation."
                     text)))
         (when (not (string-empty-p text))
           (with-current-buffer buffer
-            (let (scrolled-point)
+            (let ((should-scroll
+                   (ellama--window-following-p buffer end-marker))
+                  scrolled-point)
               (save-excursion
                 (goto-char end-marker)
                 (let* ((filtered-text
@@ -3659,7 +3679,10 @@ FILTER is a function for text transformation."
                             (setq scrolled-point end-marker)
                             (setq safe-common-prefix (ellama--string-without-last-two-lines common-prefix))
                             (setq previous-filtered-text filtered-text))))))
-              (when (and scrolled-point ellama-auto-scroll (not ellama--stop-scroll))
+              (when (and scrolled-point
+                         should-scroll
+                         ellama-auto-scroll
+                         (not ellama--stop-scroll))
                 (ellama--scroll buffer scrolled-point)))))))))
 
 (defun ellama--handle-partial (insert-text insert-reasoning reasoning-buffer)
@@ -4354,13 +4377,16 @@ programmatically scrolling the buffer during text generation."
 (defun ellama-chat-done (text &optional on-done)
   "Chat done.
 Will call `ellama-chat-done-callback' and ON-DONE on TEXT."
-  (save-excursion
-    (goto-char (point-max))
-    (insert "\n\n" (ellama-get-nick-prefix-for-mode) " " ellama-user-nick ":\n")
-    (when (and ellama-session-auto-save
-               buffer-file-name)
-      (save-buffer)))
-  (ellama--scroll)
+  (let ((should-scroll
+         (ellama--window-following-p (current-buffer) (point-max))))
+    (save-excursion
+      (goto-char (point-max))
+      (insert "\n\n" (ellama-get-nick-prefix-for-mode) " " ellama-user-nick ":\n")
+      (when (and ellama-session-auto-save
+                 buffer-file-name)
+        (save-buffer)))
+    (when should-scroll
+      (ellama--scroll)))
   (when ellama-chat-done-callback
     (funcall ellama-chat-done-callback text))
   (when on-done
@@ -4676,6 +4702,7 @@ the full response text when the request completes (with BUFFER current)."
        (when ellama-chat-display-action-function
          `((ignore . (,ellama-chat-display-action-function)))))
       (with-current-buffer buffer
+        (setq ellama--stop-scroll nil)
         (save-excursion
           (goto-char (point-max))
           (let ((display-prompt
@@ -4788,6 +4815,7 @@ after compaction."
      (when ellama-chat-display-action-function
        `((ignore . (,ellama-chat-display-action-function)))))
     (with-current-buffer buffer
+      (setq ellama--stop-scroll nil)
       (save-excursion
         (goto-char (point-max))
         (if (equal (point-min) (point-max))
@@ -4855,6 +4883,7 @@ after compaction."
                         (ellama-convert-org-to-md message)
                       message)))
     (ellama--ensure-session-request-idle session (current-buffer))
+    (setq ellama--stop-scroll nil)
     (goto-char (point-max))
     (insert "\n\n")
     (when (or ellama-context-global ellama-context-ephemeral)
