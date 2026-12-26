@@ -6,7 +6,7 @@
 ;; URL: http://github.com/s-kostyaev/ellama
 ;; Keywords: help local tools
 ;; Package-Requires: ((emacs "28.1") (llm "0.33.0") (plz "0.8") (transient "0.7") (compat "29.1") (yaml "1.2.3"))
-;; Version: 1.39.1
+;; Version: 1.40.0
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;; Created: 8th Oct 2023
 
@@ -605,6 +605,12 @@ Input ends with `# User:` → Output ends with translated `# User:`"
 (defcustom ellama-extraction-provider nil
   "LLM provider for data extraction."
   :type '(sexp :validate llm-standard-provider-p))
+
+(defcustom ellama-request-start-hook nil
+  "Hook run right before an LLM request starts in `ellama-stream'.
+Each function is called with no arguments with the target output buffer
+current."
+  :type 'hook)
 
 (defcustom ellama-chat-done-callback nil
   "Callback that will be called on ellama chat response generation done.
@@ -3526,17 +3532,35 @@ MSG is a text that will be included in the resulting system message."
   "Disable auto scroll.
 EVENT is an argument for mweel scroll."
   (declare-function mwheel-event-window "mwheel")
-  (with-current-buffer
-      (window-buffer
-       (if (windowp (caadar event))
-           (caadar event)
-         (mwheel-event-window event)))
-    (setq ellama--stop-scroll t)))
+  (let* ((ev (car event))
+         (win (cond
+               ((windowp (caadar event)) (caadar event))
+               ((and ev (fboundp 'mwheel-event-window))
+                (mwheel-event-window ev))
+               (t (selected-window)))))
+    (when (window-live-p win)
+      (with-current-buffer (window-buffer win)
+        (setq ellama--stop-scroll t)))))
 
 ;;;###autoload
 (defun ellama-enable-scroll (&rest _)
   "Enable auto scroll."
   (setq ellama--stop-scroll nil))
+
+(defun ellama--window-following-p (buffer pos)
+  "Return non-nil if BUFFER should auto-scroll after inserting at POS.
+When BUFFER is displayed in a window, return non-nil only if that
+window's point is at POS (or `point-max' for chat buffers)."
+  (if-let* ((window (get-buffer-window buffer)))
+      (let ((win-pt (if (eq window (selected-window))
+                        (with-current-buffer buffer
+                          (point))
+                      (window-point window))))
+        (or (= win-pt pos)
+            (and (ellama-chat-buffer-p buffer)
+                 (= win-pt (with-current-buffer buffer
+                             (point-max))))))
+    t))
 
 (defun ellama-max-common-prefix (s1 s2)
   "Return the maximum common prefix of strings S1 and S2."
@@ -3590,33 +3614,57 @@ FILTER is a function for text transformation."
                     text)))
         (when (not (string-empty-p text))
           (with-current-buffer buffer
-            (save-excursion
-              (goto-char end-marker)
-              (let* ((filtered-text
-                      (funcall filter text))
-                     (use-hard-newlines t)
-                     (valid-safe-common-prefix
-                      (if (and
-                           (string-prefix-p safe-common-prefix filtered-text)
-                           (string-prefix-p safe-common-prefix
-                                            previous-filtered-text))
-                          safe-common-prefix
-                        ""))
-                     (common-prefix (concat
-                                     valid-safe-common-prefix
-                                     (ellama-max-common-prefix
-                                      (string-remove-prefix
+            (let ((should-scroll
+                   (ellama--window-following-p buffer end-marker))
+                  scrolled-point)
+              (save-excursion
+                (goto-char end-marker)
+                (let* ((filtered-text
+                        (funcall filter text))
+                       (use-hard-newlines t)
+                       (valid-safe-common-prefix
+                        (if (and
+                             (string-prefix-p safe-common-prefix filtered-text)
+                             (string-prefix-p safe-common-prefix
+                                              previous-filtered-text))
+                            safe-common-prefix
+                          ""))
+                       (common-prefix (concat
                                        valid-safe-common-prefix
-                                       filtered-text)
-                                      (string-remove-prefix
-                                       valid-safe-common-prefix
-                                       previous-filtered-text))))
-                     (wrong-chars-cnt (- (length previous-filtered-text)
-                                         (length common-prefix)))
-                     (delta (string-remove-prefix common-prefix filtered-text)))
-                (if (> wrong-chars-cnt 0)
-                    ;; shortcut works
-                    (progn
+                                       (ellama-max-common-prefix
+                                        (string-remove-prefix
+                                         valid-safe-common-prefix
+                                         filtered-text)
+                                        (string-remove-prefix
+                                         valid-safe-common-prefix
+                                         previous-filtered-text))))
+                       (wrong-chars-cnt (- (length previous-filtered-text)
+                                           (length common-prefix)))
+                       (delta (string-remove-prefix common-prefix filtered-text)))
+                  (if (> wrong-chars-cnt 0)
+                      ;; shortcut works
+                      (progn
+                        (delete-char (- wrong-chars-cnt))
+                        (when delta (insert (propertize delta 'hard t))
+                              (when (ellama--fill-streaming-response-p delta)
+                                (if (not (derived-mode-p 'org-mode))
+                                    (fill-paragraph)
+                                  (when (not (save-excursion
+                                               (re-search-backward
+                                                "#\\+BEGIN_SRC"
+                                                beg-marker t)))
+                                    (org-fill-paragraph))))
+                              (set-marker end-marker (point))
+                              (setq scrolled-point end-marker)
+                              (setq safe-common-prefix (ellama--string-without-last-two-lines common-prefix))
+                              (setq previous-filtered-text filtered-text)))
+                    ;; shortcut doesn't work -> heavy computations
+                    (let* ((common-prefix (ellama-max-common-prefix
+                                           filtered-text
+                                           previous-filtered-text))
+                           (wrong-chars-cnt (- (length previous-filtered-text)
+                                               (length common-prefix)))
+                           (delta (string-remove-prefix common-prefix filtered-text)))
                       (delete-char (- wrong-chars-cnt))
                       (when delta (insert (propertize delta 'hard t))
                             (when (ellama--fill-streaming-response-p delta)
@@ -3628,32 +3676,14 @@ FILTER is a function for text transformation."
                                               beg-marker t)))
                                   (org-fill-paragraph))))
                             (set-marker end-marker (point))
-                            (when (and ellama-auto-scroll (not ellama--stop-scroll))
-                              (ellama--scroll buffer end-marker))
+                            (setq scrolled-point end-marker)
                             (setq safe-common-prefix (ellama--string-without-last-two-lines common-prefix))
-                            (setq previous-filtered-text filtered-text)))
-                  ;; shortcut doesn't work -> heavy computations
-                  (let* ((common-prefix (ellama-max-common-prefix
-                                         filtered-text
-                                         previous-filtered-text))
-                         (wrong-chars-cnt (- (length previous-filtered-text)
-                                             (length common-prefix)))
-                         (delta (string-remove-prefix common-prefix filtered-text)))
-                    (delete-char (- wrong-chars-cnt))
-                    (when delta (insert (propertize delta 'hard t))
-                          (when (ellama--fill-streaming-response-p delta)
-                            (if (not (derived-mode-p 'org-mode))
-                                (fill-paragraph)
-                              (when (not (save-excursion
-                                           (re-search-backward
-                                            "#\\+BEGIN_SRC"
-                                            beg-marker t)))
-                                (org-fill-paragraph))))
-                          (set-marker end-marker (point))
-                          (when (and ellama-auto-scroll (not ellama--stop-scroll))
-                            (ellama--scroll buffer end-marker))
-                          (setq safe-common-prefix (ellama--string-without-last-two-lines common-prefix))
-                          (setq previous-filtered-text filtered-text))))))))))))
+                            (setq previous-filtered-text filtered-text))))))
+              (when (and scrolled-point
+                         should-scroll
+                         ellama-auto-scroll
+                         (not ellama--stop-scroll))
+                (ellama--scroll buffer scrolled-point)))))))))
 
 (defun ellama--handle-partial (insert-text insert-reasoning reasoning-buffer)
   "Handle partial LLM callback.
@@ -4233,6 +4263,7 @@ failure (with BUFFER current).
                  (ellama--normalize-prompt-tool-use-args llm-prompt)
                  (when (not request-started)
                    (setq request-started t)
+                   (run-hooks 'ellama-request-start-hook)
                    (setq ellama--change-group (prepare-change-group))
                    (activate-change-group ellama--change-group)
                    (when replace-region-p
@@ -4335,6 +4366,7 @@ Go to POINT before start scrolling if provided.  A function for
 programmatically scrolling the buffer during text generation."
   (when-let* ((ellama-auto-scroll)
               (buf (or buffer (current-buffer)))
+              ((not (buffer-local-value 'ellama--stop-scroll buf)))
               (window (get-buffer-window buf)))
     (with-selected-window window
       (when (ellama-chat-buffer-p buf)
@@ -4345,13 +4377,16 @@ programmatically scrolling the buffer during text generation."
 (defun ellama-chat-done (text &optional on-done)
   "Chat done.
 Will call `ellama-chat-done-callback' and ON-DONE on TEXT."
-  (save-excursion
-    (goto-char (point-max))
-    (insert "\n\n" (ellama-get-nick-prefix-for-mode) " " ellama-user-nick ":\n")
-    (when (and ellama-session-auto-save
-               buffer-file-name)
-      (save-buffer)))
-  (ellama--scroll)
+  (let ((should-scroll
+         (ellama--window-following-p (current-buffer) (point-max))))
+    (save-excursion
+      (goto-char (point-max))
+      (insert "\n\n" (ellama-get-nick-prefix-for-mode) " " ellama-user-nick ":\n")
+      (when (and ellama-session-auto-save
+                 buffer-file-name)
+        (save-buffer)))
+    (when should-scroll
+      (ellama--scroll)))
   (when ellama-chat-done-callback
     (funcall ellama-chat-done-callback text))
   (when on-done
@@ -4667,6 +4702,7 @@ the full response text when the request completes (with BUFFER current)."
        (when ellama-chat-display-action-function
          `((ignore . (,ellama-chat-display-action-function)))))
       (with-current-buffer buffer
+        (setq ellama--stop-scroll nil)
         (save-excursion
           (goto-char (point-max))
           (let ((display-prompt
@@ -4698,7 +4734,8 @@ the full response text when the request completes (with BUFFER current)."
                         (list 'ellama-chat-done donecb)
                       'ellama-chat-done)
            :filter (when (derived-mode-p 'org-mode)
-                     #'ellama--translate-markdown-to-org-filter)))))))
+                     #'ellama--translate-markdown-to-org-filter)))
+        (ellama--scroll buffer)))))
 
 ;;;###autoload
 (defun ellama-plan-and-act (prompt &optional create-session &rest args)
@@ -4778,6 +4815,7 @@ after compaction."
      (when ellama-chat-display-action-function
        `((ignore . (,ellama-chat-display-action-function)))))
     (with-current-buffer buffer
+      (setq ellama--stop-scroll nil)
       (save-excursion
         (goto-char (point-max))
         (if (equal (point-min) (point-max))
@@ -4793,7 +4831,6 @@ after compaction."
            (ellama--fill-long-lines prompt) "\n\n"
            (ellama-get-nick-prefix-for-mode)
            " " ellama-assistant-nick ":\n"))
-        (ellama--scroll buffer)
         (let* ((agent
                 (if (and (not create-session)
                          (ellama-tools-agent-active-p session))
@@ -4815,7 +4852,8 @@ after compaction."
            :on-error errcb
            :on-done donecb
            :filter (when (derived-mode-p 'org-mode)
-                     #'ellama--translate-markdown-to-org-filter)))))))
+                     #'ellama--translate-markdown-to-org-filter))))
+      (ellama--scroll buffer))))
 
 ;;;###autoload
 (defun ellama-chat-with-system-from-buffer ()
@@ -4845,6 +4883,7 @@ after compaction."
                         (ellama-convert-org-to-md message)
                       message)))
     (ellama--ensure-session-request-idle session (current-buffer))
+    (setq ellama--stop-scroll nil)
     (goto-char (point-max))
     (insert "\n\n")
     (when (or ellama-context-global ellama-context-ephemeral)

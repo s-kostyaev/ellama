@@ -706,6 +706,8 @@ File: ellama.info,  Node: Sessions and Naming,  Next: Task Providers and Media, 
    • ‘ellama-name-prompt-words-count’: Count of words in prompt to
      generate name.
    • Prompt templates for every command.
+   • ‘ellama-request-start-hook’: Hook run in the target buffer right
+     before an LLM request starts in ‘ellama-stream’.
    • ‘ellama-chat-done-callback’: Callback that will be called on ellama
 chat response generation done.  It should be a function with single
 argument generated text string.
@@ -3282,56 +3284,56 @@ Node: Configuration26740
 Node: Option Reference27335
 Node: Core Behavior and Providers27864
 Node: Sessions and Naming29474
-Node: Task Providers and Media32890
-Node: Display Context and Reasoning33823
-Node: Blueprints Prompts and Conversion36926
-Node: Tool Prompts and Edit Behavior38227
-Node: DLP and Irreversible Actions39054
-Node: Transient Menus Community Prompts and Diagnostics41285
-Node: Tool Access and Sandboxing42715
-Node: Task Templates Blueprints and Skills46603
-Node: Agent and Subagent Loops47982
-Node: Session Provider Keys49441
-Node: Session Compaction50886
-Node: Image Input53936
-Node: Audio Input56251
-Node: macOS microphone permission58919
-Node: Task Tool Subagents61080
-Node: Plan-and-Act Agent Loop66053
-Node: Edit Tool Shell Hooks68634
-Node: DLP for Tool Input/Output70927
-Node: How Ellama handles findings82778
-Node: The irreversible-action decision model84136
-Node: File overwrites and backups89618
-Node: Moving files to the trash92149
-Node: SRT Filesystem Policy for Tools101421
-Node: Context Management107092
-Node: Transient Menus for Context Management108160
-Node: Managing the Context110234
-Node: Considerations111009
-Node: Minor modes111336
-Node: ellama-context-header-line-mode111848
-Node: ellama-context-header-line-global-mode112466
-Node: ellama-context-mode-line-mode112870
-Node: ellama-context-mode-line-global-mode113449
-Node: ellama-session-header-line-mode113843
-Node: ellama-session-mode-line-mode114347
-Node: Using Blueprints114774
-Node: Key Components115170
-Node: Creating and Managing115529
-Node: Blueprint Files116167
-Node: Variables116586
-Node: Keymap and Mode116922
-Node: Transient Menus117446
-Node: Running Blueprints Programmatically117960
-Node: MCP Integration118514
-Node: Agent Skills120308
-Node: Directory Structure120707
-Node: Creating a Skill121687
-Node: How It Works122077
-Node: Acknowledgments122483
-Node: Contributions123169
-Node: GNU Free Documentation License123694
+Node: Task Providers and Media33024
+Node: Display Context and Reasoning33957
+Node: Blueprints Prompts and Conversion37060
+Node: Tool Prompts and Edit Behavior38361
+Node: DLP and Irreversible Actions39188
+Node: Transient Menus Community Prompts and Diagnostics41419
+Node: Tool Access and Sandboxing42849
+Node: Task Templates Blueprints and Skills46737
+Node: Agent and Subagent Loops48116
+Node: Session Provider Keys49575
+Node: Session Compaction51020
+Node: Image Input54070
+Node: Audio Input56385
+Node: macOS microphone permission59053
+Node: Task Tool Subagents61214
+Node: Plan-and-Act Agent Loop66187
+Node: Edit Tool Shell Hooks68768
+Node: DLP for Tool Input/Output71061
+Node: How Ellama handles findings82912
+Node: The irreversible-action decision model84270
+Node: File overwrites and backups89752
+Node: Moving files to the trash92283
+Node: SRT Filesystem Policy for Tools101555
+Node: Context Management107226
+Node: Transient Menus for Context Management108294
+Node: Managing the Context110368
+Node: Considerations111143
+Node: Minor modes111470
+Node: ellama-context-header-line-mode111982
+Node: ellama-context-header-line-global-mode112600
+Node: ellama-context-mode-line-mode113004
+Node: ellama-context-mode-line-global-mode113583
+Node: ellama-session-header-line-mode113977
+Node: ellama-session-mode-line-mode114481
+Node: Using Blueprints114908
+Node: Key Components115304
+Node: Creating and Managing115663
+Node: Blueprint Files116301
+Node: Variables116720
+Node: Keymap and Mode117056
+Node: Transient Menus117580
+Node: Running Blueprints Programmatically118094
+Node: MCP Integration118648
+Node: Agent Skills120442
+Node: Directory Structure120841
+Node: Creating a Skill121821
+Node: How It Works122211
+Node: Acknowledgments122617
+Node: Contributions123303
+Node: GNU Free Documentation License123828
 
 End Tag Table
 
