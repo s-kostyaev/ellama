@@ -9473,28 +9473,126 @@ longer live."
                  (plist-get extra :parent-session)
                  (or (ellama-session-id session) ""))))))))))
 
+(defvar-local ellama-tools--subagents-filter-parent-ids nil
+  "List of parent session IDs used when filtering `*Ellama Subagents*'.")
+
+(defvar-local ellama-tools--subagents-filter-active nil
+  "When non-nil, `*Ellama Subagents*' only shows the filtered session.")
+
+(defun ellama-tools--parent-session-ids-for-id (parent-id)
+  "Return list of identifiers (raw, uid, display id) for PARENT-ID."
+  (when (and (stringp parent-id) (not (string-empty-p parent-id)))
+    (let* ((sess (or (and (fboundp 'ellama--active-session-by-uid)
+                          (ellama--active-session-by-uid parent-id))
+                     (and (fboundp 'ellama--active-session-by-id)
+                          (ellama--active-session-by-id parent-id))))
+           (uid (and (ellama-session-p sess)
+                     (ellama-tools--subagent-session-id sess)))
+           (id (and (ellama-session-p sess)
+                    (ellama-session-id sess))))
+      (delete-dups
+       (cl-remove-if-not
+        (lambda (v) (and (stringp v) (not (string-empty-p v))))
+        (list parent-id uid id))))))
+
+(defun ellama-tools--parent-session-label (parent-id)
+  "Return human-readable label for PARENT-ID session."
+  (if (and (stringp parent-id) (not (string-empty-p parent-id)))
+      (let* ((sess (or (and (fboundp 'ellama--active-session-by-uid)
+                            (ellama--active-session-by-uid parent-id))
+                       (and (fboundp 'ellama--active-session-by-id)
+                            (ellama--active-session-by-id parent-id))))
+             (raw (or (and (ellama-session-p sess)
+                           (ellama-session-id sess))
+                      parent-id)))
+        (ellama-tools--format-single-line-preview raw 22))
+    "-"))
+
+(defun ellama-tools--subagents-capture-filter-ids ()
+  "Capture parent session IDs from the calling buffer for optional filtering."
+  (cond
+   ((derived-mode-p 'ellama-tools-subagents-mode)
+    ellama-tools--subagents-filter-parent-ids)
+   (ellama-tools--subagent-output-entry
+    (ellama-tools--parent-session-ids-for-id
+     (plist-get ellama-tools--subagent-output-entry :parent-session)))
+   ((and (boundp 'ellama--current-session)
+         (ellama-session-p ellama--current-session))
+    (let ((extra (ellama-session-extra ellama--current-session)))
+      (if (and (plistp extra) (plist-get extra :subagent))
+          (ellama-tools--parent-session-ids-for-id
+           (plist-get extra :parent-session))
+        (ellama-tools--current-parent-session-ids))))
+   (t
+    (ellama-tools--current-parent-session-ids))))
+
+(defun ellama-tools--subagent-matches-parent-ids-p (entry parent-ids)
+  "Return non-nil when subagent ENTRY belongs to one of PARENT-IDS."
+  (when-let* ((parent (plist-get entry :parent-session)))
+    (let ((entry-ids (ellama-tools--parent-session-ids-for-id parent)))
+      (cl-some (lambda (id) (member id parent-ids)) entry-ids))))
+
+(defun ellama-tools--subagents-toggle-filter ()
+  "Toggle filtering `*Ellama Subagents*' by current parent session."
+  (interactive)
+  (unless (derived-mode-p 'ellama-tools-subagents-mode)
+    (user-error "Not in an Ellama subagents buffer"))
+  (if ellama-tools--subagents-filter-active
+      (progn
+        (setq ellama-tools--subagents-filter-active nil
+              mode-name "Ellama-Subagents")
+        (tabulated-list-revert)
+        (force-mode-line-update)
+        (message "Ellama: showing all subagents."))
+    (let ((ids (or ellama-tools--subagents-filter-parent-ids
+                   (when-let* ((entry (tabulated-list-get-id)))
+                     (ellama-tools--parent-session-ids-for-id
+                      (plist-get entry :parent-session))))))
+      (unless ids
+        (user-error "No Ellama session to filter by"))
+      (setq ellama-tools--subagents-filter-parent-ids ids
+            ellama-tools--subagents-filter-active t
+            mode-name "Ellama-Subagents[session]")
+      (tabulated-list-revert)
+      (force-mode-line-update)
+      (message "Ellama: filtering subagents by session (%s)."
+               (ellama-tools--parent-session-label (car ids))))))
+
 (defun ellama-tools--subagents-tabulated-entries ()
   "Return `tabulated-list-entries' for `*Ellama Subagents*'."
   (ellama-tools--sync-active-subagents)
-  (let (rows)
+  (let ((filter-ids (and ellama-tools--subagents-filter-active
+                         ellama-tools--subagents-filter-parent-ids))
+        rows)
     (maphash
      (lambda (_id entry)
-       (let* ((id (or (plist-get entry :id) ""))
-              (status (ellama-tools--subagent-entry-status entry))
-              (role (or (plist-get entry :role) "general"))
-              (steps (ellama-tools--subagent-entry-steps entry))
-              (short-desc (ellama-tools--format-single-line-preview
-                           (plist-get entry :description) 120)))
-         (push (cons id
-                     (list entry
-                           (vector
-                            (propertize id 'face 'font-lock-constant-face)
-                            (propertize status
-                                        'face (ellama-tools--status-face status))
-                            (propertize role 'face 'font-lock-keyword-face)
-                            (propertize steps 'face 'font-lock-type-face)
-                            short-desc)))
-               rows)))
+       (when (or (not filter-ids)
+                 (ellama-tools--subagent-matches-parent-ids-p entry filter-ids))
+         (let* ((id (or (plist-get entry :id) ""))
+                (status (ellama-tools--subagent-entry-status entry))
+                (role (or (plist-get entry :role) "general"))
+                (steps (ellama-tools--subagent-entry-steps entry))
+                (parent-id (plist-get entry :parent-session))
+                (parent-label (ellama-tools--parent-session-label parent-id))
+                (parent-live (and parent-id
+                                  (ellama-tools--resolve-parent-session-buffer
+                                   parent-id)))
+                (short-desc (ellama-tools--format-single-line-preview
+                             (plist-get entry :description) 120)))
+           (push (cons id
+                       (list entry
+                             (vector
+                              (propertize id 'face 'font-lock-constant-face)
+                              (propertize status
+                                          'face (ellama-tools--status-face status))
+                              (propertize role 'face 'font-lock-keyword-face)
+                              (propertize steps 'face 'font-lock-type-face)
+                              (propertize parent-label
+                                          'face (if parent-live
+                                                    'font-lock-variable-name-face
+                                                  'shadow))
+                              short-desc)))
+                 rows))))
      ellama-tools--subagents)
     (mapcar #'cdr
             (sort rows (lambda (a b) (string< (car a) (car b)))))))
@@ -9504,6 +9602,7 @@ longer live."
     (set-keymap-parent map tabulated-list-mode-map)
     (define-key map (kbd "n") #'next-line)
     (define-key map (kbd "p") #'previous-line)
+    (define-key map (kbd "f") #'ellama-tools--subagents-toggle-filter)
     (define-key map (kbd "RET") #'ellama-tools--subagents-view-output)
     (define-key map (kbd "<return>") #'ellama-tools--subagents-view-output)
     (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
@@ -9515,13 +9614,14 @@ longer live."
   "Major mode for inspecting active and completed Ellama subagents.
 Use `n' and `p' to move between rows, RET to open the live session
 buffer in the same window (or a read-only summary if closed), `^' to
-jump to the parent session, `S' to sort by column, `g' to refresh, or
-`q' to quit."
+jump to the parent session, `f' to toggle filtering by the current
+session, `S' to sort by column, `g' to refresh, or `q' to quit."
   (setq tabulated-list-format
         [("ID" 6 t)
          ("STATUS" 10 t)
          ("ROLE" 12 t)
          ("STEPS" 8 t)
+         ("PARENT" 22 t)
          ("TASK" 0 t)])
   (setq tabulated-list-padding 1)
   (setq tabulated-list-entries #'ellama-tools--subagents-tabulated-entries)
@@ -9532,12 +9632,21 @@ jump to the parent session, `S' to sort by column, `g' to refresh, or
 (defun ellama-tools-list-subagents ()
   "Display active and completed Ellama subagents in a buffer.
 Press RET on a subagent line to switch to its session buffer in the same
-window, falling back to a read-only output buffer when no longer live."
+window, falling back to a read-only output buffer when no longer live.
+Press `f' to toggle filtering by the current session."
   (interactive)
-  (let ((buf (get-buffer-create "*Ellama Subagents*")))
+  (let ((caller-parent-ids (ellama-tools--subagents-capture-filter-ids))
+        (buf (get-buffer-create "*Ellama Subagents*")))
     (with-current-buffer buf
-      (unless (derived-mode-p 'ellama-tools-subagents-mode)
+      (when (or (not (derived-mode-p 'ellama-tools-subagents-mode))
+                (< (length tabulated-list-format) 6))
         (ellama-tools-subagents-mode))
+      (when caller-parent-ids
+        (setq ellama-tools--subagents-filter-parent-ids caller-parent-ids))
+      (setq mode-name (if (and ellama-tools--subagents-filter-active
+                               ellama-tools--subagents-filter-parent-ids)
+                          "Ellama-Subagents[session]"
+                        "Ellama-Subagents"))
       (tabulated-list-revert))
     (ellama-tools--display-list-buffer
      buf ellama-tools-subagent-list-display-function)))

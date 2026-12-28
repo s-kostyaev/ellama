@@ -8897,13 +8897,14 @@ END_ELLAMA_AGENT_STATE"))
               (should (derived-mode-p 'ellama-tools-subagents-mode))
               (should (derived-mode-p 'tabulated-list-mode))
               (should (string-match-p
-                       "s1[ \t]+running[ \t]+explorer[ \t]+2/15[ \t]+Inspect auth token flow"
+                       "s1[ \t]+running[ \t]+explorer[ \t]+2/15[ \t]+parent-1[ \t]+Inspect auth token flow"
                        (buffer-string)))
               (goto-char (point-min))
               (search-forward "running")
               (should (eq (get-text-property (match-beginning 0) 'face) 'success))
               (goto-char (point-min))
               (search-forward "s1")
+              (should (eq (key-binding (kbd "f")) #'ellama-tools--subagents-toggle-filter))
               (should (eq (key-binding (kbd "n")) #'next-line))
               (should (eq (key-binding (kbd "p")) #'previous-line))
               (should (eq (key-binding (kbd "RET"))
@@ -8973,13 +8974,32 @@ END_ELLAMA_AGENT_STATE"))
                       (search-forward "s1")
                       (ellama-tools-switch-to-parent-session)
                       (should (eq popped parent-buf)))
-                    ;; Pre-existing live subagent buffer is auto-discovered on refresh.
+                    ;; Pre-existing live subagent buffer is auto-discovered on refresh,
+                    ;; and `f' toggles filtering by current parent session.
+                    (let ((other-session (make-ellama-session
+                                          :id "other-sub"
+                                          :extra (list :uid "other-sub-uid"
+                                                       :subagent t
+                                                       :role "coder"
+                                                       :parent-session "parent-2"
+                                                       :max-steps 10))))
+                      (ellama-tools--register-subagent
+                       other-session nil "coder" "parent-2" "Unrelated session task"))
                     (let ((ellama-tools-subagent-list-display-function #'ignore))
-                      (ellama-tools-list-subagents))
+                      (with-current-buffer sub-buf
+                        (ellama-tools-list-subagents)))
                     (with-current-buffer "*Ellama Subagents*"
                       (should (string-match-p
-                               "s2[ \t]+running[ \t]+general[ \t]+0/12[ \t]+sub-live"
-                               (buffer-string))))))
+                               "s3[ \t]+running[ \t]+general[ \t]+0/12[ \t]+parent-1[ \t]+sub-live"
+                               (buffer-string)))
+                      (should (string-match-p "parent-2" (buffer-string)))
+                      ;; Toggle filter ON: hides parent-2, keeps parent-1 subagents.
+                      (ellama-tools--subagents-toggle-filter)
+                      (should (string-match-p "parent-1" (buffer-string)))
+                      (should-not (string-match-p "parent-2" (buffer-string)))
+                      ;; Toggle filter OFF: shows all again.
+                      (ellama-tools--subagents-toggle-filter)
+                      (should (string-match-p "parent-2" (buffer-string))))))
               (when (buffer-live-p parent-buf) (kill-buffer parent-buf))
               (when (buffer-live-p sub-buf) (kill-buffer sub-buf)))))
       (when (buffer-live-p worker-buf) (kill-buffer worker-buf))
