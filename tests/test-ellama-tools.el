@@ -8906,6 +8906,7 @@ END_ELLAMA_AGENT_STATE"))
               (search-forward "s1")
               (should (eq (key-binding (kbd "f")) #'ellama-tools--subagents-toggle-filter))
               (should (eq (key-binding (kbd "a")) #'ellama-tools--subagents-show-all))
+              (should (eq (key-binding (kbd "k")) #'ellama-tools--subagents-cancel-at-point))
               (should (eq (key-binding (kbd "n")) #'next-line))
               (should (eq (key-binding (kbd "p")) #'previous-line))
               (should (eq (key-binding (kbd "RET"))
@@ -9000,7 +9001,31 @@ END_ELLAMA_AGENT_STATE"))
                       (should-not (string-match-p "parent-2" (buffer-string)))
                       ;; Toggle filter OFF via `a' (show all): shows all again.
                       (ellama-tools--subagents-show-all)
-                      (should (string-match-p "parent-2" (buffer-string))))))
+                      (should (string-match-p "parent-2" (buffer-string)))
+                      ;; Pressing `k' cancels a running subagent, cancels its request,
+                      ;; cleans up its session processes, and fires its parent callback.
+                      (let ((cancel-called nil)
+                            (cleaned-key nil)
+                            (cb-result nil))
+                        (setf (ellama-session-extra
+                               (buffer-local-value 'ellama--current-session sub-buf))
+                              (plist-put
+                               (copy-sequence
+                                (ellama-session-extra
+                                 (buffer-local-value 'ellama--current-session sub-buf)))
+                               :result-callback
+                               (lambda (res) (setq cb-result res))))
+                        (cl-letf (((symbol-function 'ellama--cancel-current-request)
+                                   (lambda (&rest _) (setq cancel-called (current-buffer))))
+                                  ((symbol-function 'ellama-tools--cleanup-session-processes)
+                                   (lambda (key) (setq cleaned-key key))))
+                          (goto-char (point-min))
+                          (search-forward "s3")
+                          (ellama-tools--subagents-cancel-at-point))
+                        (should (eq cancel-called sub-buf))
+                        (should (equal cleaned-key "sub-live-uid"))
+                        (should (equal cb-result "Subagent cancelled by user."))
+                        (should (string-match-p "s3[ \t]+cancelled" (buffer-string)))))))
               (when (buffer-live-p parent-buf) (kill-buffer parent-buf))
               (when (buffer-live-p sub-buf) (kill-buffer sub-buf)))))
       (when (buffer-live-p worker-buf) (kill-buffer worker-buf))

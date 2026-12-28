@@ -52,6 +52,8 @@
 (declare-function ellama--active-session-by-uid "ellama" (uid))
 (declare-function ellama--session-request-active-p
                   "ellama" (session &optional buffer))
+(declare-function ellama--cancel-current-request
+                  "ellama" (&optional append-user-header))
 (declare-function ellama-session-provider "ellama" (session))
 (declare-function ellama-get-session-buffer "ellama" (id))
 (declare-function ellama-get-nick-prefix-for-mode "ellama" ())
@@ -6811,7 +6813,12 @@ Escalates to `SIGTERM' and `SIGKILL' if the process stays alive."
                   (ellama-tools--process-signal-group proc 'SIGKILL)))))))))))
 
 (defun ellama-tools--cleanup-session-processes (session-key)
-  "Stop all managed background processes owned by SESSION-KEY."
+  "Stop all active and managed processes owned by SESSION-KEY."
+  (when (and (stringp session-key) (not (equal session-key "global")))
+    (dolist (entry ellama-tools--active-shell-commands)
+      (when (and (equal (plist-get entry :session-key) session-key)
+                 (ellama-tools--process-entry-live-p entry))
+        (ellama-tools--stop-process-entry entry 'SIGTERM))))
   (maphash
    (lambda (_id entry)
      (when (equal (plist-get entry :session-key) session-key)
@@ -7067,6 +7074,7 @@ this command outside `srt', displaying optional REASON."
                             :buffer buf
                             :cmd cmd
                             :directory workdir
+                            :session-key (ellama-tools--process-session-key session)
                             :unsandboxed (and want-unsandboxed t)
                             :sandboxed (and ellama-tools-use-srt (not want-unsandboxed) t)
                             :started-at (float-time)))
@@ -7499,7 +7507,7 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
     ("^Status:[ \t]+\\(running\\)$" 1 'success)
     ("^Status:[ \t]+\\(queued\\)$" 1 'warning)
     ("^Status:[ \t]+\\(done\\|exited\\(?: (exit code 0)\\)?\\)$" 1 'shadow)
-    ("^Status:[ \t]+\\(killed\\|stopped\\|exited (exit code -?[1-9][0-9]*)\\)$"
+    ("^Status:[ \t]+\\(killed\\|stopped\\|cancelled\\|exited (exit code -?[1-9][0-9]*)\\)$"
      1 'error)
     ("^Sandbox:[ \t]+\\(none\\)$" 1 'warning)
     ("^Sandbox:[ \t]+\\(srt\\)$" 1 'font-lock-type-face)
@@ -9300,6 +9308,7 @@ Prefer the runtime session uid, falling back to the display session id."
                   (plist-get entry :buffer))))
     (cond
      ((not (ellama-session-p session)) "unknown")
+     ((plist-get extra :cancelled) "cancelled")
      ((plist-get extra :pending-follow-up) "queued")
      ((plist-get extra :task-completed) "done")
      ((buffer-live-p buf) "running")
@@ -9608,6 +9617,48 @@ longer live."
     (mapcar #'cdr
             (sort rows (lambda (a b) (string< (car a) (car b)))))))
 
+(defun ellama-tools--subagents-cancel-at-point ()
+  "Cancel the running or queued subagent at point.
+Cancels any active LLM request in the subagent buffer, stops shell
+processes owned by the subagent, and invokes the parent callback so the
+parent session does not remain blocked."
+  (interactive)
+  (let ((entry (tabulated-list-get-id)))
+    (unless entry
+      (user-error "No subagent on this line"))
+    (let* ((id (or (plist-get entry :id) "s?"))
+           (status (ellama-tools--subagent-entry-status entry))
+           (session (plist-get entry :session)))
+      (unless (and (ellama-session-p session)
+                   (member status '("running" "queued")))
+        (user-error "Subagent %s is not running" id))
+      (let* ((extra (ellama-session-extra session))
+             (was-completed (plist-get extra :task-completed))
+             (callback (and (not was-completed)
+                            (plist-get extra :result-callback)))
+             (pending (plist-get extra :pending-follow-up))
+             (pending-cb (and (plistp pending) (plist-get pending :callback)))
+             (buf (ellama-tools--subagent-buffer
+                   session (plist-get entry :buffer)))
+             (session-key (ellama-tools--process-session-key session))
+             (next-extra (copy-sequence (or extra (list)))))
+        (setq next-extra (plist-put next-extra :task-completed t))
+        (setq next-extra (plist-put next-extra :cancelled t))
+        (setq next-extra (plist-put next-extra :pending-follow-up nil))
+        (ellama-tools--set-session-extra session next-extra)
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (fboundp 'ellama--cancel-current-request)
+              (ellama--cancel-current-request))))
+        (when (and (stringp session-key) (not (equal session-key "global")))
+          (ellama-tools--cleanup-session-processes session-key))
+        (when (functionp callback)
+          (funcall callback "Subagent cancelled by user."))
+        (when (functionp pending-cb)
+          (funcall pending-cb "Subagent cancelled by user."))
+        (tabulated-list-revert)
+        (message "Ellama: cancelled subagent %s." id)))))
+
 (defvar ellama-tools-subagents-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map tabulated-list-mode-map)
@@ -9615,6 +9666,7 @@ longer live."
     (define-key map (kbd "p") #'previous-line)
     (define-key map (kbd "f") #'ellama-tools--subagents-toggle-filter)
     (define-key map (kbd "a") #'ellama-tools--subagents-show-all)
+    (define-key map (kbd "k") #'ellama-tools--subagents-cancel-at-point)
     (define-key map (kbd "RET") #'ellama-tools--subagents-view-output)
     (define-key map (kbd "<return>") #'ellama-tools--subagents-view-output)
     (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
@@ -9625,10 +9677,10 @@ longer live."
   "Ellama-Subagents"
   "Major mode for inspecting active and completed Ellama subagents.
 Use `n' and `p' to move between rows, RET to open the live session
-buffer in the same window (or a read-only summary if closed), `^' to
-jump to the parent session, `f' to toggle filtering by the current
-session, `a' to show all subagents, `S' to sort by column, `g' to
-refresh, or `q' to quit."
+buffer in the same window (or a read-only summary if closed), `k' to
+cancel a running subagent, `^' to jump to the parent session, `f' to
+toggle filtering by the current session, `a' to show all subagents, `S'
+to sort by column, `g' to refresh, or `q' to quit."
   (setq tabulated-list-format
         [("ID" 6 t)
          ("STATUS" 10 t)
