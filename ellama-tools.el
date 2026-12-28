@@ -7418,9 +7418,82 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
    :description
    "Inspect, wait for output from, send stdin to, or stop managed background shell processes."))
 
+(defun ellama-tools--render-process-output-buffer (entry out-buf)
+  "Render read-only normalized output of process ENTRY into OUT-BUF."
+  (let* ((id (or (plist-get entry :id) "fg"))
+         (live (ellama-tools--process-entry-live-p entry))
+         (status (if live
+                     "running"
+                   (symbol-name (or (plist-get entry :status) 'exited))))
+         (code (plist-get entry :exit-code))
+         (sandbox (cond
+                   ((plist-get entry :unsandboxed) "none")
+                   ((plist-get entry :sandboxed) "srt")
+                   (t "off")))
+         (pbuf (plist-get entry :buffer))
+         (output
+          (if (buffer-live-p pbuf)
+              (with-current-buffer pbuf
+                (ellama-tools--normalize-process-output
+                 (buffer-substring-no-properties (point-min) (point-max))))
+            "(process output buffer is no longer available)")))
+    (with-current-buffer out-buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (format "ID:        %s\n" id))
+        (insert (format "Status:    %s%s\n"
+                        status
+                        (if (and (not live) (integerp code))
+                            (format " (exit code %d)" code)
+                          "")))
+        (insert (format "Sandbox:   %s\n" sandbox))
+        (when-let* ((dir (plist-get entry :directory)))
+          (insert (format "Directory: %s\n" dir)))
+        (insert (format "Command:   %s\n" (or (plist-get entry :cmd) "")))
+        (insert (make-string 72 ?-) "\n")
+        (insert (if (string-empty-p output) "(no output yet)\n" output))
+        (unless (bolp) (insert "\n"))
+        (goto-char (point-max)))
+      (special-mode)
+      (setq-local revert-buffer-function
+                  (lambda (_ignore-auto _noconfirm)
+                    (ellama-tools--render-process-output-buffer
+                     entry (current-buffer)))))))
+
+(defun ellama-tools--processes-view-output ()
+  "Display read-only normalized output for the process at point."
+  (interactive)
+  (let ((entry (get-text-property (line-beginning-position)
+                                  'ellama-tools-process-entry)))
+    (unless entry
+      (user-error "No process on this line"))
+    (let* ((id (or (plist-get entry :id) "fg"))
+           (out-buf (get-buffer-create
+                     (format "*Ellama Process Output: %s*" id))))
+      (ellama-tools--render-process-output-buffer entry out-buf)
+      (display-buffer out-buf))))
+
+(defvar ellama-tools--processes-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "RET") #'ellama-tools--processes-view-output)
+    (define-key map (kbd "<return>") #'ellama-tools--processes-view-output)
+    map)
+  "Keymap for `*Ellama Processes*' buffer.")
+
+(define-derived-mode ellama-tools--processes-mode special-mode
+  "Ellama-Processes"
+  "Major mode for inspecting active and managed Ellama shell processes.
+Press RET on a process line to view its output in a read-only buffer,
+or `g' to refresh the list."
+  (setq-local revert-buffer-function
+              (lambda (_ignore-auto _noconfirm)
+                (ellama-tools-list-processes))))
+
 ;;;###autoload
 (defun ellama-tools-list-processes ()
-  "Display active and managed Ellama shell processes in a buffer."
+  "Display active and managed Ellama shell processes in a buffer.
+Press RET on a process line to inspect its output in a read-only buffer."
   (interactive)
   (let ((buf (get-buffer-create "*Ellama Processes*"))
         fg-rows
@@ -7429,17 +7502,17 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
           (cl-remove-if-not #'ellama-tools--process-entry-live-p
                             ellama-tools--active-shell-commands))
     (dolist (entry ellama-tools--active-shell-commands)
-      (let ((pbuf (plist-get entry :buffer)))
-        (push (format "%-4s  %-10s  %-12s  %-22s  %s"
-                      "fg"
-                      "running"
-                      (cond
-                       ((plist-get entry :unsandboxed) "none")
-                       ((plist-get entry :sandboxed) "srt")
-                       (t "off"))
-                      (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
-                      (plist-get entry :cmd))
-              fg-rows)))
+      (let* ((pbuf (plist-get entry :buffer))
+             (line (format "%-4s  %-10s  %-12s  %-22s  %s"
+                           "fg"
+                           "running"
+                           (cond
+                            ((plist-get entry :unsandboxed) "none")
+                            ((plist-get entry :sandboxed) "srt")
+                            (t "off"))
+                           (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
+                           (plist-get entry :cmd))))
+        (push (cons line entry) fg-rows)))
     (maphash
      (lambda (_id entry)
        (let* ((live (ellama-tools--process-entry-live-p entry))
@@ -7447,19 +7520,19 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                           "running"
                         (symbol-name (or (plist-get entry :status) 'exited))))
               (code (plist-get entry :exit-code))
-              (pbuf (plist-get entry :buffer)))
-         (push (format "%-4s  %-10s  %-12s  %-22s  %s"
-                       (plist-get entry :id)
-                       (if (and (not live) (integerp code))
-                           (format "%s(%d)" status code)
-                         status)
-                       (cond
-                        ((plist-get entry :unsandboxed) "none")
-                        ((plist-get entry :sandboxed) "srt")
-                        (t "off"))
-                       (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
-                       (plist-get entry :cmd))
-               bg-rows)))
+              (pbuf (plist-get entry :buffer))
+              (line (format "%-4s  %-10s  %-12s  %-22s  %s"
+                            (plist-get entry :id)
+                            (if (and (not live) (integerp code))
+                                (format "%s(%d)" status code)
+                              status)
+                            (cond
+                             ((plist-get entry :unsandboxed) "none")
+                             ((plist-get entry :sandboxed) "srt")
+                             (t "off"))
+                            (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
+                            (plist-get entry :cmd))))
+         (push (cons line entry) bg-rows)))
      ellama-tools--processes)
     (with-current-buffer buf
       (let ((inhibit-read-only t))
@@ -7469,14 +7542,13 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
         (if (or fg-rows bg-rows)
             (progn
               (dolist (row (nreverse fg-rows))
-                (insert row "\n"))
-              (dolist (row (sort bg-rows #'string<))
-                (insert row "\n")))
+                (insert (propertize (concat (car row) "\n")
+                                    'ellama-tools-process-entry (cdr row))))
+              (dolist (row (sort bg-rows (lambda (a b) (string< (car a) (car b)))))
+                (insert (propertize (concat (car row) "\n")
+                                    'ellama-tools-process-entry (cdr row)))))
           (insert "(no active or managed shell processes)\n")))
-      (special-mode)
-      (setq-local revert-buffer-function
-                  (lambda (_ignore-auto _noconfirm)
-                    (ellama-tools-list-processes))))
+      (ellama-tools--processes-mode))
     (display-buffer buf)))
 
 ;;;###autoload

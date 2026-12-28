@@ -8799,8 +8799,21 @@ END_ELLAMA_AGENT_STATE"))
             (ellama-tools-list-processes))
           (with-current-buffer "*Ellama Processes*"
             (should-not (string-match-p "^fg " (buffer-string)))
-            (should (string-match-p "p1    running     off" (buffer-string)))))
+            (should (string-match-p "p1    running     off" (buffer-string)))
+            ;; Pressing RET opens a read-only output buffer for the process on point.
+            (goto-char (point-min))
+            (search-forward "p1")
+            (should (eq (key-binding (kbd "RET"))
+                        #'ellama-tools--processes-view-output))
+            (cl-letf (((symbol-function 'display-buffer) #'ignore))
+              (ellama-tools--processes-view-output)))
+          (with-current-buffer "*Ellama Process Output: p1*"
+            (should buffer-read-only)
+            (should (string-match-p "Command:   sleep 10" (buffer-string)))
+            (should (string-match-p "Status:    running" (buffer-string)))))
       (ellama-tools--cleanup-all-processes)
+      (when (get-buffer "*Ellama Process Output: p1*")
+        (kill-buffer "*Ellama Process Output: p1*"))
       (when (get-buffer "*Ellama Processes*")
         (kill-buffer "*Ellama Processes*")))))
 
