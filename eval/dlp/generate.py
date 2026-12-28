@@ -170,7 +170,7 @@ def _synthetic_catalogs(rng: random.Random) -> dict[str, list[dict[str, Any]]]:
         "Keller", "Bauer", "Dupont", "Novak", "Weber", "Lindner",
         "Richter", "Fischer", "Berger", "Krause", "Meyer", "Vogel",
     ]
-    domains = ["acme-test.invalid", "vendor-demo.invalid", "client-box.invalid", "example.org"]
+    domains = ["acme-test.invalid", "vendor-demo.invalid", "client-box.invalid", "corp-mail.test"]
 
     emails = []
     obf_emails = []
