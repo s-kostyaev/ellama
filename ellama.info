@@ -1,4 +1,4 @@
-This is ellama.info, produced by makeinfo version 7.2 from ellama.texi.
+This is ellama.info, produced by makeinfo version 7.1 from ellama.texi.
 
 Copyright (C) 2023-2026 Free Software Foundation, Inc.
 
@@ -208,6 +208,7 @@ Recommended CLI Tools and Skills
 
 * External Runtime Dependencies::
 * External Companion Tool mq::
+
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -553,17 +554,21 @@ File: ellama.info,  Node: Tools and DLP,  Prev: Blueprints and Community Prompts
    • ‘ellama-tools-disable-all’: Disable all enabled tools
      simultaneously.  Use this command to reset the system to a minimal
      state, ensuring no tools are active.
-   • ‘ellama-tools-list-processes’: Display a buffer listing active
-     foreground and managed background shell processes started by
-     ‘shell_command’; press ‘RET’ on a process line to inspect its
-     output in a read-only buffer.
+   • ‘ellama-tools-list-processes’: Display a ‘tabulated-list-mode’
+     buffer (‘ellama-tools-processes-mode’) listing active foreground
+     and managed background shell processes started by ‘shell_command’;
+     use ‘n~/~p’ to navigate, ‘RET’ to inspect output in
+     ‘ellama-tools-output-mode’ (‘l’ returns to the list), ‘k’ to stop a
+     running process, or ‘S’ to sort.
    • ‘ellama-tools-stop-all-processes’: Stop all running managed
      background shell processes across Ellama sessions.
-   • ‘ellama-tools-list-subagents’: Display a buffer listing active and
-     completed subagents started via ‘task’, ‘task_from_template’, or
-     ‘follow_up_task’; press ‘RET’ on a subagent line to switch to its
-     live session buffer in the same window (or a read-only summary
-     buffer if closed), or ‘^’ to jump to its parent session.
+   • ‘ellama-tools-list-subagents’: Display a ‘tabulated-list-mode’
+     buffer (‘ellama-tools-subagents-mode’) listing active and completed
+     subagents started via ‘task’, ‘task_from_template’, or
+     ‘follow_up_task’; use ‘n~/~p’ to navigate, ‘RET’ to switch to the
+     live session buffer in the same window (or
+     ‘ellama-tools-output-mode’ summary if closed), ‘^’ to jump to the
+     parent session, or ‘S’ to sort.
    • ‘ellama-tools-switch-to-parent-session’: Switch from a subagent
      buffer, ‘*Ellama Subagent Output*’ buffer, or ‘*Ellama Subagents*’
      line back to the parent Ellama session buffer.
@@ -3449,84 +3454,84 @@ recommend releasing these examples in parallel under your choice of free
 software license, such as the GNU General Public License, to permit
 their use in free software.
 
+
 
 Tag Table:
 Node: Top2548
-Node: Installation7086
-Node: Commands10154
-Node: Core Chat and Agent Setup10496
-Node: Ask and Media Input11771
-Node: Text Writing and Transformation14111
-Node: Code16374
-Node: Providers and Models17478
-Node: Sessions18424
-Node: Context19067
-Node: Chat Translation20974
-Node: Blueprints and Community Prompts21278
-Node: Tools and DLP21850
-Node: Keymap24271
-Node: Configuration27830
-Node: Option Reference28425
-Node: Core Behavior and Providers28954
-Node: Sessions and Naming30564
-Node: Task Providers and Media34114
-Node: Display Context and Reasoning35047
-Node: Blueprints Prompts and Conversion38150
-Node: Tool Prompts and Edit Behavior39451
-Node: DLP and Irreversible Actions41617
-Node: Transient Menus Community Prompts and Diagnostics43848
-Node: Tool Access and Sandboxing45278
-Node: Task Templates Blueprints and Skills50342
-Node: Agent and Subagent Loops51721
-Node: Session Provider Keys53570
-Node: Session Compaction55015
-Node: Image Input58065
-Node: Audio Input60380
-Node: macOS microphone permission63048
-Node: Task Tool Subagents65209
-Node: Plan-and-Act Agent Loop70182
-Node: Edit Tool Shell Hooks72763
-Node: DLP for Tool Input/Output75056
-Node: How Ellama handles findings86907
-Node: The irreversible-action decision model88265
-Node: File overwrites and backups93747
-Node: Moving files to the trash96278
-Node: SRT Filesystem Policy for Tools105550
-Node: Context Management111221
-Node: Transient Menus for Context Management112289
-Node: Managing the Context114363
-Node: Considerations115138
-Node: Minor modes115465
-Node: ellama-context-header-line-mode115977
-Node: ellama-context-header-line-global-mode116595
-Node: ellama-context-mode-line-mode116999
-Node: ellama-context-mode-line-global-mode117578
-Node: ellama-session-header-line-mode117972
-Node: ellama-session-mode-line-mode118476
-Node: Using Blueprints118903
-Node: Key Components119299
-Node: Creating and Managing119658
-Node: Blueprint Files120296
-Node: Variables120715
-Node: Keymap and Mode121051
-Node: Transient Menus121575
-Node: Running Blueprints Programmatically122089
-Node: MCP Integration122643
-Node: Agent Skills124437
-Node: Directory Structure124873
-Node: Creating a Skill125853
-Node: How It Works126243
-Node: Recommended CLI Tools and Skills126690
-Node: External Runtime Dependencies130315
-Node: External Companion Tool mq132050
-Node: Acknowledgments132872
-Node: Contributions133558
-Node: GNU Free Documentation License134083
+Node: Installation7087
+Node: Commands10155
+Node: Core Chat and Agent Setup10497
+Node: Ask and Media Input11772
+Node: Text Writing and Transformation14112
+Node: Code16375
+Node: Providers and Models17479
+Node: Sessions18425
+Node: Context19068
+Node: Chat Translation20975
+Node: Blueprints and Community Prompts21279
+Node: Tools and DLP21851
+Node: Keymap24547
+Node: Configuration28106
+Node: Option Reference28701
+Node: Core Behavior and Providers29230
+Node: Sessions and Naming30840
+Node: Task Providers and Media34390
+Node: Display Context and Reasoning35323
+Node: Blueprints Prompts and Conversion38426
+Node: Tool Prompts and Edit Behavior39727
+Node: DLP and Irreversible Actions41893
+Node: Transient Menus Community Prompts and Diagnostics44124
+Node: Tool Access and Sandboxing45554
+Node: Task Templates Blueprints and Skills50618
+Node: Agent and Subagent Loops51997
+Node: Session Provider Keys53846
+Node: Session Compaction55291
+Node: Image Input58341
+Node: Audio Input60656
+Node: macOS microphone permission63324
+Node: Task Tool Subagents65485
+Node: Plan-and-Act Agent Loop70458
+Node: Edit Tool Shell Hooks73039
+Node: DLP for Tool Input/Output75332
+Node: How Ellama handles findings87183
+Node: The irreversible-action decision model88541
+Node: File overwrites and backups94023
+Node: Moving files to the trash96554
+Node: SRT Filesystem Policy for Tools105826
+Node: Context Management111497
+Node: Transient Menus for Context Management112565
+Node: Managing the Context114639
+Node: Considerations115414
+Node: Minor modes115741
+Node: ellama-context-header-line-mode116253
+Node: ellama-context-header-line-global-mode116871
+Node: ellama-context-mode-line-mode117275
+Node: ellama-context-mode-line-global-mode117854
+Node: ellama-session-header-line-mode118248
+Node: ellama-session-mode-line-mode118752
+Node: Using Blueprints119179
+Node: Key Components119575
+Node: Creating and Managing119934
+Node: Blueprint Files120572
+Node: Variables120991
+Node: Keymap and Mode121327
+Node: Transient Menus121851
+Node: Running Blueprints Programmatically122365
+Node: MCP Integration122919
+Node: Agent Skills124713
+Node: Directory Structure125149
+Node: Creating a Skill126129
+Node: How It Works126519
+Node: Recommended CLI Tools and Skills126966
+Node: External Runtime Dependencies130591
+Node: External Companion Tool mq132326
+Node: Acknowledgments133148
+Node: Contributions133834
+Node: GNU Free Documentation License134359
 
 End Tag Table
 
 
 Local Variables:
 coding: utf-8
-Info-documentlanguage: en
 End:

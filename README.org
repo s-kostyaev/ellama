@@ -310,16 +310,19 @@ Optional provider-specific settings:
   needed.
 - ~ellama-tools-disable-all~: Disable all enabled tools simultaneously. Use this
   command to reset the system to a minimal state, ensuring no tools are active.
-- ~ellama-tools-list-processes~: Display a buffer listing active foreground and
-  managed background shell processes started by ~shell_command~; press ~RET~ on
-  a process line to inspect its output in a read-only buffer.
+- ~ellama-tools-list-processes~: Display a ~tabulated-list-mode~ buffer
+  (=ellama-tools-processes-mode=) listing active foreground and managed
+  background shell processes started by ~shell_command~; use ~n~/~p~ to
+  navigate, ~RET~ to inspect output in =ellama-tools-output-mode= (~l~ returns
+  to the list), ~k~ to stop a running process, or ~S~ to sort.
 - ~ellama-tools-stop-all-processes~: Stop all running managed background shell
   processes across Ellama sessions.
-- ~ellama-tools-list-subagents~: Display a buffer listing active and completed
-  subagents started via ~task~, ~task_from_template~, or ~follow_up_task~; press
-  ~RET~ on a subagent line to switch to its live session buffer in the same
-  window (or a read-only summary buffer if closed), or ~^~ to jump to its parent
-  session.
+- ~ellama-tools-list-subagents~: Display a ~tabulated-list-mode~ buffer
+  (=ellama-tools-subagents-mode=) listing active and completed subagents started
+  via ~task~, ~task_from_template~, or ~follow_up_task~; use ~n~/~p~ to
+  navigate, ~RET~ to switch to the live session buffer in the same window (or
+  =ellama-tools-output-mode= summary if closed), ~^~ to jump to the parent
+  session, or ~S~ to sort.
 - ~ellama-tools-switch-to-parent-session~: Switch from a subagent buffer,
   ~*Ellama Subagent Output*~ buffer, or ~*Ellama Subagents*~ line back to the
   parent Ellama session buffer.

@@ -36,6 +36,7 @@
 (require 'llm)
 (require 'seq)
 (require 'subr-x)
+(require 'tabulated-list)
 (require 'vc-git)
 (require 'ellama-tools-dlp)
 
@@ -7461,6 +7462,66 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
         (concat (substring clean 0 (max 0 (- max-len 3))) "...")
       clean)))
 
+(defun ellama-tools--status-face (status)
+  "Return face symbol appropriate for process or subagent STATUS."
+  (cond
+   ((equal status "running") 'success)
+   ((equal status "queued") 'warning)
+   ((or (equal status "done")
+        (equal status "exited")
+        (equal status "exited(0)"))
+    'shadow)
+   (t 'error)))
+
+(defun ellama-tools--sandbox-face (sandbox)
+  "Return face symbol appropriate for SANDBOX label."
+  (cond
+   ((equal sandbox "none") 'warning)
+   ((equal sandbox "srt") 'font-lock-type-face)
+   (t 'shadow)))
+
+(defvar-local ellama-tools--output-list-command nil
+  "Interactive command to return from an output buffer to its list buffer.")
+
+(defun ellama-tools--output-back-to-list ()
+  "Return from an Ellama output buffer to its originating list buffer."
+  (interactive)
+  (let ((cmd ellama-tools--output-list-command))
+    (unless (functionp cmd)
+      (user-error "No originating list buffer"))
+    (let ((ellama-tools-process-list-display-function #'switch-to-buffer)
+          (ellama-tools-subagent-list-display-function #'switch-to-buffer))
+      (funcall cmd))))
+
+(defvar ellama-tools-output-font-lock-keywords
+  '(("^\\(ID\\|Session ID\\|Status\\|Sandbox\\|Directory\\|Command\\|Role\\|Steps\\|Parent\\|Buffer\\|Task\\):"
+     1 font-lock-keyword-face)
+    ("^Status:[ \t]+\\(running\\)$" 1 'success)
+    ("^Status:[ \t]+\\(queued\\)$" 1 'warning)
+    ("^Status:[ \t]+\\(done\\|exited\\(?: (exit code 0)\\)?\\)$" 1 'shadow)
+    ("^Status:[ \t]+\\(killed\\|stopped\\|exited (exit code -?[1-9][0-9]*)\\)$"
+     1 'error)
+    ("^Sandbox:[ \t]+\\(none\\)$" 1 'warning)
+    ("^Sandbox:[ \t]+\\(srt\\)$" 1 'font-lock-type-face)
+    ("^Sandbox:[ \t]+\\(off\\)$" 1 'shadow)
+    ("^\\(-\\{72\\}\\)$" 1 'shadow))
+  "Font-lock keywords for `ellama-tools-output-mode'.")
+
+(defvar ellama-tools-output-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "l") #'ellama-tools--output-back-to-list)
+    (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
+    map)
+  "Keymap for `ellama-tools-output-mode'.")
+
+(define-derived-mode ellama-tools-output-mode special-mode
+  "Ellama-Output"
+  "Major mode for inspecting Ellama process and subagent output buffers.
+Use `g' to refresh, `l' to return to the originating list, `^' to jump
+to the parent session when available, or `q' to quit."
+  (setq-local font-lock-defaults '(ellama-tools-output-font-lock-keywords t)))
+
 (defun ellama-tools--render-process-output-buffer (entry out-buf)
   "Render read-only normalized output of process ENTRY into OUT-BUF."
   (let* ((id (or (plist-get entry :id) "fg"))
@@ -7481,6 +7542,8 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                  (buffer-substring-no-properties (point-min) (point-max))))
             "(process output buffer is no longer available)")))
     (with-current-buffer out-buf
+      (unless (derived-mode-p 'ellama-tools-output-mode)
+        (ellama-tools-output-mode))
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format "ID:        %s\n" id))
@@ -7497,17 +7560,17 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
         (insert (if (string-empty-p output) "(no output yet)\n" output))
         (unless (bolp) (insert "\n"))
         (goto-char (point-max)))
-      (special-mode)
+      (setq-local ellama-tools--output-list-command #'ellama-tools-list-processes)
       (setq-local revert-buffer-function
                   (lambda (_ignore-auto _noconfirm)
                     (ellama-tools--render-process-output-buffer
-                     entry (current-buffer)))))))
+                     entry (current-buffer))))
+      (font-lock-ensure))))
 
 (defun ellama-tools--processes-view-output ()
   "Display read-only normalized output for the process at point in this window."
   (interactive)
-  (let ((entry (get-text-property (line-beginning-position)
-                                  'ellama-tools-process-entry)))
+  (let ((entry (tabulated-list-get-id)))
     (unless entry
       (user-error "No process on this line"))
     (let* ((id (or (plist-get entry :id) "fg"))
@@ -7516,53 +7579,47 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
       (ellama-tools--render-process-output-buffer entry out-buf)
       (switch-to-buffer out-buf))))
 
-(defvar ellama-tools--processes-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map (kbd "n") #'next-line)
-    (define-key map (kbd "p") #'previous-line)
-    (define-key map (kbd "RET") #'ellama-tools--processes-view-output)
-    (define-key map (kbd "<return>") #'ellama-tools--processes-view-output)
-    map)
-  "Keymap for `*Ellama Processes*' buffer.")
-
-(define-derived-mode ellama-tools--processes-mode special-mode
-  "Ellama-Processes"
-  "Major mode for inspecting active and managed Ellama shell processes.
-Use `n' and `p' to move between lines, RET to view process output in a
-read-only buffer, or `g' to refresh the list."
-  (setq-local revert-buffer-function
-              (lambda (_ignore-auto _noconfirm)
-                (ellama-tools-list-processes))))
-
-;;;###autoload
-(defun ellama-tools-list-processes ()
-  "Display active and managed Ellama shell processes in a buffer.
-Press RET on a process line to inspect its output in a read-only buffer."
+(defun ellama-tools--processes-stop-at-point ()
+  "Stop the running Ellama shell process at point."
   (interactive)
-  (let ((buf (get-buffer-create "*Ellama Processes*"))
-        fg-rows
-        bg-rows)
-    (setq ellama-tools--active-shell-commands
-          (cl-remove-if-not #'ellama-tools--process-entry-live-p
-                            ellama-tools--active-shell-commands))
+  (let ((entry (tabulated-list-get-id)))
+    (unless entry
+      (user-error "No process on this line"))
+    (let ((id (or (plist-get entry :id) "fg")))
+      (unless (ellama-tools--process-entry-live-p entry)
+        (user-error "Process %s is not running" id))
+      (ellama-tools--stop-process-entry entry 'SIGTERM)
+      (tabulated-list-revert)
+      (message "Ellama: sent SIGTERM to process %s." id))))
+
+(defun ellama-tools--processes-tabulated-entries ()
+  "Return `tabulated-list-entries' for `*Ellama Processes*'."
+  (setq ellama-tools--active-shell-commands
+        (cl-remove-if-not #'ellama-tools--process-entry-live-p
+                          ellama-tools--active-shell-commands))
+  (let (fg-rows bg-rows)
     (dolist (entry ellama-tools--active-shell-commands)
       (let* ((pbuf (plist-get entry :buffer))
              (buf-label (if (buffer-live-p pbuf)
                             (string-trim (buffer-name pbuf))
                           "(killed)"))
+             (sandbox (cond
+                       ((plist-get entry :unsandboxed) "none")
+                       ((plist-get entry :sandboxed) "srt")
+                       (t "off")))
              (cmd-preview (ellama-tools--format-single-line-preview
-                           (plist-get entry :cmd) 72))
-             (line (format "%-4s  %-10s  %-12s  %-28s  %s"
-                           "fg"
-                           "running"
-                           (cond
-                            ((plist-get entry :unsandboxed) "none")
-                            ((plist-get entry :sandboxed) "srt")
-                            (t "off"))
-                           buf-label
-                           cmd-preview)))
-        (push (cons line entry) fg-rows)))
+                           (plist-get entry :cmd) 120)))
+        (push (list entry
+                    (vector
+                     (propertize "fg" 'face 'font-lock-constant-face)
+                     (propertize "running" 'face 'success)
+                     (propertize sandbox 'face (ellama-tools--sandbox-face sandbox))
+                     (propertize buf-label
+                                 'face (if (buffer-live-p pbuf)
+                                           'font-lock-variable-name-face
+                                         'shadow))
+                     cmd-preview))
+              fg-rows)))
     (maphash
      (lambda (_id entry)
        (let* ((live (ellama-tools--process-entry-live-p entry))
@@ -7570,42 +7627,78 @@ Press RET on a process line to inspect its output in a read-only buffer."
                           "running"
                         (symbol-name (or (plist-get entry :status) 'exited))))
               (code (plist-get entry :exit-code))
+              (status-label (if (and (not live) (integerp code))
+                                (format "%s(%d)" status code)
+                              status))
               (pbuf (plist-get entry :buffer))
               (buf-label (if (buffer-live-p pbuf)
                              (string-trim (buffer-name pbuf))
                            "(killed)"))
+              (sandbox (cond
+                        ((plist-get entry :unsandboxed) "none")
+                        ((plist-get entry :sandboxed) "srt")
+                        (t "off")))
               (cmd-preview (ellama-tools--format-single-line-preview
-                            (plist-get entry :cmd) 72))
-              (line (format "%-4s  %-10s  %-12s  %-28s  %s"
-                            (plist-get entry :id)
-                            (if (and (not live) (integerp code))
-                                (format "%s(%d)" status code)
-                              status)
-                            (cond
-                             ((plist-get entry :unsandboxed) "none")
-                             ((plist-get entry :sandboxed) "srt")
-                             (t "off"))
-                            buf-label
+                            (plist-get entry :cmd) 120))
+              (id (or (plist-get entry :id) "")))
+         (push (cons id
+                     (list entry
+                           (vector
+                            (propertize id 'face 'font-lock-constant-face)
+                            (propertize status-label
+                                        'face (ellama-tools--status-face status-label))
+                            (propertize sandbox
+                                        'face (ellama-tools--sandbox-face sandbox))
+                            (propertize buf-label
+                                        'face (if (buffer-live-p pbuf)
+                                                  'font-lock-variable-name-face
+                                                'shadow))
                             cmd-preview)))
-         (push (cons line entry) bg-rows)))
+               bg-rows)))
      ellama-tools--processes)
+    (append (nreverse fg-rows)
+            (mapcar #'cdr
+                    (sort bg-rows (lambda (a b) (string< (car a) (car b))))))))
+
+(defvar ellama-tools-processes-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map tabulated-list-mode-map)
+    (define-key map (kbd "n") #'next-line)
+    (define-key map (kbd "p") #'previous-line)
+    (define-key map (kbd "RET") #'ellama-tools--processes-view-output)
+    (define-key map (kbd "<return>") #'ellama-tools--processes-view-output)
+    (define-key map (kbd "k") #'ellama-tools--processes-stop-at-point)
+    map)
+  "Keymap for `ellama-tools-processes-mode'.")
+
+(define-derived-mode ellama-tools-processes-mode tabulated-list-mode
+  "Ellama-Processes"
+  "Major mode for inspecting active and managed Ellama shell processes.
+Use `n' and `p' to move between rows, RET to inspect process output, `k'
+to stop a running process, `S' to sort by column, `g' to refresh, or `q'
+to quit."
+  (setq tabulated-list-format
+        [("ID" 6 t)
+         ("STATUS" 12 t)
+         ("SANDBOX" 9 t)
+         ("BUFFER" 28 t)
+         ("COMMAND" 0 t)])
+  (setq tabulated-list-padding 1)
+  (setq tabulated-list-entries #'ellama-tools--processes-tabulated-entries)
+  (tabulated-list-init-header)
+  (hl-line-mode 1))
+
+;;;###autoload
+(defun ellama-tools-list-processes ()
+  "Display active and managed Ellama shell processes in a buffer.
+Press RET on a process line to inspect its output in a read-only buffer,
+or `k' to stop a running process."
+  (interactive)
+  (let ((buf (get-buffer-create "*Ellama Processes*")))
     (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert "ID    STATUS      SANDBOX       BUFFER                        COMMAND\n")
-        (insert "----  ----------  ------------  ----------------------------  -------\n")
-        (if (or fg-rows bg-rows)
-            (progn
-              (dolist (row (nreverse fg-rows))
-                (insert (propertize (concat (car row) "\n")
-                                    'ellama-tools-process-entry (cdr row))))
-              (dolist (row (sort bg-rows (lambda (a b) (string< (car a) (car b)))))
-                (insert (propertize (concat (car row) "\n")
-                                    'ellama-tools-process-entry (cdr row)))))
-          (insert "(no active or managed shell processes)\n"))
-        (goto-char (point-min))
-        (forward-line 2))
-      (ellama-tools--processes-mode))
+      (unless (derived-mode-p 'ellama-tools-processes-mode)
+        (ellama-tools-processes-mode))
+      (tabulated-list-revert))
     (ellama-tools--display-list-buffer
      buf ellama-tools-process-list-display-function)))
 
@@ -9228,8 +9321,8 @@ Prefer the runtime session uid, falling back to the display session id."
 (defun ellama-tools--parent-session-id-for-current-buffer ()
   "Return parent session ID for the current subagent or inspector buffer."
   (or (when-let* ((entry (or ellama-tools--subagent-output-entry
-                             (get-text-property (line-beginning-position)
-                                                'ellama-tools-subagent-entry))))
+                             (and (derived-mode-p 'ellama-tools-subagents-mode)
+                                  (tabulated-list-get-id)))))
         (plist-get entry :parent-session))
       (when-let* ((sess (and (boundp 'ellama--current-session)
                              (ellama-session-p ellama--current-session)
@@ -9296,6 +9389,8 @@ Prefer the runtime session uid, falling back to the display session id."
                     last-result))
            (t "(subagent buffer is no longer available)"))))
     (with-current-buffer out-buf
+      (unless (derived-mode-p 'ellama-tools-output-mode)
+        (ellama-tools-output-mode))
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format "ID:         %s\n" id))
@@ -9312,21 +9407,20 @@ Prefer the runtime session uid, falling back to the display session id."
         (insert (if (string-empty-p body) "(no output yet)\n" body))
         (unless (bolp) (insert "\n"))
         (goto-char (point-max)))
-      (special-mode)
       (setq-local ellama-tools--subagent-output-entry entry)
-      (local-set-key (kbd "^") #'ellama-tools-switch-to-parent-session)
+      (setq-local ellama-tools--output-list-command #'ellama-tools-list-subagents)
       (setq-local revert-buffer-function
                   (lambda (_ignore-auto _noconfirm)
                     (ellama-tools--render-subagent-output-buffer
-                     entry (current-buffer)))))))
+                     entry (current-buffer))))
+      (font-lock-ensure))))
 
 (defun ellama-tools--subagents-view-output ()
   "Open the subagent session buffer at point in the current window.
 Falls back to a read-only output buffer when the session buffer is no
 longer live."
   (interactive)
-  (let ((entry (get-text-property (line-beginning-position)
-                                  'ellama-tools-subagent-entry)))
+  (let ((entry (tabulated-list-get-id)))
     (unless entry
       (user-error "No subagent on this line"))
     (let* ((session (plist-get entry :session))
@@ -9344,27 +9438,6 @@ longer live."
                          (format "*Ellama Subagent Output: %s*" id))))
           (ellama-tools--render-subagent-output-buffer entry out-buf)
           (switch-to-buffer out-buf))))))
-
-(defvar ellama-tools--subagents-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map (kbd "n") #'next-line)
-    (define-key map (kbd "p") #'previous-line)
-    (define-key map (kbd "RET") #'ellama-tools--subagents-view-output)
-    (define-key map (kbd "<return>") #'ellama-tools--subagents-view-output)
-    (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
-    map)
-  "Keymap for `*Ellama Subagents*' buffer.")
-
-(define-derived-mode ellama-tools--subagents-mode special-mode
-  "Ellama-Subagents"
-  "Major mode for inspecting active and completed Ellama subagents.
-Use `n' and `p' to move between lines, RET to open the live session
-buffer in the same window (or a read-only summary if closed), `^' to
-jump to the parent session, or `g' to refresh the list."
-  (setq-local revert-buffer-function
-              (lambda (_ignore-auto _noconfirm)
-                (ellama-tools-list-subagents))))
 
 (defun ellama-tools--sync-active-subagents ()
   "Register live subagent sessions not yet in `ellama-tools--subagents'."
@@ -9400,40 +9473,72 @@ jump to the parent session, or `g' to refresh the list."
                  (plist-get extra :parent-session)
                  (or (ellama-session-id session) ""))))))))))
 
+(defun ellama-tools--subagents-tabulated-entries ()
+  "Return `tabulated-list-entries' for `*Ellama Subagents*'."
+  (ellama-tools--sync-active-subagents)
+  (let (rows)
+    (maphash
+     (lambda (_id entry)
+       (let* ((id (or (plist-get entry :id) ""))
+              (status (ellama-tools--subagent-entry-status entry))
+              (role (or (plist-get entry :role) "general"))
+              (steps (ellama-tools--subagent-entry-steps entry))
+              (short-desc (ellama-tools--format-single-line-preview
+                           (plist-get entry :description) 120)))
+         (push (cons id
+                     (list entry
+                           (vector
+                            (propertize id 'face 'font-lock-constant-face)
+                            (propertize status
+                                        'face (ellama-tools--status-face status))
+                            (propertize role 'face 'font-lock-keyword-face)
+                            (propertize steps 'face 'font-lock-type-face)
+                            short-desc)))
+               rows)))
+     ellama-tools--subagents)
+    (mapcar #'cdr
+            (sort rows (lambda (a b) (string< (car a) (car b)))))))
+
+(defvar ellama-tools-subagents-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map tabulated-list-mode-map)
+    (define-key map (kbd "n") #'next-line)
+    (define-key map (kbd "p") #'previous-line)
+    (define-key map (kbd "RET") #'ellama-tools--subagents-view-output)
+    (define-key map (kbd "<return>") #'ellama-tools--subagents-view-output)
+    (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
+    map)
+  "Keymap for `ellama-tools-subagents-mode'.")
+
+(define-derived-mode ellama-tools-subagents-mode tabulated-list-mode
+  "Ellama-Subagents"
+  "Major mode for inspecting active and completed Ellama subagents.
+Use `n' and `p' to move between rows, RET to open the live session
+buffer in the same window (or a read-only summary if closed), `^' to
+jump to the parent session, `S' to sort by column, `g' to refresh, or
+`q' to quit."
+  (setq tabulated-list-format
+        [("ID" 6 t)
+         ("STATUS" 10 t)
+         ("ROLE" 12 t)
+         ("STEPS" 8 t)
+         ("TASK" 0 t)])
+  (setq tabulated-list-padding 1)
+  (setq tabulated-list-entries #'ellama-tools--subagents-tabulated-entries)
+  (tabulated-list-init-header)
+  (hl-line-mode 1))
+
 ;;;###autoload
 (defun ellama-tools-list-subagents ()
   "Display active and completed Ellama subagents in a buffer.
 Press RET on a subagent line to switch to its session buffer in the same
 window, falling back to a read-only output buffer when no longer live."
   (interactive)
-  (ellama-tools--sync-active-subagents)
-  (let ((buf (get-buffer-create "*Ellama Subagents*"))
-        rows)
-    (maphash
-     (lambda (_id entry)
-       (let* ((id (plist-get entry :id))
-              (status (ellama-tools--subagent-entry-status entry))
-              (role (or (plist-get entry :role) "general"))
-              (steps (ellama-tools--subagent-entry-steps entry))
-              (short-desc (ellama-tools--format-single-line-preview
-                           (plist-get entry :description) 60))
-              (line (format "%-4s  %-8s  %-10s  %-7s  %s"
-                            id status role steps short-desc)))
-         (push (cons line entry) rows)))
-     ellama-tools--subagents)
+  (let ((buf (get-buffer-create "*Ellama Subagents*")))
     (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert "ID    STATUS    ROLE        STEPS    TASK\n")
-        (insert "----  --------  ----------  -------  ----\n")
-        (if rows
-            (dolist (row (sort rows (lambda (a b) (string< (car a) (car b)))))
-              (insert (propertize (concat (car row) "\n")
-                                  'ellama-tools-subagent-entry (cdr row))))
-          (insert "(no active or completed subagents)\n"))
-        (goto-char (point-min))
-        (forward-line 2))
-      (ellama-tools--subagents-mode))
+      (unless (derived-mode-p 'ellama-tools-subagents-mode)
+        (ellama-tools-subagents-mode))
+      (tabulated-list-revert))
     (ellama-tools--display-list-buffer
      buf ellama-tools-subagent-list-display-function)))
 
