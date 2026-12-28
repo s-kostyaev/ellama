@@ -285,10 +285,11 @@ Follows the exact case-sensitive literal matching rules from Drawerrr's
 
 (defun ellama-dlp-cli--check-action (json-str &optional trusted-entries)
   "Evaluate JSON action object in JSON-STR and return JSON decision string.
-When TRUSTED-ENTRIES is non-nil (from `--trusted-destinations'), blocks any
-action whose `destination' does not match an allowlisted entry.  Always runs
-Ellama input DLP on `destination' (blocking sensitive credential paths) and
-output DLP on `payload'."
+When TRUSTED-ENTRIES is non-nil (from `--trusted-destinations'), the explicit
+allowlist governs `destination' (blocking untrusted destinations and permitting
+trusted ones without running heuristic input-DLP checks on the destination).
+When TRUSTED-ENTRIES is nil, runs Ellama input DLP on `destination' (blocking
+sensitive credential paths).  In both cases, runs output DLP on `payload'."
   (let* ((obj (json-parse-string json-str :object-type 'hash-table))
          (tool (format "%s" (or (gethash "tool" obj) "tool")))
          (raw-dest (gethash "destination" obj))
@@ -300,13 +301,12 @@ output DLP on `payload'."
                    (t (json-serialize raw-payload))))
          (out-ht (make-hash-table :test 'equal))
          (dest-blocked nil))
-    (when (and trusted-entries
-               (not (ellama-dlp-cli--destination-trusted-p dest trusted-entries)))
-      (setq dest-blocked t))
-    (unless (or dest-blocked (string-empty-p dest))
-      (let* ((ellama-tools-dlp-scan-pii
-              (if trusted-entries nil ellama-tools-dlp-scan-pii))
-             (in-ctx (ellama-tools-dlp--make-scan-context
+    (cond
+     (trusted-entries
+      (unless (ellama-dlp-cli--destination-trusted-p dest trusted-entries)
+        (setq dest-blocked t)))
+     ((not (string-empty-p dest))
+      (let* ((in-ctx (ellama-tools-dlp--make-scan-context
                       :direction 'input
                       :tool-name tool
                       :arg-name "path"
@@ -315,7 +315,7 @@ output DLP on `payload'."
              (in-scan (ellama-tools-dlp--scan-text dest in-ctx))
              (in-action (plist-get (plist-get in-scan :verdict) :action)))
         (when (eq in-action 'block)
-          (setq dest-blocked t))))
+          (setq dest-blocked t)))))
     (if dest-blocked
         (progn
           (puthash "decision" "block" out-ht)

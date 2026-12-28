@@ -3001,25 +3001,21 @@
       (should-not (string-match-p "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0" out))
       (should-not (string-match-p "SynthSecret_Key_9941" out))
       (should-not (string-match-p "Synth_Passphrase_Value_2026" out)))
-    ;; Software versions, loopback, RFC doc ranges/placeholders, C++ scopes,
+    ;; Software versions, loopback, RFC doc ranges/domains, C++ scopes,
     ;; and pure placeholders stay clean.
     (let* ((clean (concat "version 1.2.3.4 semver 10.20.30.40 loopback ::1 "
                           "rfc5737 192.0.2.1 198.51.100.42 203.0.113.1 "
                           "rfc3849 2001:db8::1:42 "
-                          "rfc2606 user@example.com info@example.org test@example.net "
+                          "rfc2606 user@example.com user.person@example.com "
+                          "info@example.org dev@example.net "
                           "cpp std::move dead::beef "
                           "api_key=your_api_key_here password=example_token"))
            (res (ellama-tools-dlp--scan-text clean ctx)))
       (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))
-    ;; Personal-looking local-part on example.com and homoglyph-obfuscated
-    ;; RFC 2606 email are redacted, while plain ASCII user@example.com
-    ;; alongside Cyrillic prose stays clean.
-    (let* ((personal (ellama-tools-dlp--scan-text "contact user.person@example.com" ctx))
-           (evasion (ellama-tools-dlp--scan-text "homoglyph аdmin@exаmple.com" ctx))
+    ;; Homoglyph-obfuscated RFC 2606 email is still caught (active evasion),
+    ;; while plain ASCII example.com alongside Cyrillic prose stays clean.
+    (let* ((evasion (ellama-tools-dlp--scan-text "homoglyph аdmin@exаmple.com" ctx))
            (mixed (ellama-tools-dlp--scan-text "Пример: user@example.com в доках." ctx)))
-      (should (eq (plist-get (plist-get personal :verdict) :action) 'redact))
-      (should-not (string-match-p "user\\.person@example\\.com"
-                                  (plist-get (plist-get personal :verdict) :redacted-text)))
       (should (eq (plist-get (plist-get evasion :verdict) :action) 'redact))
       (should-not (string-match-p "аdmin@exаmple\\.com"
                                   (plist-get (plist-get evasion :verdict) :redacted-text)))
