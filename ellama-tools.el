@@ -555,6 +555,19 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
   :type '(alist :key-type string :value-type plist)
   :group 'ellama)
 
+(defcustom ellama-tools-subagent-list-display-function #'pop-to-buffer
+  "Function used to display the `*Ellama Subagents*' buffer.
+It may be a one-argument buffer-display function such as `pop-to-buffer'
+\(default: other window, selected), `switch-to-buffer' (same window), or
+`display-buffer' (other window without selecting), or a two-argument
+`display-buffer' action function such as `display-buffer-same-window'."
+  :type '(choice (function-item :tag "Other window, selected (pop-to-buffer)" pop-to-buffer)
+                 (function-item :tag "Same window (switch-to-buffer)" switch-to-buffer)
+                 (function-item :tag "Other window, unselected (display-buffer)" display-buffer)
+                 (function-item :tag "Same window action (display-buffer-same-window)" display-buffer-same-window)
+                 (function :tag "Custom function"))
+  :group 'ellama)
+
 (defun ellama-tools--subagent-task-tool-p (tool)
   "Return non-nil when TOOL can spawn or continue a sub-agent."
   (member (llm-tool-name tool) '("task" "task_from_template" "follow_up_task")))
@@ -9341,6 +9354,14 @@ session, or `g' to refresh the list."
                  (plist-get extra :parent-session)
                  (or (ellama-session-id session) ""))))))))))
 
+(defun ellama-tools--display-subagents-buffer (buf)
+  "Display subagents BUF via `ellama-tools-subagent-list-display-function'."
+  (let ((fn (or ellama-tools-subagent-list-display-function #'pop-to-buffer)))
+    (if (and (functionp fn)
+             (eq (car-safe (func-arity fn)) 2))
+        (pop-to-buffer buf (list fn))
+      (funcall fn buf))))
+
 ;;;###autoload
 (defun ellama-tools-list-subagents ()
   "Display active and completed Ellama subagents in a buffer.
@@ -9376,7 +9397,7 @@ window, falling back to a read-only output buffer when no longer live."
                                   'ellama-tools-subagent-entry (cdr row))))
           (insert "(no active or completed subagents)\n")))
       (ellama-tools--subagents-mode))
-    (display-buffer buf)))
+    (ellama-tools--display-subagents-buffer buf)))
 
 (defun ellama-tools--make-subagent-result-callback (callback session)
   "Return callback wrapping CALLBACK with SESSION id metadata."

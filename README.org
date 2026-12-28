@@ -737,6 +737,11 @@ generated text string.
   allowed tools. Configuration of subagents for the ~task~ tool. The built-in
   ~explorer~ and ~coder~ roles include ~session_file~ so a compacted sub-agent
   can recover details from its own live transcript.
+- ~ellama-tools-subagent-list-display-function~: Function used by
+  ~ellama-tools-list-subagents~ to display the ~*Ellama Subagents*~ buffer.
+  Defaults to ~pop-to-buffer~ (other window, selected); can also be set to
+  ~switch-to-buffer~, ~display-buffer~, or a ~display-buffer~ action function
+  such as ~display-buffer-same-window~.
 
 ** Session Provider Keys
 

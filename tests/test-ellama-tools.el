@@ -8838,8 +8838,20 @@ END_ELLAMA_AGENT_STATE"))
             (goto-char (point-min)))
           (ellama-tools--register-subagent
            session worker-buf "explorer" "parent-1" "Inspect auth token flow")
-          (cl-letf (((symbol-function 'display-buffer) #'ignore))
-            (ellama-tools-list-subagents))
+          (let ((displayed nil))
+            (should (eq ellama-tools-subagent-list-display-function #'pop-to-buffer))
+            (let ((ellama-tools-subagent-list-display-function
+                   (lambda (buf) (setq displayed buf))))
+              (ellama-tools-list-subagents))
+            (should (eq displayed (get-buffer "*Ellama Subagents*"))))
+          (let ((pop-action nil))
+            (cl-letf (((symbol-function 'pop-to-buffer)
+                       (lambda (_buf &optional action &rest _)
+                         (setq pop-action action))))
+              (let ((ellama-tools-subagent-list-display-function
+                     #'display-buffer-same-window))
+                (ellama-tools-list-subagents)))
+            (should (equal pop-action (list #'display-buffer-same-window))))
           (let ((switched nil))
             (with-current-buffer "*Ellama Subagents*"
               (should (string-match-p "s1    running   explorer    2/15     Inspect auth token flow"
@@ -8912,7 +8924,7 @@ END_ELLAMA_AGENT_STATE"))
                       (ellama-tools-switch-to-parent-session)
                       (should (eq popped parent-buf)))
                     ;; Pre-existing live subagent buffer is auto-discovered on refresh.
-                    (cl-letf (((symbol-function 'display-buffer) #'ignore))
+                    (let ((ellama-tools-subagent-list-display-function #'ignore))
                       (ellama-tools-list-subagents))
                     (with-current-buffer "*Ellama Subagents*"
                       (should (string-match-p "s2    running   general     0/12     sub-live"
