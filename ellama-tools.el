@@ -9264,17 +9264,29 @@ Prefer the runtime session uid, falling back to the display session id."
                      entry (current-buffer)))))))
 
 (defun ellama-tools--subagents-view-output ()
-  "Display read-only output for the subagent at point."
+  "Open the subagent session buffer at point in the current window.
+Falls back to a read-only output buffer when the session buffer is no
+longer live."
   (interactive)
   (let ((entry (get-text-property (line-beginning-position)
                                   'ellama-tools-subagent-entry)))
     (unless entry
       (user-error "No subagent on this line"))
-    (let* ((id (or (plist-get entry :id) "s?"))
-           (out-buf (get-buffer-create
-                     (format "*Ellama Subagent Output: %s*" id))))
-      (ellama-tools--render-subagent-output-buffer entry out-buf)
-      (display-buffer out-buf))))
+    (let* ((session (plist-get entry :session))
+           (buf (or (and (ellama-session-p session)
+                         (ellama-tools--subagent-buffer
+                          session (plist-get entry :buffer)))
+                    (plist-get entry :buffer))))
+      (if (buffer-live-p buf)
+          (progn
+            (switch-to-buffer buf)
+            (when (bobp)
+              (goto-char (point-max))))
+        (let* ((id (or (plist-get entry :id) "s?"))
+               (out-buf (get-buffer-create
+                         (format "*Ellama Subagent Output: %s*" id))))
+          (ellama-tools--render-subagent-output-buffer entry out-buf)
+          (switch-to-buffer out-buf))))))
 
 (defvar ellama-tools--subagents-mode-map
   (let ((map (make-sparse-keymap)))
@@ -9288,8 +9300,9 @@ Prefer the runtime session uid, falling back to the display session id."
 (define-derived-mode ellama-tools--subagents-mode special-mode
   "Ellama-Subagents"
   "Major mode for inspecting active and completed Ellama subagents.
-Press RET on a subagent line to view its output in a read-only buffer,
-or `g' to refresh the list."
+Press RET on a subagent line to open its live session buffer in the same
+window (or a read-only summary if closed), `^' to jump to the parent
+session, or `g' to refresh the list."
   (setq-local revert-buffer-function
               (lambda (_ignore-auto _noconfirm)
                 (ellama-tools-list-subagents))))
@@ -9331,7 +9344,8 @@ or `g' to refresh the list."
 ;;;###autoload
 (defun ellama-tools-list-subagents ()
   "Display active and completed Ellama subagents in a buffer.
-Press RET on a subagent line to inspect its output in a read-only buffer."
+Press RET on a subagent line to switch to its session buffer in the same
+window, falling back to a read-only output buffer when no longer live."
   (interactive)
   (ellama-tools--sync-active-subagents)
   (let ((buf (get-buffer-create "*Ellama Subagents*"))

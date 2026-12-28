@@ -317,8 +317,9 @@ Optional provider-specific settings:
   processes across Ellama sessions.
 - ~ellama-tools-list-subagents~: Display a buffer listing active and completed
   subagents started via ~task~, ~task_from_template~, or ~follow_up_task~; press
-  ~RET~ on a subagent line to inspect its output in a read-only buffer, or ~^~
-  to jump to its parent session.
+  ~RET~ on a subagent line to switch to its live session buffer in the same
+  window (or a read-only summary buffer if closed), or ~^~ to jump to its parent
+  session.
 - ~ellama-tools-switch-to-parent-session~: Switch from a subagent buffer,
   ~*Ellama Subagent Output*~ buffer, or ~*Ellama Subagents*~ line back to the
   parent Ellama session buffer.

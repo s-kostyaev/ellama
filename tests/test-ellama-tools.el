@@ -8834,34 +8834,49 @@ END_ELLAMA_AGENT_STATE"))
     (unwind-protect
         (progn
           (with-current-buffer worker-buf
-            (insert "Subagent trace line 1\nSubagent trace line 2\n"))
+            (insert "Subagent trace line 1\nSubagent trace line 2\n")
+            (goto-char (point-min)))
           (ellama-tools--register-subagent
            session worker-buf "explorer" "parent-1" "Inspect auth token flow")
           (cl-letf (((symbol-function 'display-buffer) #'ignore))
             (ellama-tools-list-subagents))
-          (with-current-buffer "*Ellama Subagents*"
-            (should (string-match-p "s1    running   explorer    2/15     Inspect auth token flow"
-                                    (buffer-string)))
-            (goto-char (point-min))
-            (search-forward "s1")
-            (should (eq (key-binding (kbd "RET"))
-                        #'ellama-tools--subagents-view-output))
-            (cl-letf (((symbol-function 'display-buffer) #'ignore))
-              (ellama-tools--subagents-view-output)))
-          (with-current-buffer "*Ellama Subagent Output: s1*"
-            (should buffer-read-only)
-            (should (string-match-p "Session ID: sub-uid-1" (buffer-string)))
-            (should (string-match-p "Status:     running" (buffer-string)))
-            (should (string-match-p "Subagent trace line 2" (buffer-string))))
-          ;; After completion and buffer kill, falls back to last reported result.
+          (let ((switched nil))
+            (with-current-buffer "*Ellama Subagents*"
+              (should (string-match-p "s1    running   explorer    2/15     Inspect auth token flow"
+                                      (buffer-string)))
+              (goto-char (point-min))
+              (search-forward "s1")
+              (should (eq (key-binding (kbd "RET"))
+                          #'ellama-tools--subagents-view-output))
+              ;; Live session opens directly in the same window and moves to end for auto-scroll.
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq switched buf)
+                           (set-buffer buf))))
+                (ellama-tools--subagents-view-output)))
+            (should (eq switched worker-buf))
+            (with-current-buffer worker-buf
+              (should (= (point) (point-max)))))
+          ;; After completion and buffer kill, RET falls back to read-only output buffer.
           (let ((cb (ellama-tools--make-subagent-result-callback #'ignore session)))
             (funcall cb "Final summary OK"))
           (setf (ellama-session-extra session)
                 (plist-put (copy-sequence (ellama-session-extra session))
                            :task-completed t))
           (kill-buffer worker-buf)
+          (let ((switched nil))
+            (with-current-buffer "*Ellama Subagents*"
+              (goto-char (point-min))
+              (search-forward "s1")
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq switched buf)
+                           (set-buffer buf))))
+                (ellama-tools--subagents-view-output)))
+            (should (eq switched (get-buffer "*Ellama Subagent Output: s1*"))))
           (with-current-buffer "*Ellama Subagent Output: s1*"
-            (revert-buffer t t)
+            (should buffer-read-only)
+            (should (string-match-p "Session ID: sub-uid-1" (buffer-string)))
             (should (string-match-p "Status:     done" (buffer-string)))
             (should (string-match-p "Final summary OK" (buffer-string))))
           ;; Switching to parent session works from subagent buffer, output buffer, and list buffer.
