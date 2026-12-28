@@ -8821,6 +8821,7 @@ END_ELLAMA_AGENT_STATE"))
   (ellama-test--ensure-local-ellama-tools)
   (let* ((ellama-tools--subagents (make-hash-table :test 'equal))
          (ellama-tools--next-subagent-id 0)
+         (ellama--active-session-states (make-hash-table :test 'equal))
          (worker-buf (generate-new-buffer " *test-subagent-buf*"))
          (session (make-ellama-session
                    :id "sub-display"
@@ -8875,7 +8876,8 @@ END_ELLAMA_AGENT_STATE"))
                                  :id "sub-live"
                                  :extra (list :uid "sub-live-uid"
                                               :subagent t
-                                              :parent-session "parent-1"))))
+                                              :parent-session "parent-1"
+                                              :max-steps 12))))
                   (cl-letf (((symbol-function 'ellama-get-session-buffer)
                              (lambda (id)
                                (when (equal id "parent-1") parent-buf)))
@@ -8893,7 +8895,13 @@ END_ELLAMA_AGENT_STATE"))
                       (goto-char (point-min))
                       (search-forward "s1")
                       (ellama-tools-switch-to-parent-session)
-                      (should (eq popped parent-buf)))))
+                      (should (eq popped parent-buf)))
+                    ;; Pre-existing live subagent buffer is auto-discovered on refresh.
+                    (cl-letf (((symbol-function 'display-buffer) #'ignore))
+                      (ellama-tools-list-subagents))
+                    (with-current-buffer "*Ellama Subagents*"
+                      (should (string-match-p "s2    running   general     0/12     sub-live"
+                                              (buffer-string))))))
               (when (buffer-live-p parent-buf) (kill-buffer parent-buf))
               (when (buffer-live-p sub-buf) (kill-buffer sub-buf)))))
       (when (buffer-live-p worker-buf) (kill-buffer worker-buf))

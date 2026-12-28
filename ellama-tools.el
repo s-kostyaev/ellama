@@ -76,6 +76,7 @@
 (defvar ellama--current-session)
 (defvar ellama--current-session-id)
 (defvar ellama--current-session-uid)
+(defvar ellama--active-session-states)
 (defvar auto-revert-mode)
 
 (defvar ellama-tools-available nil
@@ -9293,11 +9294,46 @@ or `g' to refresh the list."
               (lambda (_ignore-auto _noconfirm)
                 (ellama-tools-list-subagents))))
 
+(defun ellama-tools--sync-active-subagents ()
+  "Register live subagent sessions not yet in `ellama-tools--subagents'."
+  (when (and (boundp 'ellama--active-session-states)
+             (hash-table-p ellama--active-session-states))
+    (maphash
+     (lambda (_uid session)
+       (when (ellama-session-p session)
+         (let ((extra (ellama-session-extra session)))
+           (when (and (plistp extra)
+                      (plist-get extra :subagent)
+                      (not (ellama-tools--find-subagent-entry session)))
+             (ellama-tools--register-subagent
+              session
+              (ellama-tools--subagent-buffer session)
+              (plist-get extra :role)
+              (plist-get extra :parent-session)
+              (or (ellama-session-id session) ""))))))
+     ellama--active-session-states))
+  (when (boundp 'ellama--current-session)
+    (dolist (buf (buffer-list))
+      (when (buffer-live-p buf)
+        (let ((session (buffer-local-value 'ellama--current-session buf)))
+          (when (ellama-session-p session)
+            (let ((extra (ellama-session-extra session)))
+              (when (and (plistp extra)
+                         (plist-get extra :subagent)
+                         (not (ellama-tools--find-subagent-entry session)))
+                (ellama-tools--register-subagent
+                 session
+                 buf
+                 (plist-get extra :role)
+                 (plist-get extra :parent-session)
+                 (or (ellama-session-id session) ""))))))))))
+
 ;;;###autoload
 (defun ellama-tools-list-subagents ()
   "Display active and completed Ellama subagents in a buffer.
 Press RET on a subagent line to inspect its output in a read-only buffer."
   (interactive)
+  (ellama-tools--sync-active-subagents)
   (let ((buf (get-buffer-create "*Ellama Subagents*"))
         rows)
     (maphash
