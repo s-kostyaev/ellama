@@ -2281,13 +2281,13 @@
     ;; PII is opt-in: disabled by default.
     (let* ((ellama-tools-dlp-scan-pii nil)
            (res (ellama-tools-dlp--scan-text
-                 "Contact alice@example.org or DE89 3704 0044 0532 0130 00"
+                 "Contact alice@acme.test or DE89 3704 0044 0532 0130 00"
                  context)))
       (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))
     ;; Enabled PII catches valid entities and rejects hard negatives.
     (let ((ellama-tools-dlp-scan-pii t))
       (let* ((res (ellama-tools-dlp--scan-text
-                   (concat "email=alice@example.org "
+                   (concat "email=alice@acme.test "
                            "visa=4532-0151-1283-0366 "
                            "amex=3782 822463 10005 "
                            "iban=DE89 3704 0044 0532 0130 00 "
@@ -2297,7 +2297,7 @@
              (verdict (plist-get res :verdict))
              (redacted (plist-get verdict :redacted-text)))
         (should (eq (plist-get verdict :action) 'redact))
-        (dolist (secret '("alice@example.org" "4532-0151-1283-0366"
+        (dolist (secret '("alice@acme.test" "4532-0151-1283-0366"
                           "3782 822463 10005" "DE89 3704 0044 0532 0130 00"
                           "+33 1 42 68 53 00" "123-45-6789"))
           (should-not (string-match-p (regexp-quote secret) redacted)))
@@ -2351,18 +2351,18 @@
         (ellama-tools-dlp-regex-rules nil))
     ;; Disabled when `ellama-tools-dlp-scan-prompts' is nil.
     (let ((ellama-tools-dlp-scan-prompts nil))
-      (should (equal (ellama-tools-dlp-scan-prompt "Mail alice@example.org")
-                     "Mail alice@example.org")))
+      (should (equal (ellama-tools-dlp-scan-prompt "Mail alice@acme.test")
+                     "Mail alice@acme.test")))
     ;; Redacts PII/secrets when enabled and keeps raw data out of audit logs.
     (ellama-tools-dlp-reset-runtime-state)
     (let* ((ellama-tools-dlp-scan-prompts t)
            (redacted (ellama-tools-dlp-scan-prompt
-                      "Send to alice@example.org using AKIAIOSFODNN7EXAMPLE"))
+                      "Send to alice@acme.test using AKIAIOSFODNN7EXAMPLE"))
            (incidents (format "%S" (ellama-tools-dlp-recent-incidents))))
-      (should-not (string-match-p "alice@example\\.org" redacted))
+      (should-not (string-match-p "alice@acme\\.test" redacted))
       (should-not (string-match-p "AKIAIOSFODNN7EXAMPLE" redacted))
       (should (string-match-p "Send to" redacted))
-      (should-not (string-match-p "alice@example\\.org" incidents))
+      (should-not (string-match-p "alice@acme\\.test" incidents))
       (should-not (string-match-p "AKIAIOSFODNN7EXAMPLE" incidents)))
     ;; Fail-closed block on internal error.
     (let ((ellama-tools-dlp-scan-prompts t))
@@ -2389,10 +2389,10 @@
               ((symbol-function 'llm-chat)
                (lambda (_provider _prompt) "Invoice Help.")))
       (should (equal (ellama-get-name
-                      "Help alice@example.org with AKIAIOSFODNN7EXAMPLE")
+                      "Help alice@acme.test with AKIAIOSFODNN7EXAMPLE")
                      "Invoice Help"))
       (should (stringp captured-prompt))
-      (should-not (string-match-p "alice@example\\.org" captured-prompt))
+      (should-not (string-match-p "alice@acme\\.test" captured-prompt))
       (should-not (string-match-p "AKIAIOSFODNN7EXAMPLE" captured-prompt)))))
 
 (ert-deftest test-ellama-tools-dlp-enable-privacy-profile ()
@@ -2990,23 +2990,40 @@
          (ctx (ellama-tools-dlp--make-scan-context
                :direction 'output :tool-name "read_file" :payload-length 256)))
     ;; Compressed IPv6 and unsigned alg=none JWT are redacted.
-    (let* ((text (concat "host 2001:db8::1:42 and "
+    (let* ((text (concat "host 2001:db9::1:42 and "
                          "jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJkIjoxfQ. "
                          "json {\"apiKey\":\"SynthSecret_Key_9941\"} "
                          "export PGP_PASSPHRASE='Synth_Passphrase_Value_2026'"))
            (res (ellama-tools-dlp--scan-text text ctx))
            (out (plist-get (plist-get res :verdict) :redacted-text)))
       (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
-      (should-not (string-match-p "2001:db8::1:42" out))
+      (should-not (string-match-p "2001:db9::1:42" out))
       (should-not (string-match-p "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0" out))
       (should-not (string-match-p "SynthSecret_Key_9941" out))
       (should-not (string-match-p "Synth_Passphrase_Value_2026" out)))
-    ;; Software versions, loopback IPv6, C++ scopes, and pure placeholders stay clean.
+    ;; Software versions, loopback, RFC doc ranges/placeholders, C++ scopes,
+    ;; and pure placeholders stay clean.
     (let* ((clean (concat "version 1.2.3.4 semver 10.20.30.40 loopback ::1 "
+                          "rfc5737 192.0.2.1 198.51.100.42 203.0.113.1 "
+                          "rfc3849 2001:db8::1:42 "
+                          "rfc2606 user@example.com info@example.org test@example.net "
                           "cpp std::move dead::beef "
                           "api_key=your_api_key_here password=example_token"))
            (res (ellama-tools-dlp--scan-text clean ctx)))
-      (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))
+    ;; Personal-looking local-part on example.com and homoglyph-obfuscated
+    ;; RFC 2606 email are redacted, while plain ASCII user@example.com
+    ;; alongside Cyrillic prose stays clean.
+    (let* ((personal (ellama-tools-dlp--scan-text "contact user.person@example.com" ctx))
+           (evasion (ellama-tools-dlp--scan-text "homoglyph аdmin@exаmple.com" ctx))
+           (mixed (ellama-tools-dlp--scan-text "Пример: user@example.com в доках." ctx)))
+      (should (eq (plist-get (plist-get personal :verdict) :action) 'redact))
+      (should-not (string-match-p "user\\.person@example\\.com"
+                                  (plist-get (plist-get personal :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get evasion :verdict) :action) 'redact))
+      (should-not (string-match-p "аdmin@exаmple\\.com"
+                                  (plist-get (plist-get evasion :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get mixed :verdict) :action) 'allow)))))
 
 (ert-deftest test-ellama-tools-dlp-stage1-homoglyph-base64-concat-and-phone ()
   (let* ((ellama-tools-dlp-enabled t)

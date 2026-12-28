@@ -527,6 +527,27 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
       (and (>= (length password) 4)
            (not (string-match-p "\\[REDACTED:" password))))))
 
+(defvar ellama-tools-dlp--in-confusable-shadow-p nil
+  "Non-nil while running regex rules against a homoglyph-folded shadow string.")
+
+(defconst ellama-tools-dlp--rfc2606-doc-domains
+  '("example.com" "example.org" "example.net")
+  "RFC 2606 reserved documentation second-level domains.")
+
+(defconst ellama-tools-dlp--rfc2606-placeholder-locals
+  '("admin" "bar" "contact" "demo" "email" "example" "foo" "info" "name"
+    "no-reply" "noreply" "placeholder" "sample" "support" "test" "user"
+    "username" "you" "yourname")
+  "Generic local-parts treated as RFC 2606 documentation placeholders.")
+
+(defun ellama-tools-dlp--rfc2606-email-p (lower-email)
+  "Return non-nil when LOWER-EMAIL is an RFC 2606 placeholder address."
+  (when-let* ((at (string-match-p "@" lower-email)))
+    (and (member (substring lower-email 0 at)
+                 ellama-tools-dlp--rfc2606-placeholder-locals)
+         (member (substring lower-email (1+ at))
+                 ellama-tools-dlp--rfc2606-doc-domains))))
+
 (defun ellama-tools-dlp--email-valid-p (match-text text start end)
   "Return non-nil when MATCH-TEXT at START..END in TEXT is an email address."
   (let ((before (and (> start 0) (aref text (1- start))))
@@ -541,6 +562,10 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
          ;; Exempt SCP-style SSH git URLs such as git@github.com:org/repo.git.
          (not (and (string-prefix-p "git@" lower)
                    (eq after ?:)))
+         ;; Exempt pure-ASCII RFC 2606 documentation placeholders unless
+         ;; actively obfuscated with homoglyphs.
+         (or ellama-tools-dlp--in-confusable-shadow-p
+             (not (ellama-tools-dlp--rfc2606-email-p lower)))
          (not (string-match-p "\\.\\." lower))
          (let ((at (string-match-p "@" lower)))
            (and at
@@ -693,17 +718,23 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
                                       (/= (aref s 0) ?0))))
                            parts)
                  (cl-every (lambda (n) (and (<= 0 n) (<= n 255))) nums)
-                 ;; Preserve loopback, unspecified, and broadcast addresses.
+                 ;; Preserve loopback, unspecified, broadcast, and RFC 5737
+                 ;; documentation ranges (192.0.2/24, 198.51.100/24, 203.0.113/24).
                  (not (= (nth 0 nums) 127))
                  (not (equal nums '(0 0 0 0)))
-                 (not (equal nums '(255 255 255 255))))))))))
+                 (not (equal nums '(255 255 255 255)))
+                 (not (and (= (nth 0 nums) 192) (= (nth 1 nums) 0) (= (nth 2 nums) 2)))
+                 (not (and (= (nth 0 nums) 198) (= (nth 1 nums) 51) (= (nth 2 nums) 100)))
+                 (not (and (= (nth 0 nums) 203) (= (nth 1 nums) 0) (= (nth 2 nums) 113))))))))))
 
 (defun ellama-tools-dlp--ipv6-valid-p (match-text text start end)
   "Return non-nil when MATCH-TEXT at START..END in TEXT is a non-local IPv6."
   (when (ellama-tools-dlp--token-boundary-p text start end '(?_ ?:))
     (let ((lower (downcase match-text)))
       (unless (or (member lower '("::" "::1"))
-                  (string-match-p ":::" lower))
+                  (string-match-p ":::" lower)
+                  ;; Preserve RFC 3849 documentation prefix 2001:db8::/32.
+                  (string-match-p "\\`2001:0?db8:" lower))
         (let* ((dbl (string-search "::" lower))
                (has-second-dbl (and dbl (string-search "::" lower (+ dbl 2)))))
           (unless has-second-dbl
@@ -3659,14 +3690,34 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
             (ellama-tools-dlp--merge-shadow-findings
              all-findings (car dekerned) (cdr dekerned) context selected-rules)))
     (when-let* ((folded (ellama-tools-dlp--fold-confusables-with-map text)))
-      (let ((non-person-rules
-             (cl-remove-if
-              (lambda (rule)
-                (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
-              selected-rules)))
-        (setq all-findings
-              (ellama-tools-dlp--merge-shadow-findings
-               all-findings (car folded) (cdr folded) context non-person-rules))))
+      (let* ((ellama-tools-dlp--in-confusable-shadow-p t)
+             (shadow (car folded))
+             (index-map (cdr folded))
+             (non-person-rules
+              (cl-remove-if
+               (lambda (rule)
+                 (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
+               selected-rules))
+             (before-count (length all-findings))
+             (merged (ellama-tools-dlp--merge-shadow-findings
+                      all-findings shadow index-map context non-person-rules))
+             (kept (cl-subseq merged 0 before-count)))
+        ;; Keep an RFC 2606 shadow email match only if the original span
+        ;; actually contained homoglyph confusable characters.
+        (dolist (f (nthcdr before-count merged))
+          (let* ((rid (plist-get f :rule-id))
+                 (os (plist-get f :match-start))
+                 (oe (plist-get f :match-end))
+                 (orig-slice (and (integerp os) (integerp oe)
+                                  (substring text os oe)))
+                 (fold-slice (and (integerp os) (integerp oe)
+                                  (substring shadow os oe))))
+            (unless (and (equal rid "pii-email")
+                         orig-slice
+                         (equal orig-slice fold-slice)
+                         (ellama-tools-dlp--rfc2606-email-p (downcase orig-slice)))
+              (setq kept (nconc kept (list f))))))
+        (setq all-findings kept)))
     (when-let* ((pct (ellama-tools-dlp--percent-decode-with-map text)))
       (let ((non-person-rules
              (cl-remove-if
