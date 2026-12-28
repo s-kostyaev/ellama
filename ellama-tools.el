@@ -300,6 +300,29 @@ when this timeout expires."
   :type 'number
   :group 'ellama)
 
+(defcustom ellama-tools-allow-unsandboxed-commands t
+  "Allow `shell_command' to request unsandboxed execution with user approval.
+When non-nil and `ellama-tools-use-srt' is enabled, an agent may pass
+`no_sandbox' to `shell_command' to run a single command directly on the
+host outside `srt' (for example, to run host-only tools or open an
+unsandboxed `ixtty' session via `ixtty open --unsandboxed').  Every
+request requires explicit mandatory user approval with a fail-closed
+timeout and never disables `srt' for other commands or running
+background processes.  When nil, all `no_sandbox' requests are rejected
+without prompting."
+  :type 'boolean
+  :group 'ellama)
+
+(defcustom ellama-tools-unsandboxed-confirm-timeout 30
+  "Fail-closed timeout in seconds for unsandboxed `shell_command' approvals.
+When this timeout expires without an explicit `y' from the user, the
+unsandboxed command is automatically denied.  Falls back to
+`ellama-tools-mandatory-confirm-default-timeout' (or 30 seconds) if nil
+or non-positive."
+  :type '(choice (const :tag "Use mandatory default timeout" nil)
+                 (number :tag "Seconds"))
+  :group 'ellama)
+
 (defun ellama-tools--default-trash-command ()
   "Return the standard trash backend for this operating system."
   (pcase system-type
@@ -648,34 +671,40 @@ after TIMEOUT seconds without blocking indefinitely."
                                    (setq timed-out t)
                                    (or default-char ?n))
                       (read-char-choice full-prompt choices))
+                  (quit
+                   (or default-char ?n))
                   (error
                    (setq timed-out t)
                    (or default-char ?n)))))
           (cons ans timed-out))
-      (cons (read-char-choice prompt choices) nil))))
+      (cons (condition-case nil
+                (read-char-choice prompt choices)
+              (quit (or default-char ?n)))
+            nil))))
 
-(defun ellama-tools-confirm-mandatory (prompt &optional details timeout)
-  "Ask the user a mandatory yes/no confirmation for PROMPT.
-Unlike `ellama-tools-confirm', this check is never bypassed by
-`ellama-tools-allow-all' or `ellama-tools-confirm-allowed' and never
-offers an \"always\" option.  Optional DETAILS are displayed when the
-user chooses view (`v').  If the user does not reply within TIMEOUT
-seconds (defaulting to `ellama-tools-confirm-timeout' or
-`ellama-tools-mandatory-confirm-default-timeout'), return nil (the safe
-default)."
-  (let* ((effective-timeout
-          (cond
-           ((and (numberp timeout) (> timeout 0)) timeout)
-           ((and (numberp ellama-tools-confirm-timeout)
-                 (> ellama-tools-confirm-timeout 0))
-            ellama-tools-confirm-timeout)
-           ((and (numberp ellama-tools-mandatory-confirm-default-timeout)
-                 (> ellama-tools-mandatory-confirm-default-timeout 0))
-            ellama-tools-mandatory-confirm-default-timeout)
-           (t 30)))
+(defun ellama-tools--mandatory-effective-timeout (&optional timeout)
+  "Return positive fail-closed timeout in seconds for mandatory prompts.
+Uses TIMEOUT when positive, else `ellama-tools-confirm-timeout', else
+`ellama-tools-mandatory-confirm-default-timeout', else 30."
+  (cond
+   ((and (numberp timeout) (> timeout 0)) timeout)
+   ((and (numberp ellama-tools-confirm-timeout)
+         (> ellama-tools-confirm-timeout 0))
+    ellama-tools-confirm-timeout)
+   ((and (numberp ellama-tools-mandatory-confirm-default-timeout)
+         (> ellama-tools-mandatory-confirm-default-timeout 0))
+    ellama-tools-mandatory-confirm-default-timeout)
+   (t 30)))
+
+(defun ellama-tools--confirm-mandatory-detailed (prompt &optional details timeout)
+  "Ask a mandatory fail-closed confirmation for PROMPT.
+Returns symbol `approved', `rejected', or `timed-out'.
+Optional DETAILS are shown when the user selects `(v)iew'.
+TIMEOUT overrides the default fail-closed timeout in seconds."
+  (let* ((effective-timeout (ellama-tools--mandatory-effective-timeout timeout))
          (choices (if details '(?y ?n ?v) '(?y ?n)))
          (suffix (if details " (y)es, (n)o, (v)iew: " " (y)es, (n)o: "))
-         approved)
+         (outcome 'rejected))
     (save-window-excursion
       (while
           (let* ((res (ellama-tools--read-char-choice
@@ -697,15 +726,27 @@ default)."
               t)
              ((eq answer ?y)
               (ellama-tools--log-call "mandatory-accepted" prompt nil)
-              (setq approved t)
+              (setq outcome 'approved)
               nil)
              (t
               (ellama-tools--log-call
                (if timed-out "mandatory-timed-out" "mandatory-rejected")
                prompt nil)
-              (setq approved nil)
+              (setq outcome (if timed-out 'timed-out 'rejected))
               nil)))))
-    approved))
+    outcome))
+
+(defun ellama-tools-confirm-mandatory (prompt &optional details timeout)
+  "Ask the user a mandatory yes/no confirmation for PROMPT.
+Unlike `ellama-tools-confirm', this check is never bypassed by
+`ellama-tools-allow-all' or `ellama-tools-confirm-allowed' and never
+offers an \"always\" option.  Optional DETAILS are displayed when the
+user chooses view (`v').  If the user does not reply within TIMEOUT
+seconds (defaulting to `ellama-tools-confirm-timeout' or
+`ellama-tools-mandatory-confirm-default-timeout'), return nil (the safe
+default)."
+  (eq (ellama-tools--confirm-mandatory-detailed prompt details timeout)
+      'approved))
 
 (defun ellama-tools--confirm-call (function function-name &rest args)
   "Ask for confirmation before calling FUNCTION named FUNCTION-NAME.
@@ -719,6 +760,13 @@ callback and return nil."
   (let ((confirmation (and (hash-table-p ellama-tools-confirm-allowed)
                            (gethash function ellama-tools-confirm-allowed nil))))
     (cond
+     ;; Unsandboxed shell commands always use their own non-bypassable
+     ;; mandatory confirmation inside `ellama-tools-shell-command-tool'
+     ;; (no "(a)lways" option, fail-closed timeout).
+     ((and (eq function #'ellama-tools-shell-command-tool)
+           ellama-tools-use-srt
+           (ellama-tools--json-truthy-p (nth 4 args)))
+      (apply function args))
      ;; If user has approved all calls, just execute the function
      ((or confirmation
           ellama-tools-allow-all
@@ -6543,8 +6591,10 @@ Escalates to `SIGTERM' and `SIGKILL' if the process stays alive."
 
 (add-hook 'kill-emacs-hook #'ellama-tools--cleanup-all-processes)
 
-(defun ellama-tools--register-background-process (proc buf cmd directory session)
+(defun ellama-tools--register-background-process
+    (proc buf cmd directory session &optional unsandboxed)
   "Register live PROC with output BUF, CMD, DIRECTORY, and SESSION.
+When UNSANDBOXED is non-nil, record that this process runs outside `srt'.
 Return the new process registry entry plist."
   (setq ellama-tools--next-process-id (1+ ellama-tools--next-process-id))
   (let* ((id (format "p%d" ellama-tools--next-process-id))
@@ -6556,6 +6606,8 @@ Return the new process registry entry plist."
                       :process proc
                       :buffer buf
                       :session-key session-key
+                      :unsandboxed (and unsandboxed t)
+                      :sandboxed (and ellama-tools-use-srt (not unsandboxed) t)
                       :started-at now
                       :last-output-at now
                       :read-pos (with-current-buffer buf (point-min))
@@ -6598,164 +6650,218 @@ Return the new process registry entry plist."
                     nil t))))
     entry))
 
-(defun ellama-tools-shell-command-tool (callback cmd &optional timeout background)
+(defun ellama-tools--approve-unsandboxed-command (cmd directory background reason)
+  "Request mandatory fail-closed approval to run CMD outside `srt'.
+DIRECTORY, BACKGROUND, and REASON are shown in the confirmation details.
+Return symbol `approved', `disabled', `rejected', or `timed-out'."
+  (if (not ellama-tools-allow-unsandboxed-commands)
+      'disabled
+    (let* ((timeout-s (ellama-tools--mandatory-effective-timeout
+                       ellama-tools-unsandboxed-confirm-timeout))
+           (cmd-short (string-truncate-left
+                       (replace-regexp-in-string "[\n\r\t]+" " " (or cmd ""))
+                       ellama-tools-argument-max-length))
+           (reason-str (if (and (stringp reason) (not (string-empty-p (string-trim reason))))
+                           (string-trim reason)
+                         "(none provided)"))
+           (prompt (format "[UNSANDBOXED] Run OUTSIDE srt sandbox: %s?" cmd-short))
+           (details
+            (concat
+             "WARNING: This single command will run directly on the host WITHOUT\n"
+             "`srt' sandbox restrictions.  Other commands and running background\n"
+             "processes remain unaffected and will not be interrupted.\n\n"
+             (format "Command:    %s\n" (or cmd ""))
+             (format "Directory:  %s\n" (or directory ""))
+             (format "Background: %s\n" (if background "yes" "no"))
+             (format "Reason:     %s\n" reason-str)
+             (format "Timeout:    %gs (fail-closed: auto-denied on timeout)\n"
+                     timeout-s))))
+      (ellama-tools--confirm-mandatory-detailed prompt details timeout-s))))
+
+(defun ellama-tools-shell-command-tool
+    (callback cmd &optional timeout background no-sandbox reason)
   "Execute shell command CMD.
 CALLBACK – function called once with the result string.
 TIMEOUT is the optional command timeout in seconds.
 When BACKGROUND is non-nil (or `ellama-tools-shell-command-timeout-action'
 is `background'), a process still running after TIMEOUT is promoted to a
-managed background process instead of being killed."
-  (let ((argv (ellama-tools--command-argv
-               shell-file-name shell-command-switch cmd))
-        (timeout (ellama-tools--shell-command-timeout timeout))
-        (promote-to-bg
-         (or (ellama-tools--json-truthy-p background)
-             (eq ellama-tools-shell-command-timeout-action 'background)))
-        (process-environment
-         (ellama-tools--shell-command-process-environment))
-        (session (ellama-tools--active-session))
-        (workdir default-directory)
-        (file-buffers
-         (ellama-tools--prepare-shell-command-file-buffers
-          default-directory)))
-    (condition-case err
-        (let ((buf (get-buffer-create
-                    (concat (make-temp-name " *ellama shell command") "*")))
-              process timer done timed-out promoted write-origin tracked-digest backup-plan)
-          (cl-labels
-              ((command-output ()
-                 ;; trim trailing newline to reduce noisy tool output
-                 (ellama-tools--sanitize-tool-text-output
-                  (string-trim-right
-                   (with-current-buffer buf (buffer-string))
-                   "\n")
-                  "Command output"))
-               (timeout-result ()
-                 (let ((output (command-output)))
-                   (if (string-empty-p output)
-                       (format "Command timed out after %s seconds."
-                               timeout)
-                     (format "Command timed out after %s seconds.\n%s"
-                             timeout output))))
-               (finish (result &optional keep-buffer)
-                 (unless done
-                   (setq done t)
-                   (when timer
-                     (cancel-timer timer))
-                   (unwind-protect
-                       (let ((warnings
-                              (ellama-tools--restore-shell-command-file-buffers
-                               file-buffers)))
-                         (funcall
-                          callback
-                          (ellama-tools--shell-command-result-with-buffer-warnings
-                           result warnings)))
-                     (when (and (not keep-buffer) (buffer-live-p buf))
-                       (kill-buffer buf)))))
-               (finish-process (proc)
-                 (unless promoted
-                   (if timed-out
-                       (finish (timeout-result))
-                     (let* ((output (command-output))
-                            (exit-code (process-exit-status proc))
-                            (result
-                             (cond
-                              ((and (string= output "") (zerop exit-code))
-                               "Command completed successfully with no output.")
-                              ((string= output "")
-                               (format
-                                "Command failed with exit code %d and no output."
-                                exit-code))
-                              ((zerop exit-code)
-                               output)
-                              (t
-                               (format "Command failed with exit code %d.\n%s"
-                                       exit-code output)))))
-                       (when (zerop exit-code)
-                         (when write-origin
-                           (ellama-tools--record-session-write session write-origin tracked-digest))
-                         (when backup-plan
-                           (ellama-tools--record-file-backup session backup-plan)))
-                       (finish result))))))
-            (when-let* ((session)
-                        (overwrite (ellama-tools--literal-overwrite cmd))
-                        (digest (ellama-tools--literal-writer-digest (cdr overwrite))))
-              (setq write-origin (ellama-tools--session-write-origin session (car overwrite))
-                    tracked-digest digest))
-            (when session
-              (setq backup-plan (ellama-tools--shell-backup-plan cmd)))
-            (when (and ellama-tools--confirmed-rm-git-evidence
-                       (not (equal ellama-tools--confirmed-rm-git-evidence
-                                   (ellama-tools--rm-git-commit cmd))))
-              (kill-buffer buf)
-              (user-error
-               (concat "Ellama could not reverify the file against Git "
-                       "before execution. Submit the tool call again.")))
-            (when (and ellama-tools--shell-deletion-recovery
-                       (not (equal ellama-tools--shell-deletion-recovery
-                                   (ellama-tools--shell-deletion-evidence cmd))))
-              (kill-buffer buf)
-              (user-error (concat "Ellama could not reverify deletion recovery.  "
-                                  "Submit the call again or use trash_files")))
-            (when (and ellama-tools--overwrite-evidence
-                       (not (ellama-tools--shell-overwrite-evidence-current-p
-                             cmd ellama-tools--overwrite-evidence session)))
-              (kill-buffer buf)
-              (user-error "%s"
-                          (if (eq (plist-get ellama-tools--overwrite-evidence :source)
-                                  'shell-no-outputs)
-                              "Ellama could not reverify the shell command. Submit it again."
-                            (concat "Ellama could not reverify the overwrite target."
-                                    ellama-tools--overwrite-retry-hint))))
-            (setq process
-                  (apply #'start-file-process
-                         "*ellama-shell-command*" buf
-                         (car argv) (cdr argv)))
-            (set-process-sentinel
-             process
-             (lambda (proc _)
-               (when (not (process-live-p proc))
-                 (finish-process proc))))
-            (setq timer
-                  (run-at-time
-                   timeout nil
-                   (lambda ()
-                     (when (and process (process-live-p process))
-                       (if promote-to-bg
-                           (progn
-                             (setq promoted t)
-                             (let* ((entry (ellama-tools--register-background-process
-                                            process buf cmd workdir session))
-                                    (id (plist-get entry :id))
-                                    (initial (ellama-tools--process-raw-output entry t))
-                                    (safe (ellama-tools--sanitize-tool-text-output
-                                           initial
-                                           (format "Process %s output" id)))
-                                    (summary
-                                     (concat
-                                      (format "Process %s is still running in the background after %s seconds.\n"
-                                              id timeout)
-                                      (format "Command: %s\n" cmd)
-                                      (format "Use `shell_process' with id %S to read output, wait for a pattern/exit, send input, or stop it."
-                                              id)
-                                      (if (string-empty-p safe)
-                                          ""
-                                        (concat "\n\nInitial output:\n" safe)))))
-                               (finish summary t)))
-                         (setq timed-out t)
-                         (let ((result (timeout-result)))
-                           (ellama-tools--process-signal-group process 'SIGTERM)
-                           (delete-process process)
-                           (finish result)))))))))
-      (error
-       (let ((warnings
-              (ellama-tools--restore-shell-command-file-buffers file-buffers)))
-         (funcall
-          callback
-          (ellama-tools--shell-command-result-with-buffer-warnings
-           (format "Failed to start shell command: %s"
-                   (error-message-string err))
-           warnings))))))
+managed background process instead of being killed.
+When NO-SANDBOX is non-nil and `ellama-tools-use-srt' is enabled, request
+explicit mandatory user approval (with a fail-closed timeout) to run ONLY
+this command outside `srt', displaying optional REASON."
+  (let* ((want-unsandboxed (and ellama-tools-use-srt
+                                (ellama-tools--json-truthy-p no-sandbox)))
+         (promote-to-bg
+          (or (ellama-tools--json-truthy-p background)
+              (eq ellama-tools-shell-command-timeout-action 'background)))
+         (workdir default-directory)
+         (approval
+          (if want-unsandboxed
+              (ellama-tools--approve-unsandboxed-command
+               cmd workdir promote-to-bg reason)
+            'not-needed)))
+    (if (and want-unsandboxed (not (eq approval 'approved)))
+        (funcall
+         callback
+         (pcase approval
+           ('disabled
+            "Unsandboxed execution is disabled (`ellama-tools-allow-unsandboxed-commands' is nil).")
+           ('timed-out
+            (format
+             "Timed out after %gs waiting for mandatory user approval to run outside the sandbox (fail-closed: denied)."
+             (ellama-tools--mandatory-effective-timeout
+              ellama-tools-unsandboxed-confirm-timeout)))
+           (_
+            "Unsandboxed execution was denied by the user.")))
+      (let ((argv (let ((ellama-tools-use-srt (and ellama-tools-use-srt
+                                                   (not want-unsandboxed))))
+                    (ellama-tools--command-argv
+                     shell-file-name shell-command-switch cmd)))
+            (timeout (ellama-tools--shell-command-timeout timeout))
+            (process-environment
+             (ellama-tools--shell-command-process-environment))
+            (session (ellama-tools--active-session))
+            (file-buffers
+             (ellama-tools--prepare-shell-command-file-buffers
+              workdir)))
+        (condition-case err
+            (let ((buf (get-buffer-create
+                        (concat (make-temp-name " *ellama shell command") "*")))
+                  process timer done timed-out promoted write-origin tracked-digest backup-plan)
+              (cl-labels
+                  ((command-output ()
+                     ;; trim trailing newline to reduce noisy tool output
+                     (ellama-tools--sanitize-tool-text-output
+                      (string-trim-right
+                       (with-current-buffer buf (buffer-string))
+                       "\n")
+                      "Command output"))
+                   (timeout-result ()
+                     (let ((output (command-output)))
+                       (if (string-empty-p output)
+                           (format "Command timed out after %s seconds."
+                                   timeout)
+                         (format "Command timed out after %s seconds.\n%s"
+                                 timeout output))))
+                   (finish (result &optional keep-buffer)
+                     (unless done
+                       (setq done t)
+                       (when timer
+                         (cancel-timer timer))
+                       (unwind-protect
+                           (let ((warnings
+                                  (ellama-tools--restore-shell-command-file-buffers
+                                   file-buffers)))
+                             (funcall
+                              callback
+                              (ellama-tools--shell-command-result-with-buffer-warnings
+                               result warnings)))
+                         (when (and (not keep-buffer) (buffer-live-p buf))
+                           (kill-buffer buf)))))
+                   (finish-process (proc)
+                     (unless promoted
+                       (if timed-out
+                           (finish (timeout-result))
+                         (let* ((output (command-output))
+                                (exit-code (process-exit-status proc))
+                                (result
+                                 (cond
+                                  ((and (string= output "") (zerop exit-code))
+                                   "Command completed successfully with no output.")
+                                  ((string= output "")
+                                   (format
+                                    "Command failed with exit code %d and no output."
+                                    exit-code))
+                                  ((zerop exit-code)
+                                   output)
+                                  (t
+                                   (format "Command failed with exit code %d.\n%s"
+                                           exit-code output)))))
+                           (when (zerop exit-code)
+                             (when write-origin
+                               (ellama-tools--record-session-write session write-origin tracked-digest))
+                             (when backup-plan
+                               (ellama-tools--record-file-backup session backup-plan)))
+                           (finish result))))))
+                (when-let* ((session)
+                            (overwrite (ellama-tools--literal-overwrite cmd))
+                            (digest (ellama-tools--literal-writer-digest (cdr overwrite))))
+                  (setq write-origin (ellama-tools--session-write-origin session (car overwrite))
+                        tracked-digest digest))
+                (when session
+                  (setq backup-plan (ellama-tools--shell-backup-plan cmd)))
+                (when (and ellama-tools--confirmed-rm-git-evidence
+                           (not (equal ellama-tools--confirmed-rm-git-evidence
+                                       (ellama-tools--rm-git-commit cmd))))
+                  (kill-buffer buf)
+                  (user-error
+                   (concat "Ellama could not reverify the file against Git "
+                           "before execution. Submit the tool call again.")))
+                (when (and ellama-tools--shell-deletion-recovery
+                           (not (equal ellama-tools--shell-deletion-recovery
+                                       (ellama-tools--shell-deletion-evidence cmd))))
+                  (kill-buffer buf)
+                  (user-error (concat "Ellama could not reverify deletion recovery.  "
+                                      "Submit the call again or use trash_files")))
+                (when (and ellama-tools--overwrite-evidence
+                           (not (ellama-tools--shell-overwrite-evidence-current-p
+                                 cmd ellama-tools--overwrite-evidence session)))
+                  (kill-buffer buf)
+                  (user-error "%s"
+                              (if (eq (plist-get ellama-tools--overwrite-evidence :source)
+                                      'shell-no-outputs)
+                                  "Ellama could not reverify the shell command. Submit it again."
+                                (concat "Ellama could not reverify the overwrite target."
+                                        ellama-tools--overwrite-retry-hint))))
+                (setq process
+                      (apply #'start-file-process
+                             "*ellama-shell-command*" buf
+                             (car argv) (cdr argv)))
+                (set-process-sentinel
+                 process
+                 (lambda (proc _)
+                   (when (not (process-live-p proc))
+                     (finish-process proc))))
+                (setq timer
+                      (run-at-time
+                       timeout nil
+                       (lambda ()
+                         (when (and process (process-live-p process))
+                           (if promote-to-bg
+                               (progn
+                                 (setq promoted t)
+                                 (let* ((entry (ellama-tools--register-background-process
+                                                process buf cmd workdir session want-unsandboxed))
+                                        (id (plist-get entry :id))
+                                        (initial (ellama-tools--process-raw-output entry t))
+                                        (safe (ellama-tools--sanitize-tool-text-output
+                                               initial
+                                               (format "Process %s output" id)))
+                                        (summary
+                                         (concat
+                                          (format "Process %s is still running in the background after %s seconds.\n"
+                                                  id timeout)
+                                          (format "Command: %s\n" cmd)
+                                          (format "Use `shell_process' with id %S to read output, wait for a pattern/exit, send input, or stop it."
+                                                  id)
+                                          (if (string-empty-p safe)
+                                              ""
+                                            (concat "\n\nInitial output:\n" safe)))))
+                                   (finish summary t)))
+                             (setq timed-out t)
+                             (let ((result (timeout-result)))
+                               (ellama-tools--process-signal-group process 'SIGTERM)
+                               (delete-process process)
+                               (finish result)))))))))
+          (error
+           (let ((warnings
+                  (ellama-tools--restore-shell-command-file-buffers file-buffers)))
+             (funcall
+              callback
+              (ellama-tools--shell-command-result-with-buffer-warnings
+               (format "Failed to start shell command: %s"
+                       (error-message-string err))
+               warnings))))))))
   ;; async tool should always return nil
   ;; to work properly with the llm library
   nil)
@@ -6788,7 +6894,23 @@ managed background process instead of being killed."
      :optional
      t
      :description
-     "When true, keep the command running as a managed background process if it has not exited within timeout, returning its process id for `shell_process'."))
+     "When true, keep the command running as a managed background process if it has not exited within timeout, returning its process id for `shell_process'.")
+    (:name
+     "no_sandbox"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "When true, request explicit mandatory user approval (fail-closed on timeout) to run ONLY this single command outside the `srt' sandbox without affecting other commands or running background processes. Also supports opening an unsandboxed `ixtty' session via `ixtty open --unsandboxed -- ...'.")
+    (:name
+     "reason"
+     :type
+     string
+     :optional
+     t
+     :description
+     "Short explanation shown to the user for why `no_sandbox' is required."))
    :description
    "Execute shell command CMD."))
 
@@ -6829,12 +6951,16 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                                              (or (plist-get entry :last-output-at)
                                                  (plist-get entry :started-at)
                                                  (float-time))))))
-                      (push (format "%s  %-8s%s  idle=%.1fs  cmd=%s"
+                      (push (format "%s  %-8s%s  %s  idle=%.1fs  cmd=%s"
                                     (plist-get entry :id)
                                     status
                                     (if (and (not live) (integerp code))
                                         (format "(%d)" code)
                                       "")
+                                    (cond
+                                     ((plist-get entry :unsandboxed) "sandbox=none")
+                                     ((plist-get entry :sandboxed) "sandbox=srt")
+                                     (t "sandbox=off"))
                                     idle
                                     (plist-get entry :cmd))
                             rows))))
@@ -7053,11 +7179,15 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                         (symbol-name (or (plist-get entry :status) 'exited))))
               (code (plist-get entry :exit-code))
               (pbuf (plist-get entry :buffer)))
-         (push (format "%-4s  %-10s  %-22s  %s"
+         (push (format "%-4s  %-10s  %-12s  %-22s  %s"
                        (plist-get entry :id)
                        (if (and (not live) (integerp code))
                            (format "%s(%d)" status code)
                          status)
+                       (cond
+                        ((plist-get entry :unsandboxed) "none")
+                        ((plist-get entry :sandboxed) "srt")
+                        (t "off"))
                        (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
                        (plist-get entry :cmd))
                rows)))
@@ -7065,8 +7195,8 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert "ID    STATUS      BUFFER                  COMMAND\n")
-        (insert "----  ----------  ----------------------  -------\n")
+        (insert "ID    STATUS      SANDBOX       BUFFER                  COMMAND\n")
+        (insert "----  ----------  ------------  ----------------------  -------\n")
         (if rows
             (dolist (row (sort rows #'string<))
               (insert row "\n"))

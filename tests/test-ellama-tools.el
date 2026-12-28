@@ -8333,6 +8333,161 @@ END_ELLAMA_AGENT_STATE"))
             (should-not (ellama-tools--process-entry-live-p entry))))
       (ellama-tools--cleanup-all-processes))))
 
+(ert-deftest test-ellama-tools-unsandboxed-requires-mandatory-confirm ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-all t)
+        (ellama-tools-allow-unsandboxed-commands t)
+        (ellama-tools-unsandboxed-confirm-timeout 15)
+        (ellama-tools-confirm-allowed (make-hash-table))
+        (prompted nil)
+        (seen-choices nil)
+        (seen-timeout nil)
+        (spawned nil)
+        (result-box (list nil)))
+    (puthash #'ellama-tools-shell-command-tool t ellama-tools-confirm-allowed)
+    (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+               (lambda (prompt choices &optional timeout _default)
+                 (setq prompted prompt
+                       seen-choices choices
+                       seen-timeout timeout)
+                 (cons ?n nil)))
+              ((symbol-function 'start-file-process)
+               (lambda (&rest _args)
+                 (setq spawned t)
+                 (error "Should not spawn when denied"))))
+      (ellama-tools-confirm
+       #'ellama-tools-shell-command-tool
+       (lambda (res) (setcar result-box res))
+       "ixtty open --unsandboxed -- echo hi" 5 nil t "Need host tool")
+      (should (stringp prompted))
+      (should (string-match-p "\\[UNSANDBOXED\\]" prompted))
+      (should-not (memq ?a seen-choices))
+      (should (equal seen-timeout 15))
+      (should-not spawned)
+      (should (equal (car result-box)
+                     "Unsandboxed execution was denied by the user."))
+      (should ellama-tools-use-srt))))
+
+(ert-deftest test-ellama-tools-unsandboxed-timeout-fails-closed ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-all t)
+        (ellama-tools-allow-unsandboxed-commands t)
+        (ellama-tools-unsandboxed-confirm-timeout 0.05)
+        (spawned nil)
+        (result-box (list nil)))
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (_prompt _choices &rest _rest)
+                 (sleep-for 0.3)
+                 ?y))
+              ((symbol-function 'start-file-process)
+               (lambda (&rest _args)
+                 (setq spawned t)
+                 (error "Should not spawn on timeout"))))
+      (ellama-tools-shell-command-tool
+       (lambda (res) (setcar result-box res))
+       "echo secret" 5 nil t "Testing fail-closed timeout")
+      (should-not spawned)
+      (should (string-match-p "Timed out.*fail-closed: denied"
+                              (car result-box)))
+      (should ellama-tools-use-srt))))
+
+(ert-deftest test-ellama-tools-unsandboxed-disabled-rejects-without-prompt ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-unsandboxed-commands nil)
+        (prompted nil)
+        (result-box (list nil)))
+    (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+               (lambda (&rest _args)
+                 (setq prompted t)
+                 (cons ?y nil))))
+      (ellama-tools-shell-command-tool
+       (lambda (res) (setcar result-box res))
+       "echo hi" 5 nil t "Should be disabled")
+      (should-not prompted)
+      (should (string-match-p "Unsandboxed execution is disabled"
+                              (car result-box))))))
+
+(ert-deftest test-ellama-tools-unsandboxed-preserves-background-processes ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-unsandboxed-commands t)
+        (ellama-tools-unsandboxed-confirm-timeout 0.05)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (ellama-tools-shell-command-timeout-action 'kill)
+        (seen-argvs nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama-tools--command-argv)
+                   (lambda (program &rest args)
+                     (let ((argv (if ellama-tools-use-srt
+                                     (list "env" "ELLAMA_TEST_SANDBOX=srt"
+                                           program (car args) (cadr args))
+                                   (cons program args))))
+                       (push (cons ellama-tools-use-srt argv) seen-argvs)
+                       argv))))
+          ;; 1. Start a sandboxed background process p1.
+          (let ((bg-box (list nil)))
+            (ellama-tools-shell-command-tool
+             (lambda (res) (setcar bg-box res))
+             "python3 -u -c 'import os, time; print(\"BG_SB=\" + os.environ.get(\"ELLAMA_TEST_SANDBOX\", \"none\")); time.sleep(10)'"
+             0.25 t)
+            (should (string-match-p "Process p1 is still running in the background"
+                                    (ellama-test--wait-for-result bg-box 3.0))))
+          ;; 2. Trigger a timed-out unsandboxed request; p1 must keep running.
+          (let ((to-box (list nil)))
+            (cl-letf (((symbol-function 'read-char-choice)
+                       (lambda (_prompt _choices &rest _rest)
+                         (sleep-for 0.2)
+                         ?y)))
+              (ellama-tools-shell-command-tool
+               (lambda (res) (setcar to-box res))
+               "echo never" 5 nil t "timeout test"))
+            (should (string-match-p "fail-closed: denied" (car to-box)))
+            (should (ellama-tools--process-entry-live-p
+                     (gethash "p1" ellama-tools--processes))))
+          ;; 3. Approve a single unsandboxed foreground command; verify no srt wrapper
+          ;;    and p1 stays alive.
+          (let ((fg-box (list nil)))
+            (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+                       (lambda (&rest _args) (cons ?y nil))))
+              (ellama-tools-shell-command-tool
+               (lambda (res) (setcar fg-box res))
+               "python3 -c 'import os; print(\"FG_SB=\" + os.environ.get(\"ELLAMA_TEST_SANDBOX\", \"none\"))'"
+               5 nil t "approved host check"))
+            (should (equal (ellama-test--wait-for-result fg-box 3.0)
+                           "FG_SB=none"))
+            (should ellama-tools-use-srt)
+            (should (ellama-tools--process-entry-live-p
+                     (gethash "p1" ellama-tools--processes))))
+          ;; 4. Approve an unsandboxed background process p2 alongside sandboxed p1.
+          (let ((bg2-box (list nil)))
+            (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+                       (lambda (&rest _args) (cons ?y nil))))
+              (ellama-tools-shell-command-tool
+               (lambda (res) (setcar bg2-box res))
+               "sleep 10" 0.15 t t "approved host bg"))
+            (should (string-match-p "Process p2 is still running in the background"
+                                    (ellama-test--wait-for-result bg2-box 3.0))))
+          ;; 5. Verify both processes are listed with distinct sandbox labels.
+          (let ((list-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar list-box res)) "list")
+            (let ((listed (ellama-test--wait-for-result list-box 2.0)))
+              (should (string-match-p "p1  running   sandbox=srt" listed))
+              (should (string-match-p "p2  running   sandbox=none" listed))))
+          ;; 6. Next normal command still uses srt.
+          (let ((norm-box (list nil)))
+            (ellama-tools-shell-command-tool
+             (lambda (res) (setcar norm-box res))
+             "python3 -c 'import os; print(\"NEXT_SB=\" + os.environ.get(\"ELLAMA_TEST_SANDBOX\", \"none\"))'"
+             5)
+            (should (equal (ellama-test--wait-for-result norm-box 3.0)
+                           "NEXT_SB=srt"))))
+      (ellama-tools--cleanup-all-processes))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

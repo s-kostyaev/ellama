@@ -629,6 +629,14 @@ generated text string.
 - ~ellama-tools-mandatory-confirm-default-timeout~: Default timeout in seconds
   (default 30) for mandatory user confirmation prompts that cannot be bypassed
   by ~ellama-tools-allow-all~ and default to deny when unanswered.
+- ~ellama-tools-allow-unsandboxed-commands~: Allow ~shell_command~ to request
+  running a single command outside ~srt~ via its optional ~no_sandbox~ argument
+  (default ~t~). Each request still goes through mandatory user approval with a
+  fail-closed timeout and never interrupts running background processes. Set to
+  ~nil~ to reject all ~no_sandbox~ requests without prompting.
+- ~ellama-tools-unsandboxed-confirm-timeout~: Fail-closed timeout in seconds
+  (default 30) for approving an unsandboxed ~shell_command~. Unanswered prompts
+  auto-deny without touching other commands or background processes.
 - ~ellama-tools-allowed~: List of allowed ~ellama~ tools. Tools from this list
   will work without user confirmation.
 - ~ellama-tools-trash-command~: Executable used by ~trash_files~. Defaults to
