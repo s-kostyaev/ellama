@@ -1,4 +1,4 @@
-This is ellama.info, produced by makeinfo version 7.2 from ellama.texi.
+This is ellama.info, produced by makeinfo version 7.1 from ellama.texi.
 
 Copyright (C) 2023-2026 Free Software Foundation, Inc.
 
@@ -202,6 +202,7 @@ Agent Skills
 * Directory Structure::
 * Creating a Skill::
 * How It Works::
+
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -547,6 +548,10 @@ File: ellama.info,  Node: Tools and DLP,  Prev: Blueprints and Community Prompts
    • ‘ellama-tools-disable-all’: Disable all enabled tools
      simultaneously.  Use this command to reset the system to a minimal
      state, ensuring no tools are active.
+   • ‘ellama-tools-list-processes’: Display a buffer listing managed
+     background shell processes started by ‘shell_command’.
+   • ‘ellama-tools-stop-all-processes’: Stop all running managed
+     background shell processes across Ellama sessions.
    • ‘ellama-tools-dlp-show-incident-stats’: Show a summary buffer with
      recent DLP incident statistics.
    • ‘ellama-tools-dlp-clear-session-bypasses’: Clear session-scoped DLP
@@ -880,6 +885,13 @@ File: ellama.info,  Node: Tool Prompts and Edit Behavior,  Next: DLP and Irrever
      for tool operations.
    • ‘ellama-tools-shell-command-default-timeout’: Default timeout for
      shell command execution.
+   • ‘ellama-tools-shell-command-timeout-action’: Action when
+     ‘shell_command’ exceeds its timeout (‘kill’ terminates the process;
+     ‘background’ keeps it running as a managed background process
+     accessible via ‘shell_process’).
+   • ‘ellama-tools-process-max-output-bytes’: Maximum output bytes
+     retained in each managed background process buffer before trimming
+     the oldest output (default 524288).
 
 
 File: ellama.info,  Node: DLP and Irreversible Actions,  Next: Transient Menus Community Prompts and Diagnostics,  Prev: Tool Prompts and Edit Behavior,  Up: Option Reference
@@ -954,6 +966,14 @@ File: ellama.info,  Node: Tool Access and Sandboxing,  Next: Task Templates Blue
 
    • ‘ellama-tools-allow-all’: Allow ‘ellama’ using all the tools
      without user confirmation.  Dangerous.  Use at your own risk.
+   • ‘ellama-tools-confirm-timeout’: Optional timeout in seconds for
+     tool confirmation prompts.  When set to a positive number,
+     unanswered prompts fall back to denying the call instead of
+     blocking the session indefinitely.
+   • ‘ellama-tools-mandatory-confirm-default-timeout’: Default timeout
+     in seconds (default 30) for mandatory user confirmation prompts
+     that cannot be bypassed by ‘ellama-tools-allow-all’ and default to
+     deny when unanswered.
    • ‘ellama-tools-allowed’: List of allowed ‘ellama’ tools.  Tools from
      this list will work without user confirmation.
    • ‘ellama-tools-trash-command’: Executable used by ‘trash_files’.
@@ -3264,81 +3284,81 @@ recommend releasing these examples in parallel under your choice of free
 software license, such as the GNU General Public License, to permit
 their use in free software.
 
+
 
 Tag Table:
 Node: Top2548
-Node: Installation6949
-Node: Commands10017
-Node: Core Chat and Agent Setup10359
-Node: Ask and Media Input11634
-Node: Text Writing and Transformation13974
-Node: Code16237
-Node: Providers and Models17341
-Node: Sessions18287
-Node: Context18930
-Node: Chat Translation20837
-Node: Blueprints and Community Prompts21141
-Node: Tools and DLP21713
-Node: Keymap23181
-Node: Configuration26740
-Node: Option Reference27335
-Node: Core Behavior and Providers27864
-Node: Sessions and Naming29474
-Node: Task Providers and Media33024
-Node: Display Context and Reasoning33957
-Node: Blueprints Prompts and Conversion37060
-Node: Tool Prompts and Edit Behavior38361
-Node: DLP and Irreversible Actions39188
-Node: Transient Menus Community Prompts and Diagnostics41419
-Node: Tool Access and Sandboxing42849
-Node: Task Templates Blueprints and Skills46737
-Node: Agent and Subagent Loops48116
-Node: Session Provider Keys49575
-Node: Session Compaction51020
-Node: Image Input54070
-Node: Audio Input56385
-Node: macOS microphone permission59053
-Node: Task Tool Subagents61214
-Node: Plan-and-Act Agent Loop66187
-Node: Edit Tool Shell Hooks68768
-Node: DLP for Tool Input/Output71061
-Node: How Ellama handles findings82912
-Node: The irreversible-action decision model84270
-Node: File overwrites and backups89752
-Node: Moving files to the trash92283
-Node: SRT Filesystem Policy for Tools101555
-Node: Context Management107226
-Node: Transient Menus for Context Management108294
-Node: Managing the Context110368
-Node: Considerations111143
-Node: Minor modes111470
-Node: ellama-context-header-line-mode111982
-Node: ellama-context-header-line-global-mode112600
-Node: ellama-context-mode-line-mode113004
-Node: ellama-context-mode-line-global-mode113583
-Node: ellama-session-header-line-mode113977
-Node: ellama-session-mode-line-mode114481
-Node: Using Blueprints114908
-Node: Key Components115304
-Node: Creating and Managing115663
-Node: Blueprint Files116301
-Node: Variables116720
-Node: Keymap and Mode117056
-Node: Transient Menus117580
-Node: Running Blueprints Programmatically118094
-Node: MCP Integration118648
-Node: Agent Skills120442
-Node: Directory Structure120841
-Node: Creating a Skill121821
-Node: How It Works122211
-Node: Acknowledgments122617
-Node: Contributions123303
-Node: GNU Free Documentation License123828
+Node: Installation6950
+Node: Commands10018
+Node: Core Chat and Agent Setup10360
+Node: Ask and Media Input11635
+Node: Text Writing and Transformation13975
+Node: Code16238
+Node: Providers and Models17342
+Node: Sessions18288
+Node: Context18931
+Node: Chat Translation20838
+Node: Blueprints and Community Prompts21142
+Node: Tools and DLP21714
+Node: Keymap23448
+Node: Configuration27007
+Node: Option Reference27602
+Node: Core Behavior and Providers28131
+Node: Sessions and Naming29741
+Node: Task Providers and Media33291
+Node: Display Context and Reasoning34224
+Node: Blueprints Prompts and Conversion37327
+Node: Tool Prompts and Edit Behavior38628
+Node: DLP and Irreversible Actions39903
+Node: Transient Menus Community Prompts and Diagnostics42134
+Node: Tool Access and Sandboxing43564
+Node: Task Templates Blueprints and Skills47945
+Node: Agent and Subagent Loops49324
+Node: Session Provider Keys50783
+Node: Session Compaction52228
+Node: Image Input55278
+Node: Audio Input57593
+Node: macOS microphone permission60261
+Node: Task Tool Subagents62422
+Node: Plan-and-Act Agent Loop67395
+Node: Edit Tool Shell Hooks69976
+Node: DLP for Tool Input/Output72269
+Node: How Ellama handles findings84120
+Node: The irreversible-action decision model85478
+Node: File overwrites and backups90960
+Node: Moving files to the trash93491
+Node: SRT Filesystem Policy for Tools102763
+Node: Context Management108434
+Node: Transient Menus for Context Management109502
+Node: Managing the Context111576
+Node: Considerations112351
+Node: Minor modes112678
+Node: ellama-context-header-line-mode113190
+Node: ellama-context-header-line-global-mode113808
+Node: ellama-context-mode-line-mode114212
+Node: ellama-context-mode-line-global-mode114791
+Node: ellama-session-header-line-mode115185
+Node: ellama-session-mode-line-mode115689
+Node: Using Blueprints116116
+Node: Key Components116512
+Node: Creating and Managing116871
+Node: Blueprint Files117509
+Node: Variables117928
+Node: Keymap and Mode118264
+Node: Transient Menus118788
+Node: Running Blueprints Programmatically119302
+Node: MCP Integration119856
+Node: Agent Skills121650
+Node: Directory Structure122049
+Node: Creating a Skill123029
+Node: How It Works123419
+Node: Acknowledgments123825
+Node: Contributions124511
+Node: GNU Free Documentation License125036
 
 End Tag Table
 
 
 Local Variables:
 coding: utf-8
-Info-documentlanguage: en
 End:

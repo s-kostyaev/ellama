@@ -29,6 +29,7 @@
 ;;
 
 ;;; Code:
+(require 'ansi-color)
 (require 'cl-lib)
 (require 'project)
 (require 'json)
@@ -266,6 +267,39 @@ outputs from all other tools still use DLP."
   :type 'number
   :group 'ellama)
 
+(defcustom ellama-tools-shell-command-timeout-action 'kill
+  "Action taken when `shell_command' exceeds its timeout.
+When set to `kill', the timed-out process is terminated.  When set to
+`background', the running process is promoted to a managed background
+process that can be inspected, fed input, or stopped with `shell_process'."
+  :type '(choice (const :tag "Kill process" kill)
+                 (const :tag "Keep running in background" background))
+  :group 'ellama)
+
+(defcustom ellama-tools-process-max-output-bytes 524288
+  "Maximum number of bytes retained per managed background process buffer.
+When output exceeds this limit, the oldest portion of the buffer is
+trimmed."
+  :type 'integer
+  :group 'ellama)
+
+(defcustom ellama-tools-confirm-timeout nil
+  "Optional timeout in seconds for tool confirmation prompts.
+When set to a positive number, unanswered confirmation prompts
+automatically select the safe default (deny) after that many seconds so
+unattended sessions do not block indefinitely."
+  :type '(choice (const :tag "No timeout" nil)
+                 (number :tag "Seconds"))
+  :group 'ellama)
+
+(defcustom ellama-tools-mandatory-confirm-default-timeout 30
+  "Default timeout in seconds for mandatory user confirmation prompts.
+Mandatory prompts cannot be bypassed by `ellama-tools-allow-all' or
+per-session approval caches, and always select the safe default (deny)
+when this timeout expires."
+  :type 'number
+  :group 'ellama)
+
 (defun ellama-tools--default-trash-command ()
   "Return the standard trash backend for this operating system."
   (pcase system-type
@@ -468,12 +502,13 @@ BEGIN_ELLAMA_AGENT_STATE block. When all items are complete, call
      :system "You are an expert software developer. Make precise changes."
      :tools ("session_file" "read_file" "write_file" "edit_file" "append_file"
              "prepend_file" "move_file" "backup_file" "grep" "grep_in_file" "project_root"
-             "directory_tree" "count_lines" "lines_range" "shell_command")
+             "directory_tree" "count_lines" "lines_range" "shell_command"
+             "shell_process")
      :provider 'ellama-coding-provider)
 
     ("bash"
      :system "You are a bash scripting expert."
-     :tools ("shell_command")
+     :tools ("shell_command" "shell_process")
      :provider 'ellama-coding-provider))
 
   "Subagent roles with provider, system prompt and allowed tools."
@@ -595,6 +630,83 @@ Key is a function name symbol.  Value is a boolean t.")
         (insert (format " %s" (mapconcat #'identity args-display ", "))))
       (insert "\n"))))
 
+(defun ellama-tools--read-char-choice
+    (prompt choices &optional timeout default-char)
+  "Read a character from CHOICES showing PROMPT.
+When TIMEOUT is a positive number, automatically return DEFAULT-CHAR
+after TIMEOUT seconds without blocking indefinitely."
+  (let ((timed-out nil))
+    (if (and (numberp timeout) (> timeout 0))
+        (let* ((full-prompt
+                (format "%s [default %c in %gs]: "
+                        (string-trim-right prompt "[: ]+")
+                        (or default-char ?n)
+                        timeout))
+               (ans
+                (condition-case nil
+                    (with-timeout (timeout
+                                   (setq timed-out t)
+                                   (or default-char ?n))
+                      (read-char-choice full-prompt choices))
+                  (error
+                   (setq timed-out t)
+                   (or default-char ?n)))))
+          (cons ans timed-out))
+      (cons (read-char-choice prompt choices) nil))))
+
+(defun ellama-tools-confirm-mandatory (prompt &optional details timeout)
+  "Ask the user a mandatory yes/no confirmation for PROMPT.
+Unlike `ellama-tools-confirm', this check is never bypassed by
+`ellama-tools-allow-all' or `ellama-tools-confirm-allowed' and never
+offers an \"always\" option.  Optional DETAILS are displayed when the
+user chooses view (`v').  If the user does not reply within TIMEOUT
+seconds (defaulting to `ellama-tools-confirm-timeout' or
+`ellama-tools-mandatory-confirm-default-timeout'), return nil (the safe
+default)."
+  (let* ((effective-timeout
+          (cond
+           ((and (numberp timeout) (> timeout 0)) timeout)
+           ((and (numberp ellama-tools-confirm-timeout)
+                 (> ellama-tools-confirm-timeout 0))
+            ellama-tools-confirm-timeout)
+           ((and (numberp ellama-tools-mandatory-confirm-default-timeout)
+                 (> ellama-tools-mandatory-confirm-default-timeout 0))
+            ellama-tools-mandatory-confirm-default-timeout)
+           (t 30)))
+         (choices (if details '(?y ?n ?v) '(?y ?n)))
+         (suffix (if details " (y)es, (n)o, (v)iew: " " (y)es, (n)o: "))
+         approved)
+    (save-window-excursion
+      (while
+          (let* ((res (ellama-tools--read-char-choice
+                       (concat prompt suffix)
+                       choices
+                       effective-timeout
+                       ?n))
+                 (answer (car res))
+                 (timed-out (cdr res)))
+            (cond
+             ((and details (eq answer ?v))
+              (let ((buf (get-buffer-create "*Ellama Confirmation*")))
+                (with-current-buffer buf
+                  (erase-buffer)
+                  (insert (propertize "Ellama Mandatory Confirmation\n"
+                                      'face '(:weight bold :height 1.2)))
+                  (insert "\n" prompt "\n\n" details "\n"))
+                (display-buffer buf))
+              t)
+             ((eq answer ?y)
+              (ellama-tools--log-call "mandatory-accepted" prompt nil)
+              (setq approved t)
+              nil)
+             (t
+              (ellama-tools--log-call
+               (if timed-out "mandatory-timed-out" "mandatory-rejected")
+               prompt nil)
+              (setq approved nil)
+              nil)))))
+    approved))
+
 (defun ellama-tools--confirm-call (function function-name &rest args)
   "Ask for confirmation before calling FUNCTION named FUNCTION-NAME.
 ARGS are passed to FUNCTION.
@@ -646,9 +758,14 @@ callback and return nil."
                result
                decision)
           (while
-              (let ((answer (read-char-choice
-                             (format "%s (y)es, (a)lways, (n)o, (r)eply, (v)iew: " prompt)
-                             '(?y ?a ?n ?r ?v))))
+              (let* ((res (ellama-tools--read-char-choice
+                           (format "%s (y)es, (a)lways, (n)o, (r)eply, (v)iew: "
+                                   prompt)
+                           '(?y ?a ?n ?r ?v)
+                           ellama-tools-confirm-timeout
+                           ?n))
+                     (answer (car res))
+                     (timed-out (cdr res)))
                 (cond
                  ;; View - show buffer with full details
                  ((eq answer ?v)
@@ -685,10 +802,13 @@ callback and return nil."
                   (puthash function t ellama-tools-confirm-allowed)
                   (setq result (apply function args))
                   nil) ;; done
-                 ;; No - return nil
+                 ;; No or timeout - deny safely
                  ((eq answer ?n)
-                  (setq decision "rejected")
-                  (setq result "Forbidden by the user")
+                  (setq decision (if timed-out "timed-out" "rejected"))
+                  (setq result
+                        (if timed-out
+                            "Timed out waiting for user confirmation; selected safe default (denied)."
+                          "Forbidden by the user"))
                   nil) ;; Done.
                  ;; Reply - custom response
                  ((eq answer ?r)
@@ -6180,23 +6300,328 @@ Replace OLDCONTENT with NEWCONTENT."
    :description
    "Edit file FILE_NAME. Replace OLDCONTENT with NEWCONTENT."))
 
-(defun ellama-tools-shell-command-tool (callback cmd &optional timeout)
+(defvar ellama-tools--processes (make-hash-table :test 'equal)
+  "Hash table mapping managed background process IDs to state plists.")
+
+(defvar ellama-tools--next-process-id 0
+  "Monotonic counter for managed background process IDs.")
+
+(defun ellama-tools--json-truthy-p (value)
+  "Return non-nil when JSON boolean VALUE is true."
+  (and value (not (eq value :json-false))))
+
+(defun ellama-tools--normalize-process-output (text)
+  "Strip ANSI escapes and resolve carriage-return overwrites in TEXT."
+  (let* ((no-osc (replace-regexp-in-string
+                  "\e\\][^\a\e]*\\(?:\a\\|\e\\\\\\)" "" text))
+         (no-ansi (ansi-color-filter-apply no-osc))
+         (no-crlf (replace-regexp-in-string "\r\n" "\n" no-ansi))
+         (lines (split-string no-crlf "\n")))
+    (mapconcat
+     (lambda (line)
+       (if (string-match-p "\r" line)
+           (let ((parts (split-string line "\r")))
+             (or (car (last (cl-remove-if #'string-empty-p parts)))
+                 ""))
+         line))
+     lines
+     "\n")))
+
+(defun ellama-tools--process-session-key (&optional session)
+  "Return a stable session key string for SESSION, or \"global\"."
+  (let ((sess (or session (ellama-tools--active-session))))
+    (or (and sess (ellama--session-uid sess))
+        "global")))
+
+(defun ellama-tools--process-entry-live-p (entry)
+  "Return non-nil when managed process ENTRY is still live."
+  (let ((proc (plist-get entry :process)))
+    (and (processp proc) (process-live-p proc))))
+
+(defun ellama-tools--process-trim-buffer (entry)
+  "Trim oldest bytes in ENTRY buffer when exceeding the configured cap."
+  (let ((buf (plist-get entry :buffer))
+        (limit (max 4096 (or ellama-tools-process-max-output-bytes 524288))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (let ((excess (- (point-max) (point-min) limit)))
+          (when (> excess 0)
+            (let* ((cut (+ (point-min) excess))
+                   (cut-end (save-excursion
+                              (goto-char cut)
+                              (if (search-forward "\n" nil t)
+                                  (point)
+                                cut)))
+                   (removed (- cut-end (point-min)))
+                   (read-pos (or (plist-get entry :read-pos) (point-min))))
+              (delete-region (point-min) cut-end)
+              (plist-put entry :read-pos
+                         (max (point-min) (- read-pos removed))))))))))
+
+(defun ellama-tools--process-raw-output (entry &optional since-last tail-lines)
+  "Read output from managed process ENTRY.
+When SINCE-LAST is non-nil, return only output added since the previous
+read and advance the read cursor.  Otherwise return all buffered output,
+or only the last TAIL-LINES lines when TAIL-LINES is a positive integer."
+  (let ((buf (plist-get entry :buffer)))
+    (if (not (buffer-live-p buf))
+        ""
+      (with-current-buffer buf
+        (let* ((start (if since-last
+                          (min (point-max)
+                               (max (point-min)
+                                    (or (plist-get entry :read-pos)
+                                        (point-min))))
+                        (point-min)))
+               (end (point-max))
+               (raw (buffer-substring-no-properties start end)))
+          (when since-last
+            (plist-put entry :read-pos end))
+          (let* ((norm (ellama-tools--normalize-process-output raw))
+                 (trimmed (string-trim-right norm "\n")))
+            (if (and (not since-last)
+                     (integerp tail-lines)
+                     (> tail-lines 0)
+                     (not (string-empty-p trimmed)))
+                (let* ((lines (split-string trimmed "\n"))
+                       (count (length lines)))
+                  (if (> count tail-lines)
+                      (mapconcat #'identity
+                                 (nthcdr (- count tail-lines) lines)
+                                 "\n")
+                    trimmed))
+              trimmed)))))))
+
+(defun ellama-tools--process-peek-output (entry &optional since-last)
+  "Return normalized output from ENTRY without advancing the read cursor.
+When SINCE-LAST is non-nil, inspect only unread output."
+  (let ((buf (plist-get entry :buffer)))
+    (if (not (buffer-live-p buf))
+        ""
+      (with-current-buffer buf
+        (let* ((start (if since-last
+                          (min (point-max)
+                               (max (point-min)
+                                    (or (plist-get entry :read-pos)
+                                        (point-min))))
+                        (point-min)))
+               (raw (buffer-substring-no-properties start (point-max))))
+          (ellama-tools--normalize-process-output raw))))))
+
+(defun ellama-tools--process-format-read-result
+    (entry output &optional matched timed-out)
+  "Format a `shell_process' read response for ENTRY and OUTPUT.
+MATCHED and TIMED-OUT describe optional wait results."
+  (let* ((id (plist-get entry :id))
+         (live (ellama-tools--process-entry-live-p entry))
+         (status (if live "running" (symbol-name (or (plist-get entry :status) 'exited))))
+         (exit-code (plist-get entry :exit-code))
+         (idle (max 0.0 (- (float-time)
+                           (or (plist-get entry :last-output-at)
+                               (plist-get entry :started-at)
+                               (float-time)))))
+         (safe-output (ellama-tools--sanitize-tool-text-output
+                       output
+                       (format "Process %s output" id)))
+         (header
+          (concat
+           (format "Process %s (%s%s, idle %.1fs)"
+                   id
+                   status
+                   (if (and (not live) (integerp exit-code))
+                       (format ", exit code %d" exit-code)
+                     "")
+                   idle)
+           (cond
+            (matched " [wait condition matched]")
+            (timed-out " [wait timed out]")
+            (t "")))))
+    (if (string-empty-p safe-output)
+        (concat header "\n(no new output)")
+      (concat header "\n" safe-output))))
+
+(defun ellama-tools--process-check-waiters (entry)
+  "Check and wake any pending waiters on managed process ENTRY."
+  (let ((waiters (plist-get entry :waiters))
+        remaining)
+    (dolist (waiter waiters)
+      (let* ((done (plist-get waiter :done))
+             (pattern (plist-get waiter :pattern))
+             (wait-exit (plist-get waiter :wait-exit))
+             (since-last (plist-get waiter :since-last))
+             (live (ellama-tools--process-entry-live-p entry))
+             (peek (when (not done)
+                     (ellama-tools--process-peek-output entry since-last)))
+             (pattern-hit
+              (and (stringp pattern)
+                   (not (string-empty-p pattern))
+                   (stringp peek)
+                   (string-match-p pattern peek)))
+             (should-wake
+              (and (not done)
+                   (cond
+                    (pattern (or pattern-hit (not live)))
+                    (wait-exit (not live))
+                    (t (or (not live)
+                           (and (stringp peek) (not (string-empty-p peek)))))))))
+        (if should-wake
+            (progn
+              (plist-put waiter :done t)
+              (when-let* ((timer (plist-get waiter :timer)))
+                (cancel-timer timer))
+              (let ((output (ellama-tools--process-raw-output
+                             entry since-last (plist-get waiter :tail-lines))))
+                (funcall (plist-get waiter :callback)
+                         (ellama-tools--process-format-read-result
+                          entry output (or pattern-hit (and wait-exit (not live)))
+                          nil))))
+          (unless done
+            (push waiter remaining)))))
+    (plist-put entry :waiters (nreverse remaining))))
+
+(defun ellama-tools--process-signal-group (proc signal)
+  "Send SIGNAL to PROC and its process group when possible."
+  (when (and (processp proc) (process-live-p proc))
+    (let ((pid (process-id proc)))
+      (pcase signal
+        ('SIGINT
+         (condition-case nil
+             (interrupt-process proc t)
+           (error
+            (when (integerp pid)
+              (condition-case nil
+                  (signal-process (- pid) 'SIGINT)
+                (error (interrupt-process proc)))))))
+        ('SIGTERM
+         (if (and (integerp pid) (not (eq system-type 'windows-nt)))
+             (condition-case nil
+                 (signal-process (- pid) 'SIGTERM)
+               (error (signal-process proc 'SIGTERM)))
+           (delete-process proc)))
+        ('SIGKILL
+         (when (and (integerp pid) (not (eq system-type 'windows-nt)))
+           (condition-case nil
+               (signal-process (- pid) 'SIGKILL)
+             (error nil)))
+         (delete-process proc))
+        (_
+         (delete-process proc))))))
+
+(defun ellama-tools--stop-process-entry (entry &optional signal)
+  "Stop managed process ENTRY using SIGNAL (default `SIGINT').
+Escalates to `SIGTERM' and `SIGKILL' if the process stays alive."
+  (let ((proc (plist-get entry :process))
+        (sig (or signal 'SIGINT)))
+    (when (and (processp proc) (process-live-p proc))
+      (ellama-tools--process-signal-group proc sig)
+      (unless (eq sig 'SIGKILL)
+        (run-at-time
+         1.0 nil
+         (lambda ()
+           (when (and (processp proc) (process-live-p proc))
+             (ellama-tools--process-signal-group proc 'SIGTERM)
+             (run-at-time
+              1.0 nil
+              (lambda ()
+                (when (and (processp proc) (process-live-p proc))
+                  (ellama-tools--process-signal-group proc 'SIGKILL)))))))))))
+
+(defun ellama-tools--cleanup-session-processes (session-key)
+  "Stop all managed background processes owned by SESSION-KEY."
+  (maphash
+   (lambda (_id entry)
+     (when (equal (plist-get entry :session-key) session-key)
+       (ellama-tools--stop-process-entry entry 'SIGTERM)))
+   ellama-tools--processes))
+
+(defun ellama-tools--cleanup-all-processes ()
+  "Stop all managed background processes across all sessions."
+  (maphash
+   (lambda (_id entry)
+     (ellama-tools--stop-process-entry entry 'SIGTERM))
+   ellama-tools--processes))
+
+(add-hook 'kill-emacs-hook #'ellama-tools--cleanup-all-processes)
+
+(defun ellama-tools--register-background-process (proc buf cmd directory session)
+  "Register live PROC with output BUF, CMD, DIRECTORY, and SESSION.
+Return the new process registry entry plist."
+  (setq ellama-tools--next-process-id (1+ ellama-tools--next-process-id))
+  (let* ((id (format "p%d" ellama-tools--next-process-id))
+         (session-key (ellama-tools--process-session-key session))
+         (now (float-time))
+         (entry (list :id id
+                      :cmd cmd
+                      :directory directory
+                      :process proc
+                      :buffer buf
+                      :session-key session-key
+                      :started-at now
+                      :last-output-at now
+                      :read-pos (with-current-buffer buf (point-min))
+                      :status 'running
+                      :exit-code nil
+                      :waiters nil)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (rename-buffer (generate-new-buffer-name
+                        (format "*ellama-process: %s*" id)))))
+    (puthash id entry ellama-tools--processes)
+    (set-process-filter
+     proc
+     (lambda (_p chunk)
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (save-excursion
+             (goto-char (point-max))
+             (insert chunk)))
+         (plist-put entry :last-output-at (float-time))
+         (ellama-tools--process-trim-buffer entry)
+         (ellama-tools--process-check-waiters entry))))
+    (set-process-sentinel
+     proc
+     (lambda (p _event)
+       (unless (process-live-p p)
+         (plist-put entry :status (process-status p))
+         (plist-put entry :exit-code (process-exit-status p))
+         (plist-put entry :last-output-at (float-time))
+         (ellama-tools--process-check-waiters entry))))
+    (when-let* ((sess (or session (ellama-tools--active-session)))
+                (uid (ellama--session-uid sess))
+                (sbuf (ellama-get-session-buffer uid))
+                ((buffer-live-p sbuf)))
+      (with-current-buffer sbuf
+        (let ((key session-key))
+          (add-hook 'kill-buffer-hook
+                    (lambda ()
+                      (ellama-tools--cleanup-session-processes key))
+                    nil t))))
+    entry))
+
+(defun ellama-tools-shell-command-tool (callback cmd &optional timeout background)
   "Execute shell command CMD.
 CALLBACK – function called once with the result string.
-TIMEOUT is the optional command timeout in seconds."
+TIMEOUT is the optional command timeout in seconds.
+When BACKGROUND is non-nil (or `ellama-tools-shell-command-timeout-action'
+is `background'), a process still running after TIMEOUT is promoted to a
+managed background process instead of being killed."
   (let ((argv (ellama-tools--command-argv
                shell-file-name shell-command-switch cmd))
         (timeout (ellama-tools--shell-command-timeout timeout))
+        (promote-to-bg
+         (or (ellama-tools--json-truthy-p background)
+             (eq ellama-tools-shell-command-timeout-action 'background)))
         (process-environment
          (ellama-tools--shell-command-process-environment))
         (session (ellama-tools--active-session))
+        (workdir default-directory)
         (file-buffers
          (ellama-tools--prepare-shell-command-file-buffers
           default-directory)))
     (condition-case err
         (let ((buf (get-buffer-create
                     (concat (make-temp-name " *ellama shell command") "*")))
-              process timer done timed-out write-origin tracked-digest backup-plan)
+              process timer done timed-out promoted write-origin tracked-digest backup-plan)
           (cl-labels
               ((command-output ()
                  ;; trim trailing newline to reduce noisy tool output
@@ -6212,7 +6637,7 @@ TIMEOUT is the optional command timeout in seconds."
                                timeout)
                      (format "Command timed out after %s seconds.\n%s"
                              timeout output))))
-               (finish (result)
+               (finish (result &optional keep-buffer)
                  (unless done
                    (setq done t)
                    (when timer
@@ -6225,32 +6650,33 @@ TIMEOUT is the optional command timeout in seconds."
                           callback
                           (ellama-tools--shell-command-result-with-buffer-warnings
                            result warnings)))
-                     (when (buffer-live-p buf)
+                     (when (and (not keep-buffer) (buffer-live-p buf))
                        (kill-buffer buf)))))
                (finish-process (proc)
-                 (if timed-out
-                     (finish (timeout-result))
-                   (let* ((output (command-output))
-                          (exit-code (process-exit-status proc))
-                          (result
-                           (cond
-                            ((and (string= output "") (zerop exit-code))
-                             "Command completed successfully with no output.")
-                            ((string= output "")
-                             (format
-                              "Command failed with exit code %d and no output."
-                              exit-code))
-                            ((zerop exit-code)
-                             output)
-                            (t
-                             (format "Command failed with exit code %d.\n%s"
-                                     exit-code output)))))
-                     (when (zerop exit-code)
-                       (when write-origin
-                         (ellama-tools--record-session-write session write-origin tracked-digest))
-                       (when backup-plan
-                         (ellama-tools--record-file-backup session backup-plan)))
-                     (finish result)))))
+                 (unless promoted
+                   (if timed-out
+                       (finish (timeout-result))
+                     (let* ((output (command-output))
+                            (exit-code (process-exit-status proc))
+                            (result
+                             (cond
+                              ((and (string= output "") (zerop exit-code))
+                               "Command completed successfully with no output.")
+                              ((string= output "")
+                               (format
+                                "Command failed with exit code %d and no output."
+                                exit-code))
+                              ((zerop exit-code)
+                               output)
+                              (t
+                               (format "Command failed with exit code %d.\n%s"
+                                       exit-code output)))))
+                       (when (zerop exit-code)
+                         (when write-origin
+                           (ellama-tools--record-session-write session write-origin tracked-digest))
+                         (when backup-plan
+                           (ellama-tools--record-file-backup session backup-plan)))
+                       (finish result))))))
             (when-let* ((session)
                         (overwrite (ellama-tools--literal-overwrite cmd))
                         (digest (ellama-tools--literal-writer-digest (cdr overwrite))))
@@ -6295,10 +6721,32 @@ TIMEOUT is the optional command timeout in seconds."
                    timeout nil
                    (lambda ()
                      (when (and process (process-live-p process))
-                       (setq timed-out t)
-                       (let ((result (timeout-result)))
-                         (delete-process process)
-                         (finish result))))))))
+                       (if promote-to-bg
+                           (progn
+                             (setq promoted t)
+                             (let* ((entry (ellama-tools--register-background-process
+                                            process buf cmd workdir session))
+                                    (id (plist-get entry :id))
+                                    (initial (ellama-tools--process-raw-output entry t))
+                                    (safe (ellama-tools--sanitize-tool-text-output
+                                           initial
+                                           (format "Process %s output" id)))
+                                    (summary
+                                     (concat
+                                      (format "Process %s is still running in the background after %s seconds.\n"
+                                              id timeout)
+                                      (format "Command: %s\n" cmd)
+                                      (format "Use `shell_process' with id %S to read output, wait for a pattern/exit, send input, or stop it."
+                                              id)
+                                      (if (string-empty-p safe)
+                                          ""
+                                        (concat "\n\nInitial output:\n" safe)))))
+                               (finish summary t)))
+                         (setq timed-out t)
+                         (let ((result (timeout-result)))
+                           (ellama-tools--process-signal-group process 'SIGTERM)
+                           (delete-process process)
+                           (finish result)))))))))
       (error
        (let ((warnings
               (ellama-tools--restore-shell-command-file-buffers file-buffers)))
@@ -6332,9 +6780,312 @@ TIMEOUT is the optional command timeout in seconds."
      :optional
      t
      :description
-     "Command timeout in seconds. Defaults to 5."))
+     "Wait timeout in seconds. Defaults to 5.")
+    (:name
+     "background"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "When true, keep the command running as a managed background process if it has not exited within timeout, returning its process id for `shell_process'."))
    :description
    "Execute shell command CMD."))
+
+(defun ellama-tools--parse-process-signal (signal-name)
+  "Normalize SIGNAL-NAME string into a signal symbol, or nil if invalid."
+  (pcase (upcase (string-trim (or signal-name "SIGINT")))
+    ((or "SIGINT" "INT") 'SIGINT)
+    ((or "SIGTERM" "TERM") 'SIGTERM)
+    ((or "SIGKILL" "KILL") 'SIGKILL)
+    (_ nil)))
+
+(defun ellama-tools-shell-process-tool
+    (callback action &optional id since-last tail-lines wait-seconds
+              wait-pattern wait-exit input eof signal)
+  "Manage background shell processes created by `shell_command'.
+CALLBACK is called once with the result string.
+ACTION is one of \"list\", \"read\", \"send\", or \"stop\".
+ID identifies the target process (for example \"p1\").
+SINCE-LAST, TAIL-LINES, WAIT-SECONDS, WAIT-PATTERN, and WAIT-EXIT control
+output reading and waiting.  INPUT and EOF send stdin data.  SIGNAL
+selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
+  (let* ((act (downcase (string-trim (or action ""))))
+         (session-key (ellama-tools--process-session-key))
+         (immediate
+          (pcase act
+            ("list"
+             (let (rows)
+               (maphash
+                (lambda (_k entry)
+                  (when (or (equal (plist-get entry :session-key) session-key)
+                            (equal session-key "global"))
+                    (let* ((live (ellama-tools--process-entry-live-p entry))
+                           (status (if live
+                                       "running"
+                                     (symbol-name (or (plist-get entry :status) 'exited))))
+                           (code (plist-get entry :exit-code))
+                           (idle (max 0.0 (- (float-time)
+                                             (or (plist-get entry :last-output-at)
+                                                 (plist-get entry :started-at)
+                                                 (float-time))))))
+                      (push (format "%s  %-8s%s  idle=%.1fs  cmd=%s"
+                                    (plist-get entry :id)
+                                    status
+                                    (if (and (not live) (integerp code))
+                                        (format "(%d)" code)
+                                      "")
+                                    idle
+                                    (plist-get entry :cmd))
+                            rows))))
+                ellama-tools--processes)
+               (if rows
+                   (mapconcat #'identity (sort rows #'string<) "\n")
+                 "No managed background processes.")))
+            ("read"
+             (if (not (and (stringp id) (not (string-empty-p id))))
+                 "Missing required `id' for action \"read\"."
+               (let ((entry (gethash id ellama-tools--processes)))
+                 (if (not entry)
+                     (format "Unknown process id %S.  Use action \"list\" to inspect managed processes." id)
+                   (let* ((incremental (if (null since-last)
+                                           t
+                                         (ellama-tools--json-truthy-p since-last)))
+                          (tail (when (and (numberp tail-lines) (> tail-lines 0))
+                                  (truncate tail-lines)))
+                          (wait-s (if (and (numberp wait-seconds) (> wait-seconds 0))
+                                      (min 120.0 (float wait-seconds))
+                                    0.0))
+                          (want-exit (ellama-tools--json-truthy-p wait-exit))
+                          (pat (when (and (stringp wait-pattern)
+                                          (not (string-empty-p wait-pattern)))
+                                 wait-pattern))
+                          (live (ellama-tools--process-entry-live-p entry))
+                          (peek (ellama-tools--process-peek-output entry incremental))
+                          (pat-hit (and pat (string-match-p pat peek)))
+                          (ready-now
+                           (or (<= wait-s 0.0)
+                               (not live)
+                               pat-hit
+                               (and (not pat) (not want-exit)
+                                    (not (string-empty-p peek))))))
+                     (if ready-now
+                         (let ((out (ellama-tools--process-raw-output
+                                     entry incremental tail)))
+                           (ellama-tools--process-format-read-result
+                            entry out (or pat-hit (and want-exit (not live))) nil))
+                       (let* ((waiter (list :done nil
+                                            :pattern pat
+                                            :wait-exit want-exit
+                                            :since-last incremental
+                                            :tail-lines tail
+                                            :callback callback
+                                            :timer nil))
+                              (tm (run-at-time
+                                   wait-s nil
+                                   (lambda ()
+                                     (unless (plist-get waiter :done)
+                                       (plist-put waiter :done t)
+                                       (plist-put entry :waiters
+                                                  (delq waiter (plist-get entry :waiters)))
+                                       (let ((out (ellama-tools--process-raw-output
+                                                   entry incremental tail)))
+                                         (funcall callback
+                                                  (ellama-tools--process-format-read-result
+                                                   entry out nil t))))))))
+                         (plist-put waiter :timer tm)
+                         (plist-put entry :waiters
+                                    (append (plist-get entry :waiters) (list waiter)))
+                         nil)))))))
+            ("send"
+             (if (not (and (stringp id) (not (string-empty-p id))))
+                 "Missing required `id' for action \"send\"."
+               (let ((entry (gethash id ellama-tools--processes)))
+                 (cond
+                  ((not entry)
+                   (format "Unknown process id %S.  Use action \"list\" to inspect managed processes." id))
+                  ((not (ellama-tools--process-entry-live-p entry))
+                   (format "Process %s is no longer running." id))
+                  (t
+                   (let ((proc (plist-get entry :process))
+                         (send-eof (ellama-tools--json-truthy-p eof)))
+                     (condition-case err
+                         (progn
+                           (when (and (stringp input) (> (length input) 0))
+                             (process-send-string proc input))
+                           (when send-eof
+                             (process-send-eof proc))
+                           (format "Sent %s to process %s."
+                                   (cond
+                                    ((and (stringp input) (> (length input) 0) send-eof)
+                                     (format "%d bytes and EOF" (length input)))
+                                    ((and (stringp input) (> (length input) 0))
+                                     (format "%d bytes" (length input)))
+                                    (send-eof "EOF")
+                                    (t "nothing"))
+                                   id))
+                       (error
+                        (format "Failed to send input to process %s: %s"
+                                id (error-message-string err))))))))))
+            ("stop"
+             (if (not (and (stringp id) (not (string-empty-p id))))
+                 "Missing required `id' for action \"stop\"."
+               (let ((entry (gethash id ellama-tools--processes))
+                     (sig (ellama-tools--parse-process-signal signal)))
+                 (cond
+                  ((not entry)
+                   (format "Unknown process id %S.  Use action \"list\" to inspect managed processes." id))
+                  ((not sig)
+                   (format "Invalid signal %S (expected SIGINT, SIGTERM, or SIGKILL)." signal))
+                  ((not (ellama-tools--process-entry-live-p entry))
+                   (format "Process %s has already stopped (exit code %s)."
+                           id (or (plist-get entry :exit-code) "unknown")))
+                  (t
+                   (ellama-tools--stop-process-entry entry sig)
+                   (format "Sent %s to process %s (and its process group)."
+                           (symbol-name sig) id))))))
+            (_
+             (format "Unknown action %S (expected \"list\", \"read\", \"send\", or \"stop\")."
+                     action)))))
+    (when immediate
+      (funcall callback immediate)))
+  nil)
+
+(ellama-tools-define-tool
+ '(:function
+   ellama-tools-shell-process-tool
+   :name
+   "shell_process"
+   :async t
+   :args
+   ((:name
+     "action"
+     :type
+     string
+     :description
+     "Operation to perform: \"list\", \"read\", \"send\", or \"stop\".")
+    (:name
+     "id"
+     :type
+     string
+     :optional
+     t
+     :description
+     "Managed process ID returned by `shell_command' (for example \"p1\").")
+    (:name
+     "since_last"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "For \"read\": return only unread output since the previous read (default true).")
+    (:name
+     "tail_lines"
+     :type
+     number
+     :optional
+     t
+     :description
+     "For \"read\" when since_last is false: return only the last N lines.")
+    (:name
+     "wait_seconds"
+     :type
+     number
+     :optional
+     t
+     :description
+     "For \"read\": asynchronously wait up to N seconds (max 120) for new output, wait_pattern, or exit.")
+    (:name
+     "wait_pattern"
+     :type
+     string
+     :optional
+     t
+     :description
+     "For \"read\": Emacs regexp to wait for in normalized output.")
+    (:name
+     "wait_exit"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "For \"read\": wait until the process exits (up to wait_seconds).")
+    (:name
+     "input"
+     :type
+     string
+     :optional
+     t
+     :description
+     "For \"send\": text to write to the process stdin (include \"\\n\" for Enter).")
+    (:name
+     "eof"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "For \"send\": send EOF to close the process stdin.")
+    (:name
+     "signal"
+     :type
+     string
+     :optional
+     t
+     :description
+     "For \"stop\": signal to send (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."))
+   :description
+   "Inspect, wait for output from, send stdin to, or stop managed background shell processes."))
+
+;;;###autoload
+(defun ellama-tools-list-processes ()
+  "Display managed Ellama background shell processes in a buffer."
+  (interactive)
+  (let ((buf (get-buffer-create "*Ellama Processes*"))
+        rows)
+    (maphash
+     (lambda (_id entry)
+       (let* ((live (ellama-tools--process-entry-live-p entry))
+              (status (if live
+                          "running"
+                        (symbol-name (or (plist-get entry :status) 'exited))))
+              (code (plist-get entry :exit-code))
+              (pbuf (plist-get entry :buffer)))
+         (push (format "%-4s  %-10s  %-22s  %s"
+                       (plist-get entry :id)
+                       (if (and (not live) (integerp code))
+                           (format "%s(%d)" status code)
+                         status)
+                       (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
+                       (plist-get entry :cmd))
+               rows)))
+     ellama-tools--processes)
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert "ID    STATUS      BUFFER                  COMMAND\n")
+        (insert "----  ----------  ----------------------  -------\n")
+        (if rows
+            (dolist (row (sort rows #'string<))
+              (insert row "\n"))
+          (insert "(no managed background processes)\n")))
+      (special-mode))
+    (display-buffer buf)))
+
+;;;###autoload
+(defun ellama-tools-stop-all-processes ()
+  "Stop all managed Ellama background shell processes."
+  (interactive)
+  (let ((stopped 0))
+    (maphash
+     (lambda (_id entry)
+       (when (ellama-tools--process-entry-live-p entry)
+         (ellama-tools--stop-process-entry entry 'SIGTERM)
+         (setq stopped (1+ stopped))))
+     ellama-tools--processes)
+    (message "Ellama: stopped %d managed background process(es)." stopped)))
 
 (defun ellama-tools--trash-file-paths (file-names)
   "Validate FILE-NAMES and return their absolute local paths.

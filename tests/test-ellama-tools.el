@@ -8214,6 +8214,125 @@ END_ELLAMA_AGENT_STATE"))
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
 
+(ert-deftest test-ellama-tools-confirm-timeout-selects-safe-default ()
+  (ellama-test--ensure-local-ellama-tools)
+  (ellama-test--clear-tool-call-log-buffer)
+  (unwind-protect
+      (let ((ellama-tools-confirm-allowed (make-hash-table))
+            (ellama-tools-allow-all nil)
+            (ellama-tools-allowed nil)
+            (ellama-tools-confirm-timeout 0.05))
+        (cl-letf (((symbol-function 'read-char-choice)
+                   (lambda (_prompt _choices)
+                     (sleep-for 0.3)
+                     ?y)))
+          (let ((res (ellama-tools-confirm 'ellama-test--named-tool-one-arg "A")))
+            (should (string-match-p "Timed out waiting for user confirmation" res))
+            (should (string-match-p " timed-out "
+                                    (ellama-test--tool-call-log-buffer-string))))))
+    (ellama-test--clear-tool-call-log-buffer)))
+
+(ert-deftest test-ellama-tools-confirm-mandatory-ignores-allow-all-and-times-out ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-allow-all t)
+        (ellama-tools-confirm-allowed (make-hash-table))
+        (prompt-called nil))
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (_prompt _choices)
+                 (setq prompt-called t)
+                 ?y)))
+      (should (eq t (ellama-tools-confirm-mandatory "Run unsandboxed?" nil 1))))
+    (should prompt-called)
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (_prompt _choices)
+                 (sleep-for 0.3)
+                 ?y)))
+      (should-not (ellama-tools-confirm-mandatory "Run unsandboxed?" nil 0.05)))))
+
+(ert-deftest test-ellama-tools-normalize-process-output ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((raw "\e]0;Title\a\e[32mStarting\e[0m\r\n10%\r50%\r100% done\n"))
+    (should (equal (ellama-tools--normalize-process-output raw)
+                   "Starting\n100% done\n"))))
+
+(defun ellama-test--wait-for-result (result-box &optional max-seconds)
+  "Wait up to MAX-SECONDS until car of RESULT-BOX becomes non-nil."
+  (let ((deadline (+ (float-time) (or max-seconds 5.0))))
+    (while (and (null (car result-box)) (< (float-time) deadline))
+      (accept-process-output nil 0.05)
+      (sleep-for 0.02))
+    (car result-box)))
+
+(ert-deftest test-ellama-tools-shell-background-read-send-stop ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (ellama-tools-shell-command-timeout-action 'kill))
+    (unwind-protect
+        (let* ((start-box (list nil))
+               (cmd "python3 -u -c 'import sys, time; print(\"READY\"); sys.stdout.flush(); line = sys.stdin.readline().strip(); print(\"GOT:\" + line); sys.stdout.flush(); time.sleep(0.1)'"))
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           cmd 0.25 t)
+          (let ((start-res (ellama-test--wait-for-result start-box 3.0)))
+            (should (stringp start-res))
+            (should (string-match-p "Process p1 is still running in the background" start-res)))
+          ;; List reports p1 running.
+          (let ((list-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar list-box res)) "list")
+            (should (string-match-p "p1  running" (ellama-test--wait-for-result list-box 2.0))))
+          ;; Send stdin and wait for echoed pattern + exit.
+          (let ((send-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar send-box res))
+             "send" "p1" nil nil nil nil nil "hello-stdin\n")
+            (should (string-match-p "Sent 12 bytes to process p1"
+                                    (ellama-test--wait-for-result send-box 2.0))))
+          (let ((read-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar read-box res))
+             "read" "p1" t nil 3.0 "GOT:hello-stdin")
+            (let ((read-res (ellama-test--wait-for-result read-box 4.0)))
+              (should (string-match-p "GOT:hello-stdin" read-res))
+              (should (string-match-p "wait condition matched" read-res))))
+          (let ((exit-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar exit-box res))
+             "read" "p1" t nil 3.0 nil t)
+            (let ((exit-res (ellama-test--wait-for-result exit-box 4.0)))
+              (should (string-match-p "exit, exit code 0" exit-res)))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-shell-timeout-action-background-and-stop ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (ellama-tools-shell-command-timeout-action 'background))
+    (unwind-protect
+        (let ((start-box (list nil)))
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           "sleep 10" 0.15)
+          (let ((start-res (ellama-test--wait-for-result start-box 3.0)))
+            (should (string-match-p "Process p1 is still running in the background" start-res)))
+          (let ((stop-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar stop-box res))
+             "stop" "p1" nil nil nil nil nil nil nil "SIGKILL")
+            (should (string-match-p "Sent SIGKILL to process p1"
+                                    (ellama-test--wait-for-result stop-box 2.0))))
+          (let ((deadline (+ (float-time) 2.0))
+                (entry (gethash "p1" ellama-tools--processes)))
+            (while (and (ellama-tools--process-entry-live-p entry)
+                        (< (float-time) deadline))
+              (accept-process-output nil 0.05)
+              (sleep-for 0.02))
+            (should-not (ellama-tools--process-entry-live-p entry))))
+      (ellama-tools--cleanup-all-processes))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

@@ -310,6 +310,10 @@ Optional provider-specific settings:
   needed.
 - ~ellama-tools-disable-all~: Disable all enabled tools simultaneously. Use this
   command to reset the system to a minimal state, ensuring no tools are active.
+- ~ellama-tools-list-processes~: Display a buffer listing managed background
+  shell processes started by ~shell_command~.
+- ~ellama-tools-stop-all-processes~: Stop all running managed background shell
+  processes across Ellama sessions.
 - ~ellama-tools-dlp-show-incident-stats~: Show a summary buffer with recent DLP
   incident statistics.
 - ~ellama-tools-dlp-clear-session-bypasses~: Clear session-scoped DLP bypasses.
@@ -556,6 +560,12 @@ generated text string.
   operations.
 - ~ellama-tools-shell-command-default-timeout~: Default timeout for shell
   command execution.
+- ~ellama-tools-shell-command-timeout-action~: Action when ~shell_command~
+  exceeds its timeout (~kill~ terminates the process; ~background~ keeps it
+  running as a managed background process accessible via ~shell_process~).
+- ~ellama-tools-process-max-output-bytes~: Maximum output bytes retained in each
+  managed background process buffer before trimming the oldest output (default
+  524288).
 
 *** DLP and Irreversible Actions
 
@@ -613,6 +623,12 @@ generated text string.
 
 - ~ellama-tools-allow-all~: Allow ~ellama~ using all the tools without user
   confirmation. Dangerous. Use at your own risk.
+- ~ellama-tools-confirm-timeout~: Optional timeout in seconds for tool
+  confirmation prompts. When set to a positive number, unanswered prompts fall
+  back to denying the call instead of blocking the session indefinitely.
+- ~ellama-tools-mandatory-confirm-default-timeout~: Default timeout in seconds
+  (default 30) for mandatory user confirmation prompts that cannot be bypassed
+  by ~ellama-tools-allow-all~ and default to deny when unanswered.
 - ~ellama-tools-allowed~: List of allowed ~ellama~ tools. Tools from this list
   will work without user confirmation.
 - ~ellama-tools-trash-command~: Executable used by ~trash_files~. Defaults to
