@@ -556,6 +556,9 @@ generated text string.
   operations.
 - ~ellama-tools-shell-command-default-timeout~: Default timeout for shell
   command execution.
+- ~ellama-tools-grep-backend~: Search backend for ~grep~ and ~grep_in_file~
+  (~auto~ uses ~rg~ when available and falls back to ~grep~; set to ~rg~ or
+  ~grep~ to force one).
 
 *** DLP and Irreversible Actions
 

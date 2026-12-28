@@ -266,6 +266,16 @@ outputs from all other tools still use DLP."
   :type 'number
   :group 'ellama)
 
+(defcustom ellama-tools-grep-backend 'auto
+  "Search backend used by the `grep' and `grep_in_file' tools.
+When set to `auto', use ripgrep (`rg') when available on the variable
+`exec-path' and fall back to `grep'.  Set to `rg' or `grep' to force a
+specific backend."
+  :type '(choice (const :tag "Auto (rg if available, else grep)" auto)
+                 (const :tag "ripgrep (rg)" rg)
+                 (const :tag "grep" grep))
+  :group 'ellama)
+
 (defun ellama-tools--default-trash-command ()
   "Return the standard trash backend for this operating system."
   (pcase system-type
@@ -4778,9 +4788,11 @@ Terminate the process and return `timeout' as status after TIMEOUT seconds."
       timeout
     ellama-tools-shell-command-default-timeout))
 
-(defun ellama-tools--grep-output (result no-matches-message &optional timeout)
+(defun ellama-tools--grep-output
+    (result no-matches-message &optional timeout regex)
   "Return grep RESULT output or NO-MATCHES-MESSAGE.
-TIMEOUT is the timeout in seconds used when RESULT reports a timeout."
+TIMEOUT is the timeout in seconds used when RESULT reports a timeout.
+When REGEX is non-nil and the command fails, append a literal-mode hint."
   (let ((status (car result))
         (output (string-trim-right (cdr result) "\n")))
     (cond
@@ -4791,7 +4803,14 @@ TIMEOUT is the timeout in seconds used when RESULT reports a timeout."
            (= status 1)
            (string-empty-p output))
       no-matches-message)
-     (t (ellama-tools--command-failure-output "grep" status output)))))
+     (t
+      (let ((base (ellama-tools--command-failure-output "grep" status output)))
+        (if regex
+            (concat
+             base
+             "\nHint: if you meant to search for literal text instead of a "
+             "regular expression, omit `regex' or pass regex=false.")
+          base))))))
 
 (defun ellama-tools--read-file-mode (mode)
   "Return normalized read file MODE."
@@ -6415,23 +6434,127 @@ Prefer this tool to permanent deletion when removing valuable or uncertain
 files. Uses the user-configured trash command; reports an error if unavailable.
 Paths are literal; glob patterns are not expanded. Never empties the trash."))
 
+(defun ellama-tools--grep-bool-p (value)
+  "Return non-nil when JSON boolean VALUE is truthy."
+  (and value (not (memq value '(:false :json-false)))))
+
+(defun ellama-tools--grep-resolve-backend ()
+  "Return effective search backend symbol (`rg' or `grep')."
+  (pcase ellama-tools-grep-backend
+    ('rg 'rg)
+    ('grep 'grep)
+    (_ (if (executable-find "rg") 'rg 'grep))))
+
 (defun ellama-tools--grep-case-args (case-sensitive)
-  "Return grep arguments for CASE-SENSITIVE matching."
-  (unless case-sensitive
+  "Return grep/rg arguments for CASE-SENSITIVE matching."
+  (unless (ellama-tools--grep-bool-p case-sensitive)
     '("-i")))
 
-(defun ellama-tools--grep-search-args (case-sensitive)
-  "Return grep arguments for literal CASE-SENSITIVE matching."
-  (append
-   (ellama-tools--grep-case-args case-sensitive)
-   '("-F")))
+(defun ellama-tools--grep-context-args (context-lines)
+  "Return `-C' arguments for CONTEXT-LINES (clamped to 0..5)."
+  (when (and (numberp context-lines) (> context-lines 0))
+    (list "-C" (number-to-string (min 5 (truncate context-lines))))))
 
-(defun ellama-tools-grep-tool (dir search-string &optional case-sensitive timeout)
-  "Grep SEARCH-STRING in DIR files.
-Match case-insensitively unless CASE-SENSITIVE is non-nil.
-TIMEOUT is the optional command timeout in seconds."
+(defun ellama-tools--grep-search-args (case-sensitive &optional regex backend)
+  "Return backend arguments for CASE-SENSITIVE and REGEX matching.
+BACKEND is `rg' or `grep' (defaults to `grep')."
+  (let ((use-regex (ellama-tools--grep-bool-p regex)))
+    (append
+     (ellama-tools--grep-case-args case-sensitive)
+     (cond
+      ((not use-regex) '("-F"))
+      ((eq backend 'rg) nil)
+      (t '("-E"))))))
+
+(defun ellama-tools--pattern-looks-like-regex-p (pattern)
+  "Return non-nil when PATTERN contains common regular expression syntax."
+  (and (stringp pattern)
+       (> (length pattern) 1)
+       (let ((case-fold-search nil))
+         (or (string-match-p (rx (or ".*" ".+" "(?" "[^")) pattern)
+             (string-match-p
+              (rx "[" (any "a-zA-Z0-9") "-" (any "a-zA-Z0-9") "]")
+              pattern)
+             (string-match-p (rx "\\" (any "dDwWsSbB")) pattern)
+             (string-match-p (rx "{" (+ digit) "," (* digit) "}") pattern)
+             (string-match-p (rx (not (any "\\")) "|") pattern)
+             (and (string-prefix-p "^" pattern)
+                  (not (string-prefix-p "^ " pattern)))
+             (and (string-suffix-p "$" pattern)
+                  (not (string-suffix-p "\\$" pattern)))))))
+
+(defun ellama-tools--grep-no-matches-message (search-string target regex)
+  "Return no-matches diagnostic for SEARCH-STRING in TARGET.
+When REGEX is nil and SEARCH-STRING looks like a regular expression,
+append a hint suggesting `regex=true'."
+  (let ((base (format "No matches for %S in %s." search-string target)))
+    (if (and (not regex)
+             (ellama-tools--pattern-looks-like-regex-p search-string))
+        (concat
+         base
+         " Note: searched as literal text (regex=false); pass regex=true "
+         "if you intended a regular expression.")
+      base)))
+
+(defun ellama-tools--grep-dir-command
+    (backend search-string case-sensitive regex file-glob context-lines)
+  "Build directory search command argv for BACKEND.
+SEARCH-STRING, CASE-SENSITIVE, REGEX, FILE-GLOB, and CONTEXT-LINES
+control the search behavior."
+  (let ((glob (when (and (stringp file-glob)
+                         (not (string-empty-p (string-trim file-glob))))
+                (string-trim file-glob)))
+        (ctx (ellama-tools--grep-context-args context-lines)))
+    (if (eq backend 'rg)
+        (append
+         (list "rg" "--color=never" "--no-heading" "--with-filename"
+               "--line-number" "--hidden" "--glob" "!.git")
+         (ellama-tools--grep-search-args case-sensitive regex 'rg)
+         ctx
+         (when glob (list "--glob" glob))
+         (list "-e" search-string "--" "."))
+      (append
+       (list "grep" "-r" "-I" "--color=never"
+             "--exclude-dir=.git"
+             "--exclude-dir=node_modules"
+             "--exclude-dir=_build"
+             "--exclude-dir=target")
+       (when glob (list (concat "--include=" glob)))
+       (ellama-tools--grep-search-args case-sensitive regex 'grep)
+       ctx
+       (list "-nH" "-e" search-string "--" ".")))))
+
+(defun ellama-tools--grep-file-command
+    (backend search-string truename case-sensitive regex context-lines)
+  "Build single-file search command argv for BACKEND on TRUENAME.
+SEARCH-STRING, CASE-SENSITIVE, REGEX, and CONTEXT-LINES control the
+search behavior."
+  (let ((ctx (ellama-tools--grep-context-args context-lines)))
+    (if (eq backend 'rg)
+        (append
+         (list "rg" "--color=never" "--no-heading" "--no-filename"
+               "--line-number")
+         (ellama-tools--grep-search-args case-sensitive regex 'rg)
+         ctx
+         (list "-e" search-string "--" truename))
+      (append
+       (list "grep" "--color=never")
+       (ellama-tools--grep-search-args case-sensitive regex 'grep)
+       ctx
+       (list "-nh" "-e" search-string "--" truename)))))
+
+(defun ellama-tools-grep-tool
+    (dir search-string &optional case-sensitive timeout regex file-glob
+         context-lines)
+  "Search for SEARCH-STRING in DIR files.
+Matches as a literal string by default; pass REGEX non-nil for regular
+expression matching.  Match case-insensitively unless CASE-SENSITIVE is
+non-nil.  TIMEOUT is the optional command timeout in seconds.  FILE-GLOB
+optionally restricts searched files (for example \"*.el\").
+CONTEXT-LINES optionally includes up to 5 lines of surrounding context."
   (let ((search-dir (expand-file-name dir))
-        (timeout (ellama-tools--shell-command-timeout timeout)))
+        (timeout (ellama-tools--shell-command-timeout timeout))
+        (use-regex (ellama-tools--grep-bool-p regex)))
     (or (ellama-tools--tool-check-file-access search-dir 'list)
         (json-encode
          (cond
@@ -6440,19 +6563,17 @@ TIMEOUT is the optional command timeout in seconds."
           ((not (file-directory-p search-dir))
            (format "%s is not a directory." search-dir))
           (t
-           (let ((default-directory (file-name-as-directory search-dir)))
+           (let* ((default-directory (file-name-as-directory search-dir))
+                  (backend (ellama-tools--grep-resolve-backend))
+                  (cmd (ellama-tools--grep-dir-command
+                        backend search-string case-sensitive use-regex
+                        file-glob context-lines)))
              (ellama-tools--grep-output
-              (apply
-               #'ellama-tools--call-command-with-timeout
-               (append
-                (list timeout
-                      "find" "." "-type" "f" "-exec" "grep" "--color=never")
-                (ellama-tools--grep-search-args case-sensitive)
-                (list "-nH" "-e" search-string "{}" "+")))
-              (format "No matches for %S in %s."
-                      search-string
-                      search-dir)
-              timeout))))))))
+              (apply #'ellama-tools--call-command-with-timeout timeout cmd)
+              (ellama-tools--grep-no-matches-message
+               search-string search-dir use-regex)
+              timeout
+              use-regex))))))))
 
 (ellama-tools-define-tool
  '(:function
@@ -6471,7 +6592,7 @@ TIMEOUT is the optional command timeout in seconds."
      :type
      string
      :description
-     "String to search for.")
+     "Literal text to search for by default, or a regular expression when `regex' is true.")
     (:name
      "case_sensitive"
      :type
@@ -6479,7 +6600,7 @@ TIMEOUT is the optional command timeout in seconds."
      :optional
      t
      :description
-     "When non-nil, match case sensitively. Defaults to false.")
+     "When true, match case sensitively. Defaults to false.")
     (:name
      "timeout"
      :type
@@ -6487,45 +6608,82 @@ TIMEOUT is the optional command timeout in seconds."
      :optional
      t
      :description
-     "Command timeout in seconds. Defaults to 5."))
+     "Command timeout in seconds. Defaults to 5.")
+    (:name
+     "regex"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "When true, interpret `search_string' as a regular expression. When false or omitted, search for a literal fixed string.")
+    (:name
+     "file_glob"
+     :type
+     string
+     :optional
+     t
+     :description
+     "Optional glob pattern to filter files (for example \"*.el\" or \"tests/*\").")
+    (:name
+     "context_lines"
+     :type
+     integer
+     :optional
+     t
+     :description
+     "Optional number of surrounding context lines (0-5) to show before and after each match."))
    :description
-   "Grep SEARCH-STRING in directory files. Case-insensitive by default."))
+   "Search directory files for a literal string (default) or a regular expression (when regex=true). Case-insensitive by default; respects .gitignore when ripgrep is available and skips .git and binary files."))
 
-(defun ellama-tools-grep-in-file-tool (search-string file
-                                                     &optional case-sensitive)
-  "Grep SEARCH-STRING in FILE.
-Match case-insensitively unless CASE-SENSITIVE is non-nil."
+(defun ellama-tools-grep-in-file-tool
+    (search-string file &optional case-sensitive regex context-lines)
+  "Search for SEARCH-STRING in FILE.
+Matches as a literal string by default; pass REGEX non-nil for regular
+expression matching.  Match case-insensitively unless CASE-SENSITIVE is
+non-nil.  CONTEXT-LINES optionally includes up to 5 lines of surrounding
+context."
   (setq file (ellama-tools--resolve-read-file-name file))
-  (or (ellama-tools--tool-check-file-access file 'read)
-      (json-encode
-       (cond
-        ((not (file-exists-p file))
-         (format "File %s does not exist." file))
-        ((file-directory-p file)
-         (format "%s is a directory, not a file." file))
-        (t
-         (let ((truename (file-truename file)))
-           (ellama-tools--grep-output
-            (apply
-             #'ellama-tools--call-command
-             (append
-              (list "grep" "--color=never")
-              (ellama-tools--grep-search-args case-sensitive)
-              (list "-nh" "-e" search-string truename)))
-            (format "No matches for %S in %s."
-                    search-string truename))))))))
+  (let ((use-regex (ellama-tools--grep-bool-p regex)))
+    (or (ellama-tools--tool-check-file-access file 'read)
+        (json-encode
+         (cond
+          ((not (file-exists-p file))
+           (format "File %s does not exist." file))
+          ((file-directory-p file)
+           (format "%s is a directory, not a file." file))
+          (t
+           (let* ((truename (file-truename file))
+                  (backend (ellama-tools--grep-resolve-backend))
+                  (cmd (ellama-tools--grep-file-command
+                        backend search-string truename case-sensitive
+                        use-regex context-lines)))
+             (ellama-tools--grep-output
+              (apply #'ellama-tools--call-command cmd)
+              (ellama-tools--grep-no-matches-message
+               search-string truename use-regex)
+              nil
+              use-regex))))))))
 
 (ellama-tools-define-tool
  '(:function
    ellama-tools-grep-in-file-tool
    :name "grep_in_file"
    :args ((:name "search_string" :type string
-                 :description "String to search for.")
+                 :description
+                 "Literal text to search for by default, or a regular expression when `regex' is true.")
           (:name "file" :type string :description "File to search in.")
           (:name "case_sensitive" :type boolean :optional t
                  :description
-                 "When non-nil, match case sensitively. Defaults to false."))
-   :description "Grep SEARCH-STRING in FILE. Case-insensitive by default."))
+                 "When true, match case sensitively. Defaults to false.")
+          (:name "regex" :type boolean :optional t
+                 :description
+                 "When true, interpret `search_string' as a regular expression. When false or omitted, search for a literal fixed string.")
+          (:name "context_lines" :type integer :optional t
+                 :description
+                 "Optional number of surrounding context lines (0-5) to show before and after each match."))
+   :description
+   "Search FILE for a literal string (default) or a regular expression (when regex=true). Case-insensitive by default."))
 
 (defun ellama-tools-now-tool ()
   "Return current date, time and timezone."

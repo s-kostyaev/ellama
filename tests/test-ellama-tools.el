@@ -1307,6 +1307,7 @@ Return list with result and prompt."
 (ert-deftest test-ellama-tools-grep-tool-uses-shared-command-helper ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-shell-command-default-timeout 5)
+        (ellama-tools-grep-backend 'grep)
         captured)
     (cl-letf (((symbol-function 'ellama-tools--call-command-with-timeout)
                (lambda (&rest args)
@@ -1315,9 +1316,13 @@ Return list with result and prompt."
       (should (equal (ellama-tools-grep-tool default-directory "match")
                      "\"a:1:match\"")))
     (should (equal captured
-                   '(5 "find" "." "-type" "f" "-exec"
-                       "grep" "--color=never" "-i" "-F" "-nH" "-e"
-                       "match" "{}" "+")))))
+                   '(5 "grep" "-r" "-I" "--color=never"
+                       "--exclude-dir=.git"
+                       "--exclude-dir=node_modules"
+                       "--exclude-dir=_build"
+                       "--exclude-dir=target"
+                       "-i" "-F" "-nH" "-e"
+                       "match" "--" ".")))))
 
 (ert-deftest test-ellama-tools-grep-tool-passes-timeout ()
   (ellama-test--ensure-local-ellama-tools)
@@ -1341,6 +1346,7 @@ Return list with result and prompt."
 (ert-deftest test-ellama-tools-grep-tool-can-match-case-sensitively ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-shell-command-default-timeout 5)
+        (ellama-tools-grep-backend 'grep)
         captured)
     (cl-letf (((symbol-function 'ellama-tools--call-command-with-timeout)
                (lambda (&rest args)
@@ -1349,9 +1355,13 @@ Return list with result and prompt."
       (should (equal (ellama-tools-grep-tool default-directory "Match" t)
                      "\"a:1:Match\"")))
     (should (equal captured
-                   '(5 "find" "." "-type" "f" "-exec"
-                       "grep" "--color=never" "-F" "-nH" "-e"
-                       "Match" "{}" "+")))))
+                   '(5 "grep" "-r" "-I" "--color=never"
+                       "--exclude-dir=.git"
+                       "--exclude-dir=node_modules"
+                       "--exclude-dir=_build"
+                       "--exclude-dir=target"
+                       "-F" "-nH" "-e"
+                       "Match" "--" ".")))))
 
 (ert-deftest test-ellama-tools-grep-tool-explains-no-matches ()
   (ellama-test--ensure-local-ellama-tools)
@@ -1412,7 +1422,8 @@ Return list with result and prompt."
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-uses-shared-command-helper ()
   (ellama-test--ensure-local-ellama-tools)
-  (let ((file (make-temp-file "ellama-grep-in-file-"))
+  (let ((ellama-tools-grep-backend 'grep)
+        (file (make-temp-file "ellama-grep-in-file-"))
         truename
         captured)
     (unwind-protect
@@ -1430,11 +1441,12 @@ Return list with result and prompt."
         (delete-file file)))
     (should (equal captured
                    (list "grep" "--color=never" "-i" "-F" "-nh" "-e"
-                         "hello" truename)))))
+                         "hello" "--" truename)))))
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-can-match-case-sensitively ()
   (ellama-test--ensure-local-ellama-tools)
-  (let ((file (make-temp-file "ellama-grep-in-file-"))
+  (let ((ellama-tools-grep-backend 'grep)
+        (file (make-temp-file "ellama-grep-in-file-"))
         truename
         captured)
     (unwind-protect
@@ -1452,7 +1464,7 @@ Return list with result and prompt."
         (delete-file file)))
     (should (equal captured
                    (list "grep" "--color=never" "-F" "-nh" "-e"
-                         "hello" truename)))))
+                         "hello" "--" truename)))))
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-explains-no-matches ()
   (ellama-test--ensure-local-ellama-tools)
@@ -1491,6 +1503,70 @@ Return list with result and prompt."
                          "\"1:value[0]\"")))
       (when (file-exists-p file)
         (delete-file file)))))
+
+(ert-deftest test-ellama-tools-grep-json-false-booleans-stay-case-insensitive ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-grep-json-false-" t))
+         (file (expand-file-name "sample.txt" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "Needle\n"))
+          (dolist (backend (if (executable-find "rg") '(rg grep) '(grep)))
+            (let ((ellama-tools-grep-backend backend))
+              (should (equal (ellama-tools-grep-tool dir "needle" :false nil :false)
+                             "\"./sample.txt:1:Needle\""))
+              (should (equal (ellama-tools-grep-tool dir "needle" :json-false nil :json-false)
+                             "\"./sample.txt:1:Needle\""))
+              (should (equal (ellama-tools-grep-in-file-tool "needle" file :false :false)
+                             "\"1:Needle\"")))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
+
+(ert-deftest test-ellama-tools-grep-regex-glob-context-and-git-exclusion ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-grep-ax-" t))
+         (el-file (expand-file-name "code.el" dir))
+         (txt-file (expand-file-name "notes.txt" dir))
+         (git-dir (expand-file-name ".git" dir))
+         (git-file (expand-file-name "config" git-dir)))
+    (unwind-protect
+        (progn
+          (make-directory git-dir t)
+          (with-temp-file el-file
+            (insert ";; header\n(defun alpha_42 () nil)\n;; footer\n"))
+          (with-temp-file txt-file
+            (insert "alpha_42 in notes\n"))
+          (with-temp-file git-file
+            (insert "alpha_42 in git\n"))
+          (dolist (backend (if (executable-find "rg") '(rg grep) '(grep)))
+            (let ((ellama-tools-grep-backend backend))
+              ;; Regex + file_glob + context_lines.
+              (let ((res (json-parse-string
+                          (ellama-tools-grep-tool
+                           dir "alpha_[0-9]+|beta" nil nil t "*.el" 1))))
+                (should (string-match-p "code\\.el:2:(defun alpha_42" res))
+                (should (string-match-p "header" res))
+                (should (string-match-p "footer" res))
+                (should-not (string-match-p "notes\\.txt" res))
+                (should-not (string-match-p "\\.git" res)))
+              ;; Single-file regex + context.
+              (let ((fres (json-parse-string
+                           (ellama-tools-grep-in-file-tool
+                            "defun.*alpha_[0-9]+" el-file nil t 1))))
+                (should (string-match-p "2:(defun alpha_42" fres))
+                (should (string-match-p "header" fres)))
+              ;; Hinted retry when literal mode misses a regex-looking query.
+              (let ((hint (json-parse-string
+                           (ellama-tools-grep-tool dir "alpha_42|beta"))))
+                (should (string-match-p "pass regex=true" hint)))
+              ;; Hinted retry on invalid regex when regex=t.
+              (let ((err-res (json-parse-string
+                              (ellama-tools-grep-in-file-tool
+                               "(unclosed" el-file nil t))))
+                (should (string-match-p "pass regex=false" err-res))))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-explains-missing-file ()
   (ellama-test--ensure-local-ellama-tools)
