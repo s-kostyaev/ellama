@@ -3098,6 +3098,8 @@
     (dolist (cmd '("mkdir -p ~/elisp/ellama/.smoke-pr471"
                    "mkdir -p .smoke-pr471/nested-dir"
                    "mkdir -p ./tmp/build-output"
+                   "custom-tool -p ./tmp/build-output"
+                   "custom-tool -p ../shared/config-dir"
                    "grep -P 'fooBar_12345' file.txt"
                    "docker run -p 127.0.0.1:8080:80 nginx"))
       (let* ((findings (ellama-tools-dlp--detect-findings cmd ctx cmd)))
@@ -3108,12 +3110,19 @@
     (dolist (cmd '("mysql -u root -p Sup3rS3cret!Pass"
                    "docker login -u me -p Sup3rS3cret!Pass"
                    "mycli --password Sup3rS3cret!Pass"
+                   "mycli --password ./Sk7!pq9zXy2"
                    "mycli --api-key Ak9!xYz123456789"
                    "custom-tool -p Sup3rS3cret!Pass"))
       (let* ((findings (ellama-tools-dlp--detect-findings cmd ctx cmd)))
         (should (cl-some (lambda (f)
                            (equal (plist-get f :rule-id) "secret-cli-flag"))
-                         findings))))))
+                         findings))))
+    ;; `./'-prefixed values in generic secret assignments must still be caught.
+    (let* ((assign "DB_PASSWORD=./Sk7!pq9zXy2")
+           (findings (ellama-tools-dlp--detect-findings assign ctx assign)))
+      (should (cl-some (lambda (f)
+                         (equal (plist-get f :rule-id) "secret-generic-assignment"))
+                       findings)))))
 
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

@@ -1,4 +1,4 @@
-This is ellama.info, produced by makeinfo version 7.2 from ellama.texi.
+This is ellama.info, produced by makeinfo version 7.1 from ellama.texi.
 
 Copyright (C) 2023-2026 Free Software Foundation, Inc.
 
@@ -141,6 +141,7 @@ Configuration
 * Session Compaction::
 * Image Input::
 * Audio Input::
+* Background Shell Processes and Search Tools::
 * Task Tool Subagents::
 * Plan-and-Act Agent Loop::
 * Edit Tool Shell Hooks::
@@ -208,6 +209,7 @@ Recommended CLI Tools and Skills
 
 * External Runtime Dependencies::
 * External Companion Tool mq::
+
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -665,6 +667,7 @@ below is grouped by area so the common settings are easier to find.
 * Session Compaction::
 * Image Input::
 * Audio Input::
+* Background Shell Processes and Search Tools::
 * Task Tool Subagents::
 * Plan-and-Act Agent Loop::
 * Edit Tool Shell Hooks::
@@ -913,6 +916,9 @@ File: ellama.info,  Node: Tool Prompts and Edit Behavior,  Next: DLP and Irrever
    • ‘ellama-tools-process-max-output-bytes’: Maximum output bytes
      retained in each managed background process buffer before trimming
      the oldest output (default 524288).
+   • ‘ellama-tools-process-max-finished’: Maximum number of exited
+     managed background processes kept in memory before older entries
+     are evicted and their raw output buffers are killed (default 20).
    • ‘ellama-tools-process-list-display-function’: Function used by
      ‘ellama-tools-list-processes’ to display the ‘*Ellama Processes*’
      buffer.  Defaults to ‘pop-to-buffer’ (other window, selected); can
@@ -1284,7 +1290,7 @@ Tool calls can request image handling explicitly:
      }
 
 
-File: ellama.info,  Node: Audio Input,  Next: Task Tool Subagents,  Prev: Image Input,  Up: Configuration
+File: ellama.info,  Node: Audio Input,  Next: Background Shell Processes and Search Tools,  Prev: Image Input,  Up: Configuration
 
 4.5 Audio Input
 ===============
@@ -1407,9 +1413,49 @@ Stopping the recording adds the file to context, using
 or persistent.
 
 
-File: ellama.info,  Node: Task Tool Subagents,  Next: Plan-and-Act Agent Loop,  Prev: Audio Input,  Up: Configuration
+File: ellama.info,  Node: Background Shell Processes and Search Tools,  Next: Task Tool Subagents,  Prev: Audio Input,  Up: Configuration
 
-4.6 Task Tool Subagents
+4.6 Background Shell Processes and Search Tools
+===============================================
+
+Long-running ‘shell_command’ invocations can be promoted to managed
+background processes either per call (‘background: true’) or globally
+via ‘ellama-tools-shell-command-timeout-action’ set to ‘background’
+(passing ‘background: false’ disables promotion for that call).
+Promoted processes return a process ID (such as ‘p1’) for the
+‘shell_process’ tool, which supports four actions:
+
+   • ‘list’: List managed processes belonging to the current session
+     (and its subagents).
+   • ‘read’: Read incremental (‘since_last: true’) or tailed
+     (‘tail_lines’) output, optionally waiting for ‘wait_pattern’ or
+     ‘wait_exit’ up to ‘wait_seconds’.
+   • ‘send’: Write stdin (‘input’, appending a newline by default unless
+     ‘newline: false’) and/or close stdin (‘eof: true’).  Sending stdin
+     to an unsandboxed host process requires the same fail-closed
+     mandatory approval as launching one.
+   • ‘stop’: Send ‘SIGINT’, ‘SIGTERM’, or ‘SIGKILL’ to the process and
+     its process group, escalating automatically if the process stays
+     alive.
+
+Access to ‘shell_process’ actions is scoped to the owning session, while
+a parent session may also inspect or clean up background processes
+started by its subagents.  Finished processes beyond
+‘ellama-tools-process-max-finished’ are evicted FIFO and their raw
+output buffers are killed.
+
+The ‘grep’ and ‘grep_in_file’ tools search literal text by default
+(‘regex: false’) so characters such as ‘.’, ‘[’, ‘(’, or ‘$’ match
+literally unless ‘regex: true’ is requested.  With
+‘ellama-tools-grep-backend’ set to ‘auto’ (the default), Ellama uses
+ripgrep (‘rg’) when available—respecting ‘.gitignore’ files inside the
+target directory while ignoring ambient parent ‘.gitignore’ files
+(‘--no-ignore-parent’)—and falls back to ‘grep’ otherwise.
+
+
+File: ellama.info,  Node: Task Tool Subagents,  Next: Plan-and-Act Agent Loop,  Prev: Background Shell Processes and Search Tools,  Up: Configuration
+
+4.7 Task Tool Subagents
 =======================
 
 Ellama provides three tools for working with asynchronous sub-agents.
@@ -1518,7 +1564,7 @@ it started, and sub-agents cannot call ‘follow_up_task’ themselves.
 
 File: ellama.info,  Node: Plan-and-Act Agent Loop,  Next: Edit Tool Shell Hooks,  Prev: Task Tool Subagents,  Up: Configuration
 
-4.7 Plan-and-Act Agent Loop
+4.8 Plan-and-Act Agent Loop
 ===========================
 
 ‘ellama-plan-and-act’ runs a local agent in the current Ellama chat
@@ -1569,7 +1615,7 @@ canonical state is the session state used by the continuation handler.
 
 File: ellama.info,  Node: Edit Tool Shell Hooks,  Next: DLP for Tool Input/Output,  Prev: Plan-and-Act Agent Loop,  Up: Configuration
 
-4.8 Edit Tool Shell Hooks
+4.9 Edit Tool Shell Hooks
 =========================
 
 Projects can define shell commands that run around mutating edit tools:
@@ -1618,8 +1664,8 @@ and is not scanned by tool output DLP.
 
 File: ellama.info,  Node: DLP for Tool Input/Output,  Next: SRT Filesystem Policy for Tools,  Prev: Edit Tool Shell Hooks,  Up: Configuration
 
-4.9 DLP for Tool Input/Output
-=============================
+4.10 DLP for Tool Input/Output
+==============================
 
 Ellama's data loss prevention (DLP) checks tool arguments before
 execution and scans tool output before returning it to the model.  It
@@ -1825,8 +1871,8 @@ Example:
 
 File: ellama.info,  Node: How Ellama handles findings,  Next: The irreversible-action decision model,  Up: DLP for Tool Input/Output
 
-4.9.1 How Ellama handles findings
----------------------------------
+4.10.1 How Ellama handles findings
+----------------------------------
 
 An input ‘block’ stops the call.  An input ‘warn’ asks before running
 it.  For output, ‘block’ returns a denial and ‘redact’ replaces the
@@ -1852,8 +1898,8 @@ interactive session.
 
 File: ellama.info,  Node: The irreversible-action decision model,  Next: File overwrites and backups,  Prev: How Ellama handles findings,  Up: DLP for Tool Input/Output
 
-4.9.2 The irreversible-action decision model
---------------------------------------------
+4.10.2 The irreversible-action decision model
+---------------------------------------------
 
 Ellama first checks the arguments locally.  It applies the irreversible
 policy to known risks such as a direct ‘rm’ with recognized options and
@@ -1955,8 +2001,8 @@ supplies no separate signal for provider-side truncation or abstention.
 
 File: ellama.info,  Node: File overwrites and backups,  Next: Moving files to the trash,  Prev: The irreversible-action decision model,  Up: DLP for Tool Input/Output
 
-4.9.3 File overwrites and backups
----------------------------------
+4.10.3 File overwrites and backups
+----------------------------------
 
 For built-in file edits and supported literal shell redirections, Ellama
 accepts three kinds of local recovery evidence.
@@ -2000,8 +2046,8 @@ reports an incomplete scan, split the edit first.
 
 File: ellama.info,  Node: Moving files to the trash,  Prev: File overwrites and backups,  Up: DLP for Tool Input/Output
 
-4.9.4 Moving files to the trash
--------------------------------
+4.10.4 Moving files to the trash
+--------------------------------
 
 Use ‘trash_files’ when you want to be able to recover a removed file.
 Ellama chooses a backend through ‘ellama-tools-trash-command’.
@@ -2211,7 +2257,7 @@ Troubleshooting:
 
 File: ellama.info,  Node: SRT Filesystem Policy for Tools,  Prev: DLP for Tool Input/Output,  Up: Configuration
 
-4.10 SRT Filesystem Policy for Tools
+4.11 SRT Filesystem Policy for Tools
 ====================================
 
 When ‘ellama-tools-use-srt’ is non-nil, the ‘srt’ settings file is the
@@ -3455,84 +3501,85 @@ recommend releasing these examples in parallel under your choice of free
 software license, such as the GNU General Public License, to permit
 their use in free software.
 
+
 
 Tag Table:
 Node: Top2548
-Node: Installation7086
-Node: Commands10154
-Node: Core Chat and Agent Setup10496
-Node: Ask and Media Input11771
-Node: Text Writing and Transformation14111
-Node: Code16374
-Node: Providers and Models17478
-Node: Sessions18424
-Node: Context19067
-Node: Chat Translation20974
-Node: Blueprints and Community Prompts21278
-Node: Tools and DLP21850
-Node: Keymap24706
-Node: Configuration28265
-Node: Option Reference28860
-Node: Core Behavior and Providers29389
-Node: Sessions and Naming30999
-Node: Task Providers and Media34549
-Node: Display Context and Reasoning35482
-Node: Blueprints Prompts and Conversion38585
-Node: Tool Prompts and Edit Behavior39886
-Node: DLP and Irreversible Actions42052
-Node: Transient Menus Community Prompts and Diagnostics44283
-Node: Tool Access and Sandboxing45713
-Node: Task Templates Blueprints and Skills50777
-Node: Agent and Subagent Loops52156
-Node: Session Provider Keys54005
-Node: Session Compaction55450
-Node: Image Input58500
-Node: Audio Input60815
-Node: macOS microphone permission63483
-Node: Task Tool Subagents65644
-Node: Plan-and-Act Agent Loop70617
-Node: Edit Tool Shell Hooks73198
-Node: DLP for Tool Input/Output75491
-Node: How Ellama handles findings87342
-Node: The irreversible-action decision model88700
-Node: File overwrites and backups94182
-Node: Moving files to the trash96713
-Node: SRT Filesystem Policy for Tools105985
-Node: Context Management111656
-Node: Transient Menus for Context Management112724
-Node: Managing the Context114798
-Node: Considerations115573
-Node: Minor modes115900
-Node: ellama-context-header-line-mode116412
-Node: ellama-context-header-line-global-mode117030
-Node: ellama-context-mode-line-mode117434
-Node: ellama-context-mode-line-global-mode118013
-Node: ellama-session-header-line-mode118407
-Node: ellama-session-mode-line-mode118911
-Node: Using Blueprints119338
-Node: Key Components119734
-Node: Creating and Managing120093
-Node: Blueprint Files120731
-Node: Variables121150
-Node: Keymap and Mode121486
-Node: Transient Menus122010
-Node: Running Blueprints Programmatically122524
-Node: MCP Integration123078
-Node: Agent Skills124872
-Node: Directory Structure125308
-Node: Creating a Skill126288
-Node: How It Works126678
-Node: Recommended CLI Tools and Skills127125
-Node: External Runtime Dependencies130750
-Node: External Companion Tool mq132485
-Node: Acknowledgments133307
-Node: Contributions133993
-Node: GNU Free Documentation License134518
+Node: Installation7135
+Node: Commands10203
+Node: Core Chat and Agent Setup10545
+Node: Ask and Media Input11820
+Node: Text Writing and Transformation14160
+Node: Code16423
+Node: Providers and Models17527
+Node: Sessions18473
+Node: Context19116
+Node: Chat Translation21023
+Node: Blueprints and Community Prompts21327
+Node: Tools and DLP21899
+Node: Keymap24755
+Node: Configuration28314
+Node: Option Reference28957
+Node: Core Behavior and Providers29486
+Node: Sessions and Naming31096
+Node: Task Providers and Media34646
+Node: Display Context and Reasoning35579
+Node: Blueprints Prompts and Conversion38682
+Node: Tool Prompts and Edit Behavior39983
+Node: DLP and Irreversible Actions42363
+Node: Transient Menus Community Prompts and Diagnostics44594
+Node: Tool Access and Sandboxing46024
+Node: Task Templates Blueprints and Skills51088
+Node: Agent and Subagent Loops52467
+Node: Session Provider Keys54316
+Node: Session Compaction55761
+Node: Image Input58811
+Node: Audio Input61126
+Node: macOS microphone permission63818
+Node: Background Shell Processes and Search Tools65979
+Node: Task Tool Subagents68179
+Node: Plan-and-Act Agent Loop73184
+Node: Edit Tool Shell Hooks75765
+Node: DLP for Tool Input/Output78058
+Node: How Ellama handles findings89911
+Node: The irreversible-action decision model91271
+Node: File overwrites and backups96755
+Node: Moving files to the trash99288
+Node: SRT Filesystem Policy for Tools108562
+Node: Context Management114233
+Node: Transient Menus for Context Management115301
+Node: Managing the Context117375
+Node: Considerations118150
+Node: Minor modes118477
+Node: ellama-context-header-line-mode118989
+Node: ellama-context-header-line-global-mode119607
+Node: ellama-context-mode-line-mode120011
+Node: ellama-context-mode-line-global-mode120590
+Node: ellama-session-header-line-mode120984
+Node: ellama-session-mode-line-mode121488
+Node: Using Blueprints121915
+Node: Key Components122311
+Node: Creating and Managing122670
+Node: Blueprint Files123308
+Node: Variables123727
+Node: Keymap and Mode124063
+Node: Transient Menus124587
+Node: Running Blueprints Programmatically125101
+Node: MCP Integration125655
+Node: Agent Skills127449
+Node: Directory Structure127885
+Node: Creating a Skill128865
+Node: How It Works129255
+Node: Recommended CLI Tools and Skills129702
+Node: External Runtime Dependencies133327
+Node: External Companion Tool mq135062
+Node: Acknowledgments135884
+Node: Contributions136570
+Node: GNU Free Documentation License137095
 
 End Tag Table
 
 
 Local Variables:
 coding: utf-8
-Info-documentlanguage: en
 End:

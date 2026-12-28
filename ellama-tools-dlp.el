@@ -804,7 +804,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
                (<= len 256)
                (not (string-match-p "\\[REDACTED:" val))
                (not (string-match-p
-                     "\\`\\(?:\\$\\|{{\\|<\\|https?://\\|/\\|~/\\|\\./\\|\\.\\./\\)"
+                     "\\`\\(?:\\$\\|{{\\|<\\|https?://\\|/\\)"
                      val))
                (not (string-match-p "[ \t\r\n]" val))
                ;; Reject UUIDs.
@@ -882,6 +882,7 @@ explicit secret flags and password-bearing `-p' invocations."
              prefix))
           t
         (and (not (string-prefix-p "-" val))
+             (not (string-match-p "\\`\\(?:~/\\|\\./\\|\\.\\./\\)" val))
              (not (string-match-p
                    "\\`\\(?:[0-9.]+:\\)?[0-9]+:[0-9]+\\(?:/\\(?:tcp\\|udp\\)\\)?\\'"
                    val))

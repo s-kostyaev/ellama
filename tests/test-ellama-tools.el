@@ -9034,6 +9034,333 @@ END_ELLAMA_AGENT_STATE"))
       (when (get-buffer "*Ellama Subagents*")
         (kill-buffer "*Ellama Subagents*")))))
 
+(ert-deftest test-ellama-tools-grep-rg-ignores-ambient-parent-gitignore ()
+  (ellama-test--ensure-local-ellama-tools)
+  (skip-unless (executable-find "rg"))
+  (let* ((parent (make-temp-file "ellama-rg-parent-" t))
+         (plain-child (expand-file-name "plain" parent))
+         (git-child (expand-file-name "repo" parent))
+         (ellama-tools-grep-backend 'rg))
+    (unwind-protect
+        (progn
+          ;; Parent git repo ignores everything (e.g. ~/.emacs.d/.gitignore -> "*").
+          (make-directory (expand-file-name ".git" parent) t)
+          (with-temp-file (expand-file-name ".gitignore" parent)
+            (insert "*\n"))
+          ;; Case 1: non-git subdirectory under git-ignored parent must still match.
+          (make-directory plain-child t)
+          (with-temp-file (expand-file-name "hit.txt" plain-child)
+            (insert "needle_match_here\n"))
+          (let ((res (ellama-tools-grep-tool plain-child "needle_match_here")))
+            (should (string-match-p "hit\\.txt" res)))
+          ;; Case 2: nested git repo still respects its own .gitignore.
+          (make-directory (expand-file-name ".git" git-child) t)
+          (with-temp-file (expand-file-name ".gitignore" git-child)
+            (insert "skip.txt\n"))
+          (with-temp-file (expand-file-name "hit.txt" git-child)
+            (insert "needle_match_here\n"))
+          (with-temp-file (expand-file-name "skip.txt" git-child)
+            (insert "needle_match_here\n"))
+          (let ((res (ellama-tools-grep-tool git-child "needle_match_here")))
+            (should (string-match-p "hit\\.txt" res))
+            (should-not (string-match-p "skip\\.txt" res))))
+      (delete-directory parent t))))
+
+(ert-deftest test-ellama-tools-shell-process-session-isolation-and-parent-access ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (parent-sess (make-ellama-session :id "parent" :extra (list :uid "parent-uid")))
+         (sub-sess (make-ellama-session
+                    :id "sub"
+                    :extra (list :uid "sub-uid"
+                                 :subagent t
+                                 :parent-session "parent-uid")))
+         (other-sess (make-ellama-session :id "other" :extra (list :uid "other-uid")))
+         (sub-buf (generate-new-buffer " *test-sub-proc*"))
+         (parent-buf (generate-new-buffer " *test-parent-proc*"))
+         (sub-proc (start-file-process "sub-cat" sub-buf "/bin/cat"))
+         (parent-proc (start-file-process "parent-cat" parent-buf "/bin/cat"))
+         (call-proc
+          (lambda (sess &rest args)
+            (let ((box (list nil)))
+              (cl-letf (((symbol-function 'ellama-tools--active-session) (lambda () sess)))
+                (apply #'ellama-tools-shell-process-tool
+                       (lambda (res) (setcar box res))
+                       args))
+              (car box)))))
+    (unwind-protect
+        (progn
+          (ellama-tools--register-background-process sub-proc sub-buf "cat" default-directory sub-sess)
+          (ellama-tools--register-background-process parent-proc parent-buf "cat" default-directory parent-sess)
+          ;; Unrelated session cannot list, read, send, or stop p1.
+          (should (equal (funcall call-proc other-sess "list") "No managed background processes."))
+          (should (string-match-p "Unknown process id" (funcall call-proc other-sess "read" "p1")))
+          (should (string-match-p "Unknown process id" (funcall call-proc other-sess "send" "p1" nil nil nil nil nil "hi")))
+          (should (string-match-p "Unknown process id" (funcall call-proc other-sess "stop" "p1")))
+          ;; Subagent cannot access parent's process p2.
+          (should (string-match-p "Unknown process id" (funcall call-proc sub-sess "read" "p2")))
+          (should (string-match-p "Unknown process id" (funcall call-proc sub-sess "stop" "p2")))
+          ;; Parent can list, read, send, and stop its child subagent's process p1.
+          (let ((plist-out (funcall call-proc parent-sess "list")))
+            (should (string-match-p "p1" plist-out))
+            (should (string-match-p "p2" plist-out)))
+          (should (string-match-p "Sent .* to process p1"
+                                  (funcall call-proc parent-sess "send" "p1" nil nil nil nil nil "hello")))
+          (should (string-match-p "Sent SIGTERM to process p1"
+                                  (funcall call-proc parent-sess "stop" "p1" nil nil nil nil nil nil nil "SIGTERM"))))
+      (ellama-tools--cleanup-all-processes)
+      (dolist (p (list sub-proc parent-proc))
+        (when (process-live-p p) (delete-process p)))
+      (dolist (b (list sub-buf parent-buf))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest test-ellama-tools-shell-process-evicts-finished-beyond-limit ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools-process-max-finished 1)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (b1 (generate-new-buffer " *evict-1*"))
+         (b2 (generate-new-buffer " *evict-2*"))
+         (p1 (start-file-process "ev1" b1 "/bin/sh" "-c" "echo one"))
+         (p2 nil))
+    (unwind-protect
+        (progn
+          (let ((e1 (ellama-tools--register-background-process p1 b1 "echo one" default-directory nil)))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (< (float-time) deadline)
+                          (null (plist-get e1 :finished-at)))
+                (accept-process-output nil 0.02)))
+            (should (gethash "p1" ellama-tools--processes))
+            (should (buffer-live-p (plist-get e1 :buffer)))
+            ;; Start and finish a second process -> p1 should be evicted and its buffer killed.
+            (setq p2 (start-file-process "ev2" b2 "/bin/sh" "-c" "echo two"))
+            (let ((e2 (ellama-tools--register-background-process p2 b2 "echo two" default-directory nil)))
+              (let ((deadline (+ (float-time) 2.0)))
+                (while (and (< (float-time) deadline)
+                            (null (plist-get e2 :finished-at)))
+                  (accept-process-output nil 0.02)))
+              (should-not (gethash "p1" ellama-tools--processes))
+              (should-not (buffer-live-p (plist-get e1 :buffer)))
+              (should (gethash "p2" ellama-tools--processes))
+              (should (buffer-live-p (plist-get e2 :buffer))))))
+      (ellama-tools--cleanup-all-processes)
+      (dolist (b (list b1 b2))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest test-ellama-tools-shell-process-error-branches-and-utf8-bytes ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (call-proc
+          (lambda (&rest args)
+            (let ((box (list nil)))
+              (apply #'ellama-tools-shell-process-tool
+                     (lambda (res) (setcar box res))
+                     args)
+              (car box)))))
+    (unwind-protect
+        (progn
+          (should (string-match-p "Missing required `id'" (funcall call-proc "read")))
+          (should (string-match-p "Missing required `id'" (funcall call-proc "send")))
+          (should (string-match-p "Missing required `id'" (funcall call-proc "stop")))
+          (should (string-match-p "Unknown process id" (funcall call-proc "read" "p99")))
+          (should (string-match-p "Unknown process id" (funcall call-proc "send" "p99")))
+          (should (string-match-p "Unknown process id" (funcall call-proc "stop" "p99")))
+          (should (string-match-p "Unknown action" (funcall call-proc "bogus")))
+          (let* ((buf (generate-new-buffer " *utf8-cat*"))
+                 (proc (start-file-process "utf8-cat" buf "/bin/cat")))
+            (ellama-tools--register-background-process proc buf "cat" default-directory nil)
+            (should (string-match-p "Invalid signal"
+                                    (funcall call-proc "stop" "p1" nil nil nil nil nil nil nil "SIGBOGUS")))
+            ;; "привет" is 12 UTF-8 bytes + newline = 13 bytes (not 7 chars).
+            (let ((res (funcall call-proc "send" "p1" nil nil nil nil nil "привет" t)))
+              (should (string-match-p "Sent 13 bytes and EOF to process p1" res)))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (< (float-time) deadline) (process-live-p proc))
+                (accept-process-output nil 0.02)))
+            (should (string-match-p "is no longer running"
+                                    (funcall call-proc "send" "p1" nil nil nil nil nil "more")))
+            (should (string-match-p "has already stopped"
+                                    (funcall call-proc "stop" "p1")))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-shell-process-stop-escalation-and-timer-cleanup ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (buf (generate-new-buffer " *int-ignore*"))
+         (proc (start-file-process
+                "int-ignore" buf "/bin/sh" "-c" "trap '' INT; echo READY; sleep 30")))
+    (unwind-protect
+        (let ((entry (ellama-tools--register-background-process
+                      proc buf "trap '' INT; sleep 30" default-directory nil)))
+          ;; Wait for shell to install the INT trap.
+          (let ((deadline (+ (float-time) 2.0)))
+            (while (and (< (float-time) deadline)
+                        (not (string-match-p "READY" (ellama-tools--process-peek-output entry nil))))
+              (accept-process-output nil 0.02)))
+          ;; Send SIGINT; process ignores SIGINT and must be killed by SIGTERM escalation (~1s).
+          (ellama-tools--stop-process-entry entry 'SIGINT)
+          (should (plist-get entry :stop-timers))
+          (let ((deadline (+ (float-time) 3.5)))
+            (while (and (< (float-time) deadline) (process-live-p proc))
+              (accept-process-output nil 0.05)))
+          (should-not (process-live-p proc))
+          (should (null (plist-get entry :stop-timers))))
+      (ellama-tools--cleanup-all-processes)
+      (when (process-live-p proc) (delete-process proc))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest test-ellama-tools-shell-process-trim-buffer-updates-read-pos ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-process-max-output-bytes 4096)
+         (buf (generate-new-buffer " *trim-test*"))
+         (entry (list :id "p1" :buffer buf :read-pos 1))
+         (chunk1 (concat (make-string 2500 ?a) "\n"))
+         (chunk2 (concat (make-string 3000 ?b) "\nTAIL_MARKER\n")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (insert chunk1))
+          (should (equal (ellama-tools--process-raw-output entry t)
+                         (string-trim-right chunk1 "\n")))
+          ;; Append enough output to exceed the 4096-byte floor and trigger trimming.
+          (with-current-buffer buf
+            (goto-char (point-max))
+            (insert chunk2))
+          (ellama-tools--process-trim-buffer entry)
+          (with-current-buffer buf
+            (should (<= (buffer-size) 4096)))
+          ;; Incremental read must still return the newest tail accurately.
+          (let ((delta (ellama-tools--process-raw-output entry t)))
+            (should (string-match-p "TAIL_MARKER" delta))
+            (should-not (string-match-p "aaaa" delta))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest test-ellama-tools-shell-process-session-buffer-kill-stops-processes ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (sbuf (generate-new-buffer " *test-session-kill*"))
+         (sess (make-ellama-session :id "sess-kill" :extra (list :uid "sess-kill-uid")))
+         (pbuf (generate-new-buffer " *test-session-proc*"))
+         (proc (start-file-process "sess-sleep" pbuf "/bin/sleep" "30")))
+    (unwind-protect
+        (progn
+          (with-current-buffer sbuf
+            (setq-local ellama--current-session sess))
+          (cl-letf (((symbol-function 'ellama-get-session-buffer)
+                     (lambda (id) (when (equal id "sess-kill-uid") sbuf))))
+            (ellama-tools--register-background-process proc pbuf "sleep 30" default-directory sess))
+          (should (process-live-p proc))
+          (kill-buffer sbuf)
+          (let ((deadline (+ (float-time) 2.5)))
+            (while (and (< (float-time) deadline) (process-live-p proc))
+              (accept-process-output nil 0.02)))
+          (should-not (process-live-p proc)))
+      (ellama-tools--cleanup-all-processes)
+      (when (process-live-p proc) (delete-process proc))
+      (when (buffer-live-p sbuf) (kill-buffer sbuf))
+      (when (buffer-live-p pbuf) (kill-buffer pbuf)))))
+
+(ert-deftest test-ellama-tools-shell-process-unsandboxed-send-requires-approval ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt t)
+         (ellama-tools-allow-unsandboxed-commands t)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (pbuf (generate-new-buffer " *unsandboxed-cat*"))
+         (proc (start-file-process "unsandboxed-cat" pbuf "/bin/cat"))
+         (call-send
+          (lambda (input)
+            (let ((box (list nil)))
+              (ellama-tools-shell-process-tool
+               (lambda (res) (setcar box res))
+               "send" "p1" nil nil nil nil nil input)
+              (car box)))))
+    (unwind-protect
+        (progn
+          (ellama-tools--register-background-process proc pbuf "cat" default-directory nil t)
+          ;; Denied approval blocks sending input.
+          (cl-letf (((symbol-function 'ellama-tools--confirm-mandatory-detailed)
+                     (lambda (&rest _) 'rejected)))
+            (should (string-match-p "was denied" (funcall call-send "secret-cmd"))))
+          (accept-process-output proc 0.05)
+          (should (string-empty-p (with-current-buffer pbuf (buffer-string))))
+          ;; Timeout fails closed.
+          (cl-letf (((symbol-function 'ellama-tools--confirm-mandatory-detailed)
+                     (lambda (&rest _) 'timed-out)))
+            (should (string-match-p "Timed out.*fail-closed" (funcall call-send "secret-cmd"))))
+          ;; Approved sends input.
+          (cl-letf (((symbol-function 'ellama-tools--confirm-mandatory-detailed)
+                     (lambda (&rest _) 'approved)))
+            (should (string-match-p "Sent 6 bytes" (funcall call-send "hello")))))
+      (ellama-tools--cleanup-all-processes)
+      (when (process-live-p proc) (delete-process proc))
+      (when (buffer-live-p pbuf) (kill-buffer pbuf)))))
+
+(ert-deftest test-ellama-tools-shell-command-explicit-background-false-disables-promotion ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools-shell-command-timeout-action 'background)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (box (list nil)))
+    (unwind-protect
+        (progn
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar box res))
+           "sleep 10" 0.15 :json-false)
+          (let ((res (ellama-test--wait-for-result box 2.0)))
+            (should (stringp res))
+            (should (string-match-p "timed out" res))
+            (should (= (hash-table-count ellama-tools--processes) 0))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-shell-command-background-records-backup-evidence ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-bg-backup-" t))
+         (default-directory dir)
+         (ellama-tools-use-srt nil)
+         (ellama-tools-shell-command-default-timeout 0.1)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (ellama-tools--session-file-backups (make-hash-table :test 'eq))
+         (session (make-ellama-session :id "bg-bak" :extra (list :uid "bg-bak-uid")))
+         (box (list nil)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "data.txt" dir)
+            (insert "important\n"))
+          (cl-letf (((symbol-function 'ellama-tools--active-session) (lambda () session))
+                    ((symbol-function 'ellama-tools--command-argv)
+                     (lambda (shell switch cmd)
+                       (list shell switch (concat "sleep 0.25 && " cmd)))))
+            (ellama-tools-shell-command-tool
+             (lambda (res) (setcar box res))
+             "cp data.txt data.txt.bak" 0.1 t)
+            (let ((res (ellama-test--wait-for-result box 2.0)))
+              (should (string-match-p "still running in the background" res)))
+            ;; Wait for background process p1 sentinel to finish.
+            (let ((entry (gethash "p1" ellama-tools--processes))
+                  (deadline (+ (float-time) 2.5)))
+              (while (and (< (float-time) deadline)
+                          (null (plist-get entry :finished-at)))
+                (accept-process-output nil 0.02))
+              (should (eql (plist-get entry :exit-code) 0)))
+            ;; Backup evidence must be recorded after background exit 0.
+            (let ((ev (ellama-tools--file-overwrite-evidence
+                       (expand-file-name "data.txt" dir))))
+              (should (eq (plist-get ev :source) 'backup)))))
+      (ellama-tools--cleanup-all-processes)
+      (delete-directory dir t))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

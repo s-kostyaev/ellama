@@ -579,6 +579,9 @@ generated text string.
 - ~ellama-tools-process-max-output-bytes~: Maximum output bytes retained in each
   managed background process buffer before trimming the oldest output (default
   524288).
+- ~ellama-tools-process-max-finished~: Maximum number of exited managed
+  background processes kept in memory before older entries are evicted and their
+  raw output buffers are killed (default 20).
 - ~ellama-tools-process-list-display-function~: Function used by
   ~ellama-tools-list-processes~ to display the ~*Ellama Processes*~ buffer.
   Defaults to ~pop-to-buffer~ (other window, selected); can also be set to
@@ -1006,6 +1009,38 @@ M-x ellama-context-stop-audio-recording
 While recording is active, the mode line shows ~ellama:recording~.  Stopping the
 recording adds the file to context, using ~ellama-audio-context-default-scope~
 to decide whether it is ephemeral or persistent.
+
+** Background Shell Processes and Search Tools
+
+Long-running ~shell_command~ invocations can be promoted to managed background
+processes either per call (~background: true~) or globally via
+~ellama-tools-shell-command-timeout-action~ set to ~background~ (passing
+~background: false~ disables promotion for that call).  Promoted processes
+return a process ID (such as ~p1~) for the ~shell_process~ tool, which supports
+four actions:
+
+- ~list~: List managed processes belonging to the current session (and its
+  subagents).
+- ~read~: Read incremental (~since_last: true~) or tailed (~tail_lines~) output,
+  optionally waiting for ~wait_pattern~ or ~wait_exit~ up to ~wait_seconds~.
+- ~send~: Write stdin (~input~, appending a newline by default unless ~newline:
+  false~) and/or close stdin (~eof: true~).  Sending stdin to an unsandboxed
+  host process requires the same fail-closed mandatory approval as launching
+  one.
+- ~stop~: Send ~SIGINT~, ~SIGTERM~, or ~SIGKILL~ to the process and its process
+  group, escalating automatically if the process stays alive.
+
+Access to ~shell_process~ actions is scoped to the owning session, while a
+parent session may also inspect or clean up background processes started by its
+subagents.  Finished processes beyond ~ellama-tools-process-max-finished~ are
+evicted FIFO and their raw output buffers are killed.
+
+The ~grep~ and ~grep_in_file~ tools search literal text by default (~regex:
+false~) so characters such as ~.~, ~[~, ~(~, or ~$~ match literally unless
+~regex: true~ is requested.  With ~ellama-tools-grep-backend~ set to ~auto~ (the
+default), Ellama uses ripgrep (~rg~) when available—respecting ~.gitignore~
+files inside the target directory while ignoring ambient parent ~.gitignore~
+files (~--no-ignore-parent~)—and falls back to ~grep~ otherwise.
 
 ** Task Tool Subagents
 
