@@ -2878,6 +2878,16 @@ Return plist with keys `:action' and optional `:message'."
                                return value)))
         (when (ellama-tools--subagent-role-readonly-p role-arg)
           (setq tool-metadata (plist-put tool-metadata :readonly-subagent t)))))
+    (when (and (equal tool-name "shell_process")
+               (stringp (car values))
+               (member (downcase (string-trim (car values)))
+                       '("list" "read" "stop")))
+      (setq tool-metadata (plist-put tool-metadata :recoverable-input t)))
+    (when (and (plist-get tool-metadata :shell-command)
+               ellama-tools-use-srt
+               ellama-tools-allow-unsandboxed-commands
+               (ellama-tools--json-truthy-p (nth 3 values)))
+      (setq tool-metadata (plist-put tool-metadata :recoverable-input t)))
     (catch 'done
       (while values
         (let* ((value (car values))
@@ -6107,7 +6117,7 @@ VISITED tracks canonical directory paths to avoid symlink cycles."
                             (string-prefix-p "." f))))
                  (directory-files dir))
                 #'string-lessp))
-         (single-entry-p (= (length entries) 1))
+         visible
          chunks
          timed-out)
     (puthash canon t visited)
@@ -6125,26 +6135,42 @@ VISITED tracks canonical directory paths to avoid symlink cycles."
                             (not ignored-dir)
                             (ellama-tools--tool-check-file-access full 'list))))
           (unless (or ignored-dir denied)
-            (let* ((name (file-name-nondirectory f))
-                   (type (if is-dir "|-" "`-"))
-                   (line (concat indent
-                                 (unless single-entry-p type)
-                                 name "\n")))
-              (push line chunks)
-              (when (and is-dir
-                         (or (not (and (integerp max-depth) (> max-depth 0)))
-                             (< (1+ cur-depth) max-depth)))
-                (let ((child-canon (file-truename (file-name-as-directory full))))
-                  (unless (gethash child-canon visited)
-                    (let ((child (ellama-tools--directory-tree
-                                  full
-                                  (1+ cur-depth)
-                                  deadline
-                                  visited)))
-                      (push (car child) chunks)
-                      (when (cdr child)
-                        (setq timed-out t)
-                        (throw 'done nil)))))))))))
+            (push (list f full is-dir) visible))))
+      (setq visible (nreverse visible))
+      (let ((single-entry-p (= (length visible) 1))
+            (rest visible))
+        (while rest
+          (when (>= (float-time) deadline)
+            (setq timed-out t)
+            (throw 'done nil))
+          (let* ((item (car rest))
+                 (f (nth 0 item))
+                 (full (nth 1 item))
+                 (is-dir (nth 2 item))
+                 (last-p (null (cdr rest)))
+                 (name (file-name-nondirectory f))
+                 (prefix (cond
+                          (single-entry-p "")
+                          (last-p "└─ ")
+                          (t "├─ ")))
+                 (display-name (if is-dir (concat name "/") name))
+                 (line (concat indent prefix display-name "\n")))
+            (push line chunks)
+            (when (and is-dir
+                       (or (not (and (integerp max-depth) (> max-depth 0)))
+                           (< (1+ cur-depth) max-depth)))
+              (let ((child-canon (file-truename (file-name-as-directory full))))
+                (unless (gethash child-canon visited)
+                  (let ((child (ellama-tools--directory-tree
+                                full
+                                (1+ cur-depth)
+                                deadline
+                                visited)))
+                    (push (car child) chunks)
+                    (when (cdr child)
+                      (setq timed-out t)
+                      (throw 'done nil)))))))
+          (setq rest (cdr rest)))))
     (cons (apply #'concat (nreverse chunks)) timed-out)))
 
 (defun ellama-tools-directory-tree-tool
@@ -6584,8 +6610,9 @@ ambiguous edits that match more than once."
 (defun ellama-tools--process-raw-output (entry &optional since-last tail-lines)
   "Read output from managed process ENTRY.
 When SINCE-LAST is non-nil, return only output added since the previous
-read and advance the read cursor.  Otherwise return all buffered output,
-or only the last TAIL-LINES lines when TAIL-LINES is a positive integer."
+read and advance the read cursor.  Otherwise return all buffered output.
+When TAIL-LINES is a positive integer, return only the last TAIL-LINES
+lines of the selected output."
   (let ((buf (plist-get entry :buffer)))
     (if (not (buffer-live-p buf))
         ""
@@ -6602,8 +6629,7 @@ or only the last TAIL-LINES lines when TAIL-LINES is a positive integer."
             (plist-put entry :read-pos end))
           (let* ((norm (ellama-tools--normalize-process-output raw))
                  (trimmed (string-trim-right norm "\n")))
-            (if (and (not since-last)
-                     (integerp tail-lines)
+            (if (and (integerp tail-lines)
                      (> tail-lines 0)
                      (not (string-empty-p trimmed)))
                 (let* ((lines (split-string trimmed "\n"))
@@ -6632,9 +6658,10 @@ When SINCE-LAST is non-nil, inspect only unread output."
           (ellama-tools--normalize-process-output raw))))))
 
 (defun ellama-tools--process-format-read-result
-    (entry output &optional matched timed-out)
+    (entry output &optional matched timed-out hint)
   "Format a `shell_process' read response for ENTRY and OUTPUT.
-MATCHED and TIMED-OUT describe optional wait results."
+MATCHED and TIMED-OUT describe optional wait results.
+Optional HINT appends an actionable guidance line."
   (let* ((id (plist-get entry :id))
          (live (ellama-tools--process-entry-live-p entry))
          (status (if live "running" (symbol-name (or (plist-get entry :status) 'exited))))
@@ -6658,10 +6685,13 @@ MATCHED and TIMED-OUT describe optional wait results."
            (cond
             (matched " [wait condition matched]")
             (timed-out " [wait timed out]")
-            (t "")))))
-    (if (string-empty-p safe-output)
-        (concat header "\n(no new output)")
-      (concat header "\n" safe-output))))
+            (t ""))))
+         (body (if (string-empty-p safe-output)
+                   (concat header "\n(no new output)")
+                 (concat header "\n" safe-output))))
+    (if (and (stringp hint) (not (string-empty-p hint)))
+        (concat body "\n" hint)
+      body)))
 
 (defun ellama-tools--process-check-waiters (entry)
   "Check and wake any pending waiters on managed process ENTRY."
@@ -7099,14 +7129,14 @@ this command outside `srt', displaying optional REASON."
 
 (defun ellama-tools-shell-process-tool
     (callback action &optional id since-last tail-lines wait-seconds
-              wait-pattern wait-exit input eof signal)
+              wait-pattern wait-exit input eof signal newline)
   "Manage background shell processes created by `shell_command'.
 CALLBACK is called once with the result string.
 ACTION is one of \"list\", \"read\", \"send\", or \"stop\".
 ID identifies the target process (for example \"p1\").
 SINCE-LAST, TAIL-LINES, WAIT-SECONDS, WAIT-PATTERN, and WAIT-EXIT control
-output reading and waiting.  INPUT and EOF send stdin data.  SIGNAL
-selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
+output reading and waiting.  INPUT, EOF, and NEWLINE send stdin data.
+SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
   (let* ((act (downcase (string-trim (or action ""))))
          (session-key (ellama-tools--process-session-key))
          (immediate
@@ -7149,11 +7179,11 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                (let ((entry (gethash id ellama-tools--processes)))
                  (if (not entry)
                      (format "Unknown process id %S.  Use action \"list\" to inspect managed processes." id)
-                   (let* ((incremental (if (null since-last)
-                                           t
-                                         (ellama-tools--json-truthy-p since-last)))
-                          (tail (when (and (numberp tail-lines) (> tail-lines 0))
+                   (let* ((tail (when (and (numberp tail-lines) (> tail-lines 0))
                                   (truncate tail-lines)))
+                          (incremental (if (null since-last)
+                                           (not tail)
+                                         (ellama-tools--json-truthy-p since-last)))
                           (wait-s (if (and (numberp wait-seconds) (> wait-seconds 0))
                                       (min 120.0 (float wait-seconds))
                                     0.0))
@@ -7189,11 +7219,18 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                                        (plist-put waiter :done t)
                                        (plist-put entry :waiters
                                                   (delq waiter (plist-get entry :waiters)))
-                                       (let ((out (ellama-tools--process-raw-output
-                                                   entry incremental tail)))
+                                       (let* ((out (ellama-tools--process-raw-output
+                                                    entry incremental tail))
+                                              (hint
+                                               (when (and incremental pat
+                                                          (string-match-p
+                                                           pat
+                                                           (ellama-tools--process-peek-output
+                                                            entry nil)))
+                                                 "Note: wait_pattern already matches earlier output; pass since_last=false to inspect the full buffer.")))
                                          (funcall callback
                                                   (ellama-tools--process-format-read-result
-                                                   entry out nil t))))))))
+                                                   entry out nil t hint))))))))
                          (plist-put waiter :timer tm)
                          (plist-put entry :waiters
                                     (append (plist-get entry :waiters) (list waiter)))
@@ -7208,20 +7245,28 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                   ((not (ellama-tools--process-entry-live-p entry))
                    (format "Process %s is no longer running." id))
                   (t
-                   (let ((proc (plist-get entry :process))
-                         (send-eof (ellama-tools--json-truthy-p eof)))
+                   (let* ((proc (plist-get entry :process))
+                          (send-eof (ellama-tools--json-truthy-p eof))
+                          (append-nl (if (null newline)
+                                         t
+                                       (ellama-tools--json-truthy-p newline)))
+                          (payload
+                           (when (and (stringp input) (> (length input) 0))
+                             (if (and append-nl (not (string-suffix-p "\n" input)))
+                                 (concat input "\n")
+                               input))))
                      (condition-case err
                          (progn
-                           (when (and (stringp input) (> (length input) 0))
-                             (process-send-string proc input))
+                           (when payload
+                             (process-send-string proc payload))
                            (when send-eof
                              (process-send-eof proc))
                            (format "Sent %s to process %s."
                                    (cond
-                                    ((and (stringp input) (> (length input) 0) send-eof)
-                                     (format "%d bytes and EOF" (length input)))
-                                    ((and (stringp input) (> (length input) 0))
-                                     (format "%d bytes" (length input)))
+                                    ((and payload send-eof)
+                                     (format "%d bytes and EOF" (length payload)))
+                                    (payload
+                                     (format "%d bytes" (length payload)))
                                     (send-eof "EOF")
                                     (t "nothing"))
                                    id))
@@ -7280,7 +7325,7 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
      :optional
      t
      :description
-     "For \"read\": return only unread output since the previous read (default true).")
+     "For \"read\": return only unread output since the previous read (defaults to true, or false when tail_lines is specified without since_last).")
     (:name
      "tail_lines"
      :type
@@ -7288,7 +7333,7 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
      :optional
      t
      :description
-     "For \"read\" when since_last is false: return only the last N lines.")
+     "For \"read\": return only the last N lines (reads from full buffer unless since_last is explicitly true).")
     (:name
      "wait_seconds"
      :type
@@ -7320,7 +7365,7 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
      :optional
      t
      :description
-     "For \"send\": text to write to the process stdin (include \"\\n\" for Enter).")
+     "For \"send\": text to write to the process stdin. A trailing newline is appended automatically unless newline is false.")
     (:name
      "eof"
      :type
@@ -7336,7 +7381,15 @@ selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
      :optional
      t
      :description
-     "For \"stop\": signal to send (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."))
+     "For \"stop\": signal to send (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\").")
+    (:name
+     "newline"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "For \"send\": append a trailing newline if input does not already end with one (default true). Set to false to send raw bytes."))
    :description
    "Inspect, wait for output from, send stdin to, or stop managed background shell processes."))
 

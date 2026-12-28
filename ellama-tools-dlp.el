@@ -1336,7 +1336,8 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
     ("agent_update_plan" . recoverable)
     ("agent_report_result" . recoverable)
     ("report_result" . recoverable)
-    ("shell_command" . mutating))
+    ("shell_command" . mutating)
+    ("shell_process" . mutating))
   "Default risk profile for built-in tools.")
 
 (defconst ellama-tools-dlp--default-policy-overrides

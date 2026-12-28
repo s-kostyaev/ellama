@@ -8668,6 +8668,108 @@ END_ELLAMA_AGENT_STATE"))
       (should (equal (ellama-tools-ask-user-tool "Pick?" '["a" "b"])
                      "User cancelled the question.")))))
 
+(ert-deftest test-ellama-tools-directory-tree-org-safe-format ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-tree-org-" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name ".github" dir))
+          (make-directory (expand-file-name "deps" dir))
+          (with-temp-file (expand-file-name "README.org" dir) (insert "hi"))
+          (let ((tree (ellama-tools-directory-tree-tool dir nil 1 t)))
+            (should (string-match-p "├─ \\.github/" tree))
+            (should (string-match-p "├─ README\\.org" tree))
+            (should (string-match-p "└─ deps/" tree))
+            (should-not (string-match-p "^[[:space:]]*|-" tree))
+            (should-not (string-match-p "`-" tree))
+            (should (equal (string-trim-right
+                            (ellama--translate-markdown-to-org-builtin tree) "\n")
+                           (string-trim-right tree "\n")))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
+
+(ert-deftest test-ellama-tools-shell-process-send-newline-tail-and-wait-hint ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0))
+    (unwind-protect
+        (let ((start-box (list nil))
+              (cmd "python3 -u -c 'import sys; print(\"READY\"); print(\"LINE2\"); sys.stdout.flush(); line = sys.stdin.readline().strip(); print(\"ECHO:\" + line); sys.stdout.flush()'"))
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           cmd 0.25 t)
+          (should (string-match-p "READY" (ellama-test--wait-for-result start-box 3.0)))
+          ;; tail_lines without since_last reads last N lines of full buffer.
+          (let ((tail-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar tail-box res))
+             "read" "p1" nil 1)
+            (let ((tail-res (ellama-test--wait-for-result tail-box 2.0)))
+              (should (string-match-p "LINE2" tail-res))
+              (should-not (string-match-p "READY" tail-res))))
+          ;; wait_pattern on already-read output emits a hint on timeout.
+          (let ((hint-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar hint-box res))
+             "read" "p1" t nil 0.15 "READY")
+            (let ((hint-res (ellama-test--wait-for-result hint-box 2.0)))
+              (should (string-match-p "wait timed out" hint-res))
+              (should (string-match-p "already matches earlier output" hint-res))))
+          ;; send without trailing newline appends \n by default so readline wakes up.
+          (let ((send-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar send-box res))
+             "send" "p1" nil nil nil nil nil "ping")
+            (should (string-match-p "Sent 5 bytes to process p1"
+                                    (ellama-test--wait-for-result send-box 2.0))))
+          (let ((echo-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar echo-box res))
+             "read" "p1" t nil 3.0 "ECHO:ping")
+            (should (string-match-p "ECHO:ping"
+                                    (ellama-test--wait-for-result echo-box 4.0)))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-dlp-skips-decision-for-safe-process-and-mandatory-unsandboxed ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-irreversible-enabled t)
+         (ellama-tools-use-srt t)
+         (ellama-tools-allow-unsandboxed-commands t)
+         (decision-calls 0)
+         (sp-tool (cl-find "shell_process" ellama-tools-available
+                           :key #'llm-tool-name :test #'equal))
+         (sc-tool (cl-find "shell_command" ellama-tools-available
+                           :key #'llm-tool-name :test #'equal))
+         (sp-plist (list :name "shell_process"
+                         :function #'ellama-tools-shell-process-tool
+                         :async t
+                         :args (llm-tool-args sp-tool)))
+         (sc-plist (list :name "shell_command"
+                         :function #'ellama-tools-shell-command-tool
+                         :async t
+                         :args (llm-tool-args sc-tool))))
+    (cl-letf (((symbol-function 'ellama-tools-dlp--irreversible-decision-check)
+               (lambda (context _details)
+                 (when (ellama-tools-dlp--irreversible-scan-p context)
+                   (setq decision-calls (1+ decision-calls)))
+                 nil)))
+      ;; shell_process list/read/stop skip irreversible decision model.
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "list"))
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "read" "p1"))
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "stop" "p1" nil nil nil nil nil nil nil "SIGKILL"))
+      (should (= decision-calls 0))
+      ;; shell_process send still runs irreversible check.
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "send" "p1" nil nil nil nil nil "ping"))
+      (should (= decision-calls 1))
+      ;; shell_command with mandatory no_sandbox=t defers decision to user confirmation.
+      (ellama-tools--dlp-input-decision sc-plist (list #'ignore "ixtty open --unsandboxed -- python3 -q" 15 nil t "test"))
+      (should (= decision-calls 1))
+      ;; Normal sandboxed shell_command still runs irreversible check.
+      (ellama-tools--dlp-input-decision sc-plist (list #'ignore "echo hi" 5 nil nil nil))
+      (should (= decision-calls 2)))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here
