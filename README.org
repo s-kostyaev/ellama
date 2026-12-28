@@ -310,10 +310,18 @@ Optional provider-specific settings:
   needed.
 - ~ellama-tools-disable-all~: Disable all enabled tools simultaneously. Use this
   command to reset the system to a minimal state, ensuring no tools are active.
-- ~ellama-tools-list-processes~: Display a buffer listing managed background
-  shell processes started by ~shell_command~.
+- ~ellama-tools-list-processes~: Display a buffer listing active foreground and
+  managed background shell processes started by ~shell_command~; press ~RET~ on
+  a process line to inspect its output in a read-only buffer.
 - ~ellama-tools-stop-all-processes~: Stop all running managed background shell
   processes across Ellama sessions.
+- ~ellama-tools-list-subagents~: Display a buffer listing active and completed
+  subagents started via ~task~, ~task_from_template~, or ~follow_up_task~; press
+  ~RET~ on a subagent line to inspect its output in a read-only buffer, or ~^~
+  to jump to its parent session.
+- ~ellama-tools-switch-to-parent-session~: Switch from a subagent buffer,
+  ~*Ellama Subagent Output*~ buffer, or ~*Ellama Subagents*~ line back to the
+  parent Ellama session buffer.
 - ~ellama-tools-dlp-show-incident-stats~: Show a summary buffer with recent DLP
   incident statistics.
 - ~ellama-tools-dlp-clear-session-bypasses~: Clear session-scoped DLP bypasses.

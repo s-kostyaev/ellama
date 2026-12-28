@@ -770,6 +770,7 @@ FORMAT is used for non-default VALUE."
     ("r" "Rename Session" ellama-session-rename)
     ("d" "Delete Session" ellama-session-delete)
     ("a" "Activate Session" ellama-session-switch)
+    ("p" "Parent Session" ellama-tools-switch-to-parent-session)
     ("k" "Kill Session" ellama-session-kill)
     ("c" "Compact Current Session" ellama-session-compact-current)
     ("C" "Compact Session" ellama-session-compact)]
@@ -1036,6 +1037,11 @@ ARGS used for transient arguments."
      :transient t)
     ("D" "Disable all tools" ellama-tools-disable-all
      :transient t)]
+   ["Processes & Subagents"
+    ("p" "List processes" ellama-tools-list-processes)
+    ("P" "Stop all processes" ellama-tools-stop-all-processes)
+    ("s" "List subagents" ellama-tools-list-subagents)
+    ("u" "Parent session" ellama-tools-switch-to-parent-session)]
    ["Quit"
     ("k" "Kill" ellama-kill-current-buffer)
     ("q" "Quit" transient-quit-one)]])

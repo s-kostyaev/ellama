@@ -8817,6 +8817,91 @@ END_ELLAMA_AGENT_STATE"))
       (when (get-buffer "*Ellama Processes*")
         (kill-buffer "*Ellama Processes*")))))
 
+(ert-deftest test-ellama-tools-list-subagents-and-view-output ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools--subagents (make-hash-table :test 'equal))
+         (ellama-tools--next-subagent-id 0)
+         (worker-buf (generate-new-buffer " *test-subagent-buf*"))
+         (session (make-ellama-session
+                   :id "sub-display"
+                   :extra (list :uid "sub-uid-1"
+                                :subagent t
+                                :role "explorer"
+                                :task-completed nil
+                                :step-count 2
+                                :max-steps 15))))
+    (unwind-protect
+        (progn
+          (with-current-buffer worker-buf
+            (insert "Subagent trace line 1\nSubagent trace line 2\n"))
+          (ellama-tools--register-subagent
+           session worker-buf "explorer" "parent-1" "Inspect auth token flow")
+          (cl-letf (((symbol-function 'display-buffer) #'ignore))
+            (ellama-tools-list-subagents))
+          (with-current-buffer "*Ellama Subagents*"
+            (should (string-match-p "s1    running   explorer    2/15     Inspect auth token flow"
+                                    (buffer-string)))
+            (goto-char (point-min))
+            (search-forward "s1")
+            (should (eq (key-binding (kbd "RET"))
+                        #'ellama-tools--subagents-view-output))
+            (cl-letf (((symbol-function 'display-buffer) #'ignore))
+              (ellama-tools--subagents-view-output)))
+          (with-current-buffer "*Ellama Subagent Output: s1*"
+            (should buffer-read-only)
+            (should (string-match-p "Session ID: sub-uid-1" (buffer-string)))
+            (should (string-match-p "Status:     running" (buffer-string)))
+            (should (string-match-p "Subagent trace line 2" (buffer-string))))
+          ;; After completion and buffer kill, falls back to last reported result.
+          (let ((cb (ellama-tools--make-subagent-result-callback #'ignore session)))
+            (funcall cb "Final summary OK"))
+          (setf (ellama-session-extra session)
+                (plist-put (copy-sequence (ellama-session-extra session))
+                           :task-completed t))
+          (kill-buffer worker-buf)
+          (with-current-buffer "*Ellama Subagent Output: s1*"
+            (revert-buffer t t)
+            (should (string-match-p "Status:     done" (buffer-string)))
+            (should (string-match-p "Final summary OK" (buffer-string))))
+          ;; Switching to parent session works from subagent buffer, output buffer, and list buffer.
+          (let ((parent-buf (generate-new-buffer " *test-parent-session*"))
+                (sub-buf (generate-new-buffer " *test-live-sub*"))
+                (popped nil))
+            (unwind-protect
+                (progn
+                  (with-current-buffer sub-buf
+                    (setq-local ellama--current-session
+                                (make-ellama-session
+                                 :id "sub-live"
+                                 :extra (list :uid "sub-live-uid"
+                                              :subagent t
+                                              :parent-session "parent-1"))))
+                  (cl-letf (((symbol-function 'ellama-get-session-buffer)
+                             (lambda (id)
+                               (when (equal id "parent-1") parent-buf)))
+                            ((symbol-function 'pop-to-buffer)
+                             (lambda (buf &rest _) (setq popped buf))))
+                    (with-current-buffer sub-buf
+                      (ellama-tools-switch-to-parent-session)
+                      (should (eq popped parent-buf)))
+                    (setq popped nil)
+                    (with-current-buffer "*Ellama Subagent Output: s1*"
+                      (ellama-tools-switch-to-parent-session)
+                      (should (eq popped parent-buf)))
+                    (setq popped nil)
+                    (with-current-buffer "*Ellama Subagents*"
+                      (goto-char (point-min))
+                      (search-forward "s1")
+                      (ellama-tools-switch-to-parent-session)
+                      (should (eq popped parent-buf)))))
+              (when (buffer-live-p parent-buf) (kill-buffer parent-buf))
+              (when (buffer-live-p sub-buf) (kill-buffer sub-buf)))))
+      (when (buffer-live-p worker-buf) (kill-buffer worker-buf))
+      (when (get-buffer "*Ellama Subagent Output: s1*")
+        (kill-buffer "*Ellama Subagent Output: s1*"))
+      (when (get-buffer "*Ellama Subagents*")
+        (kill-buffer "*Ellama Subagents*")))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

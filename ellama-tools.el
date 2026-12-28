@@ -9094,9 +9094,246 @@ Prefer the runtime session uid, falling back to the display session id."
       (substring result (match-end 0))
     result))
 
+(defvar ellama-tools--subagents (make-hash-table :test 'equal)
+  "Hash table mapping subagent registry IDs to state plists.")
+
+(defvar ellama-tools--next-subagent-id 0
+  "Monotonic counter for subagent registry IDs.")
+
+(defun ellama-tools--find-subagent-entry (session)
+  "Find registry entry plist for subagent SESSION, or nil."
+  (let ((sid (ellama-tools--subagent-session-id session))
+        found)
+    (maphash
+     (lambda (_id entry)
+       (when (and (not found)
+                  (or (eq (plist-get entry :session) session)
+                      (and sid (equal (plist-get entry :session-id) sid))))
+         (setq found entry)))
+     ellama-tools--subagents)
+    found))
+
+(defun ellama-tools--register-subagent (session buffer role parent-id description)
+  "Register or update subagent SESSION with BUFFER, ROLE, PARENT-ID, DESCRIPTION."
+  (let ((existing (ellama-tools--find-subagent-entry session))
+        (sid (ellama-tools--subagent-session-id session)))
+    (if existing
+        (progn
+          (plist-put existing :session session)
+          (plist-put existing :session-id (or sid (plist-get existing :session-id)))
+          (plist-put existing :buffer buffer)
+          (when role (plist-put existing :role role))
+          (when description (plist-put existing :description description))
+          existing)
+      (setq ellama-tools--next-subagent-id (1+ ellama-tools--next-subagent-id))
+      (let* ((id (format "s%d" ellama-tools--next-subagent-id))
+             (entry (list :id id
+                          :session session
+                          :session-id sid
+                          :buffer buffer
+                          :role (or role "general")
+                          :parent-session parent-id
+                          :description (or description "")
+                          :started-at (float-time)
+                          :last-result nil)))
+        (puthash id entry ellama-tools--subagents)
+        entry))))
+
+(defun ellama-tools--subagent-entry-status (entry)
+  "Return status string for subagent registry ENTRY."
+  (let* ((session (plist-get entry :session))
+         (extra (and (ellama-session-p session)
+                     (ellama-session-extra session)))
+         (buf (or (and (ellama-session-p session)
+                       (ellama-tools--subagent-buffer session (plist-get entry :buffer)))
+                  (plist-get entry :buffer))))
+    (cond
+     ((not (ellama-session-p session)) "unknown")
+     ((plist-get extra :pending-follow-up) "queued")
+     ((plist-get extra :task-completed) "done")
+     ((buffer-live-p buf) "running")
+     (t "stopped"))))
+
+(defun ellama-tools--subagent-entry-steps (entry)
+  "Return formatted `STEP/MAX' string for subagent registry ENTRY."
+  (let* ((session (plist-get entry :session))
+         (extra (and (ellama-session-p session)
+                     (ellama-session-extra session)))
+         (steps (or (plist-get extra :step-count) 0))
+         (max (or (plist-get extra :max-steps)
+                  ellama-tools-subagent-default-max-steps)))
+    (format "%d/%d" steps max)))
+
+(defvar-local ellama-tools--subagent-output-entry nil
+  "Subagent registry entry plist displayed in a subagent output buffer.")
+
+(defun ellama-tools--parent-session-id-for-current-buffer ()
+  "Return parent session ID for the current subagent or inspector buffer."
+  (or (when-let* ((entry (or ellama-tools--subagent-output-entry
+                             (get-text-property (line-beginning-position)
+                                                'ellama-tools-subagent-entry))))
+        (plist-get entry :parent-session))
+      (when-let* ((sess (and (boundp 'ellama--current-session)
+                             (ellama-session-p ellama--current-session)
+                             ellama--current-session))
+                  (extra (ellama-session-extra sess)))
+        (plist-get extra :parent-session))
+      (when-let* ((sess (and (boundp 'ellama--current-session)
+                             (ellama-session-p ellama--current-session)
+                             ellama--current-session))
+                  (entry (ellama-tools--find-subagent-entry sess)))
+        (plist-get entry :parent-session))))
+
+(defun ellama-tools--resolve-parent-session-buffer (parent-id)
+  "Return live Emacs buffer for PARENT-ID session, or nil."
+  (when (and (stringp parent-id) (not (string-empty-p parent-id)))
+    (or (when-let* ((buf (ellama-get-session-buffer parent-id)))
+          (and (buffer-live-p buf) buf))
+        (when-let* ((sess (or (and (fboundp 'ellama--active-session-by-uid)
+                                   (ellama--active-session-by-uid parent-id))
+                              (and (fboundp 'ellama--active-session-by-id)
+                                   (ellama--active-session-by-id parent-id))))
+                    (uid (ellama-tools--subagent-session-id sess))
+                    (buf (ellama-get-session-buffer uid)))
+          (and (buffer-live-p buf) buf)))))
+
+;;;###autoload
+(defun ellama-tools-switch-to-parent-session ()
+  "Switch from a subagent or subagent-output buffer to its parent session."
+  (interactive)
+  (let ((parent-id (ellama-tools--parent-session-id-for-current-buffer)))
+    (unless parent-id
+      (user-error "Current buffer has no parent Ellama session"))
+    (let ((parent-buf (ellama-tools--resolve-parent-session-buffer parent-id)))
+      (unless (buffer-live-p parent-buf)
+        (user-error "Parent Ellama session buffer (%s) is no longer live"
+                    parent-id))
+      (pop-to-buffer parent-buf))))
+
+(defun ellama-tools--render-subagent-output-buffer (entry out-buf)
+  "Render read-only output of subagent ENTRY into OUT-BUF."
+  (let* ((id (or (plist-get entry :id) "s?"))
+         (session (plist-get entry :session))
+         (sid (or (and (ellama-session-p session)
+                       (ellama-tools--subagent-session-id session))
+                  (plist-get entry :session-id)
+                  "(unknown)"))
+         (status (ellama-tools--subagent-entry-status entry))
+         (role (or (plist-get entry :role) "general"))
+         (steps (ellama-tools--subagent-entry-steps entry))
+         (parent (plist-get entry :parent-session))
+         (buf (or (and (ellama-session-p session)
+                       (ellama-tools--subagent-buffer session (plist-get entry :buffer)))
+                  (plist-get entry :buffer)))
+         (desc (replace-regexp-in-string
+                "[\n\r\t]+" " " (or (plist-get entry :description) "")))
+         (last-result (plist-get entry :last-result))
+         (body
+          (cond
+           ((buffer-live-p buf)
+            (with-current-buffer buf
+              (buffer-substring-no-properties (point-min) (point-max))))
+           ((and (stringp last-result) (not (string-empty-p last-result)))
+            (concat "(subagent buffer is no longer live; showing last reported result)\n\n"
+                    last-result))
+           (t "(subagent buffer is no longer available)"))))
+    (with-current-buffer out-buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (format "ID:         %s\n" id))
+        (insert (format "Session ID: %s\n" sid))
+        (insert (format "Status:     %s\n" status))
+        (insert (format "Role:       %s\n" role))
+        (insert (format "Steps:      %s\n" steps))
+        (when parent
+          (insert (format "Parent:     %s\n" parent)))
+        (insert (format "Buffer:     %s\n"
+                        (if (buffer-live-p buf) (buffer-name buf) "(killed)")))
+        (insert (format "Task:       %s\n" (string-truncate-left desc 120)))
+        (insert (make-string 72 ?-) "\n")
+        (insert (if (string-empty-p body) "(no output yet)\n" body))
+        (unless (bolp) (insert "\n"))
+        (goto-char (point-max)))
+      (special-mode)
+      (setq-local ellama-tools--subagent-output-entry entry)
+      (local-set-key (kbd "^") #'ellama-tools-switch-to-parent-session)
+      (setq-local revert-buffer-function
+                  (lambda (_ignore-auto _noconfirm)
+                    (ellama-tools--render-subagent-output-buffer
+                     entry (current-buffer)))))))
+
+(defun ellama-tools--subagents-view-output ()
+  "Display read-only output for the subagent at point."
+  (interactive)
+  (let ((entry (get-text-property (line-beginning-position)
+                                  'ellama-tools-subagent-entry)))
+    (unless entry
+      (user-error "No subagent on this line"))
+    (let* ((id (or (plist-get entry :id) "s?"))
+           (out-buf (get-buffer-create
+                     (format "*Ellama Subagent Output: %s*" id))))
+      (ellama-tools--render-subagent-output-buffer entry out-buf)
+      (display-buffer out-buf))))
+
+(defvar ellama-tools--subagents-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "RET") #'ellama-tools--subagents-view-output)
+    (define-key map (kbd "<return>") #'ellama-tools--subagents-view-output)
+    (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
+    map)
+  "Keymap for `*Ellama Subagents*' buffer.")
+
+(define-derived-mode ellama-tools--subagents-mode special-mode
+  "Ellama-Subagents"
+  "Major mode for inspecting active and completed Ellama subagents.
+Press RET on a subagent line to view its output in a read-only buffer,
+or `g' to refresh the list."
+  (setq-local revert-buffer-function
+              (lambda (_ignore-auto _noconfirm)
+                (ellama-tools-list-subagents))))
+
+;;;###autoload
+(defun ellama-tools-list-subagents ()
+  "Display active and completed Ellama subagents in a buffer.
+Press RET on a subagent line to inspect its output in a read-only buffer."
+  (interactive)
+  (let ((buf (get-buffer-create "*Ellama Subagents*"))
+        rows)
+    (maphash
+     (lambda (_id entry)
+       (let* ((id (plist-get entry :id))
+              (status (ellama-tools--subagent-entry-status entry))
+              (role (or (plist-get entry :role) "general"))
+              (steps (ellama-tools--subagent-entry-steps entry))
+              (desc (replace-regexp-in-string
+                     "[\n\r\t]+" " " (or (plist-get entry :description) "")))
+              (short-desc (if (> (length desc) 60)
+                              (concat (substring desc 0 57) "...")
+                            desc))
+              (line (format "%-4s  %-8s  %-10s  %-7s  %s"
+                            id status role steps short-desc)))
+         (push (cons line entry) rows)))
+     ellama-tools--subagents)
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert "ID    STATUS    ROLE        STEPS    TASK\n")
+        (insert "----  --------  ----------  -------  ----\n")
+        (if rows
+            (dolist (row (sort rows (lambda (a b) (string< (car a) (car b)))))
+              (insert (propertize (concat (car row) "\n")
+                                  'ellama-tools-subagent-entry (cdr row))))
+          (insert "(no active or completed subagents)\n")))
+      (ellama-tools--subagents-mode))
+    (display-buffer buf)))
+
 (defun ellama-tools--make-subagent-result-callback (callback session)
   "Return callback wrapping CALLBACK with SESSION id metadata."
   (lambda (result)
+    (when-let* ((entry (ellama-tools--find-subagent-entry session)))
+      (plist-put entry :last-result
+                 (if (stringp result) result (format "%s" (or result "")))))
     (funcall callback
              (ellama-tools--format-subagent-result session result))))
 
@@ -9543,6 +9780,9 @@ ROLE-KEY must name a configured entry in `ellama-tools-subagent-roles'."
       :tool-loop-state (ellama-tools--subagent-loop-state)
       :system subagent-system))
 
+    (ellama-tools--register-subagent
+     worker worker-buffer role-key parent-id description)
+
     ;; ============================================================
     ;; Start the agent loop
     ;; ============================================================
@@ -9716,6 +9956,9 @@ CALLBACK is called once with the formatted new result."
         :max-steps steps-limit
         :tool-loop-state (ellama-tools--subagent-loop-state)
         :system subagent-system))
+      (ellama-tools--register-subagent
+       worker worker-buffer (plist-get previous-extra :role)
+       (plist-get previous-extra :parent-session) description)
       (condition-case err
           (ellama-stream
            prompt
