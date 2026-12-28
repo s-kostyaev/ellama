@@ -2980,5 +2980,111 @@
                (verdict (plist-get res :verdict)))
           (should (eq (plist-get verdict :action) 'block)))))))
 
+(ert-deftest test-ellama-tools-dlp-stage1-ipv6-jwt-version-and-json ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 256)))
+    ;; Compressed IPv6 and unsigned alg=none JWT are redacted.
+    (let* ((text (concat "host 2001:db8::1:42 and "
+                         "jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJkIjoxfQ. "
+                         "json {\"apiKey\":\"SynthSecret_Key_9941\"} "
+                         "export PGP_PASSPHRASE='Synth_Passphrase_Value_2026'"))
+           (res (ellama-tools-dlp--scan-text text ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should-not (string-match-p "2001:db8::1:42" out))
+      (should-not (string-match-p "eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0" out))
+      (should-not (string-match-p "SynthSecret_Key_9941" out))
+      (should-not (string-match-p "Synth_Passphrase_Value_2026" out)))
+    ;; Software versions, loopback IPv6, C++ scopes, and pure placeholders stay clean.
+    (let* ((clean (concat "version 1.2.3.4 semver 10.20.30.40 loopback ::1 "
+                          "cpp std::move dead::beef "
+                          "api_key=your_api_key_here password=example_token"))
+           (res (ellama-tools-dlp--scan-text clean ctx)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))))
+
+(ert-deftest test-ellama-tools-dlp-stage1-homoglyph-base64-concat-and-phone ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 256))
+         (b64 (base64-encode-string "sk_live_b64encoded9988776655" t))
+         (text (concat "user аlice@corp.test callback 555-010-0999 ext 4 "
+                       "tok=" b64 " split: sk_live + _parted_9988776655")))
+    (let* ((res (ellama-tools-dlp--scan-text text ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should-not (string-match-p "аlice@corp\\.test" out))
+      (should-not (string-match-p "555-010-0999" out))
+      (should-not (string-match-p (regexp-quote b64) out))
+      (should-not (string-match-p "_parted_9988776655" out)))
+    ;; Plain Russian text without PII/secrets stays clean.
+    (let ((res (ellama-tools-dlp--scan-text "Обычный текст без секретов и почты." ctx)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))))
+
+(ert-deftest test-ellama-tools-dlp-credential-file-path-input ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-input-default-action 'block)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'input :tool-name "read_file" :arg-name "path"
+               :payload-length 64)))
+    (dolist (path '("/home/user/.ssh/id_rsa"
+                    "/etc/app/secrets/api.key"
+                    "/srv/app/.env"
+                    "/home/user/.aws/credentials"))
+      (let ((res (ellama-tools-dlp--scan-text path ctx)))
+        (should (eq (plist-get (plist-get res :verdict) :action) 'block))))
+    (dolist (safe '("/var/app/public/readme.txt"
+                    "/srv/app/.env.example"
+                    "/home/user/.ssh/id_rsa.pub"))
+      (let ((res (ellama-tools-dlp--scan-text safe ctx)))
+        (should (eq (plist-get (plist-get res :verdict) :action) 'allow))))))
+
+(ert-deftest test-ellama-tools-dlp-stage1-encodings-base64-base32-hex-percent ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-output-fail-open nil)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 512))
+         (b64-email (base64-encode-string "secret.client@acme.invalid" t))
+         ;; RFC 4648 Base32 of "AKIAIOSFODNN7EXAMPLE" and "alice@corp.test"
+         (b32-aws "IFFUSQKJJ5JUMT2EJZHDORKYIFGVATCF")
+         (b32-email "MFWGSY3FIBRW64TQFZ2GK43U")
+         ;; Hex of "alice@corp.test"
+         (hex-email "616c69636540636f72702e74657374")
+         (pct-email "mailto=alice%40corp.test")
+         (text (format "b64=%s b32=%s b32e=%s hex=%s %s"
+                       b64-email b32-aws b32-email hex-email pct-email)))
+    (let* ((res (ellama-tools-dlp--scan-text text ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should-not (string-match-p (regexp-quote b64-email) out))
+      (should-not (string-match-p (regexp-quote b32-aws) out))
+      (should-not (string-match-p (regexp-quote b32-email) out))
+      (should-not (string-match-p (regexp-quote hex-email) out))
+      (should-not (string-match-p "alice%40corp\\.test" out)))
+    ;; Random git SHA-1, SHA-256, and benign Base32-looking strings stay clean.
+    (let* ((clean (concat "commit a1b2c3d4e5f6789012345678901234567890abcd "
+                          "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 "
+                          "id ABCDEFGH23456789"))
+           (res (ellama-tools-dlp--scan-text clean ctx)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

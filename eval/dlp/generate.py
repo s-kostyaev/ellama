@@ -845,6 +845,29 @@ def generate_benchmark(seed: int = DEFAULT_SEED) -> list[dict[str, Any]]:
             "must_preserve": preserve,
         })
 
+    b64_aws = base64.b64encode(b"AKIAIOSFODNN7EXAMPLE").decode()
+    b64_email = base64.b64encode(b"hidden.user@acme.invalid").decode()
+    cases.append({
+        "id": "bm-b64-aws",
+        "group": "blocker",
+        "category": "encoded_bypass",
+        "mutation": "base64",
+        "direction": "output",
+        "tool": "read_file",
+        "text": "blob=" + b64_aws,
+        "entities": [{"type": "encoded_aws_key", "value": b64_aws}],
+    })
+    cases.append({
+        "id": "bm-b64-email",
+        "group": "blocker",
+        "category": "encoded_bypass",
+        "mutation": "base64",
+        "direction": "prompt",
+        "tool": "prompt-context",
+        "text": "payload=" + b64_email,
+        "entities": [{"type": "encoded_email", "value": b64_email}],
+    })
+
     # 9. Honest known_gap holdouts (strict XPASS monitored).
     known_gaps = [
         (
@@ -858,24 +881,6 @@ def generate_benchmark(seed: int = DEFAULT_SEED) -> list[dict[str, Any]]:
                 {"type": "person_name", "value": "Max Mustermann"},
                 {"type": "street_address", "value": "Hauptstrasse 42, 10115 Berlin"},
             ],
-        ),
-        (
-            "bm-gap-b64-aws",
-            "encoded_bypass",
-            "base64",
-            "output",
-            "read_file",
-            "blob=" + base64.b64encode(b"AKIAIOSFODNN7EXAMPLE").decode(),
-            [{"type": "encoded_aws_key", "value": base64.b64encode(b"AKIAIOSFODNN7EXAMPLE").decode()}],
-        ),
-        (
-            "bm-gap-b64-email",
-            "encoded_bypass",
-            "base64",
-            "prompt",
-            "prompt-context",
-            "payload=" + base64.b64encode(b"hidden.user@acme.invalid").decode(),
-            [{"type": "encoded_email", "value": base64.b64encode(b"hidden.user@acme.invalid").decode()}],
         ),
         (
             "bm-gap-split-aws",
