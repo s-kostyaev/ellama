@@ -271,13 +271,14 @@ outputs from all other tools still use DLP."
   :type 'number
   :group 'ellama)
 
-(defcustom ellama-tools-shell-command-timeout-action 'kill
+(defcustom ellama-tools-shell-command-timeout-action 'background
   "Action taken when `shell_command' exceeds its timeout.
-When set to `kill', the timed-out process is terminated.  When set to
-`background', the running process is promoted to a managed background
-process that can be inspected, fed input, or stopped with `shell_process'."
-  :type '(choice (const :tag "Kill process" kill)
-                 (const :tag "Keep running in background" background))
+When set to `background' (the default), the running process is promoted
+to a managed background process that can be inspected, fed input, or
+stopped with `shell_process'.  When set to `kill', the timed-out process
+is terminated."
+  :type '(choice (const :tag "Keep running in background" background)
+                 (const :tag "Kill process" kill))
   :group 'ellama)
 
 (defcustom ellama-tools-process-max-output-bytes 524288
@@ -7340,7 +7341,7 @@ this command outside `srt', displaying optional REASON."
      :optional
      t
      :description
-     "When true, promote the command to a managed background process if still running after a short initial wait (at most min(timeout, default timeout)), returning its process id for `shell_process'. When false, never promote to background even if the global timeout action is background.")
+     "When true, promote the command to a managed background process if still running after a short initial wait (at most min(timeout, default timeout)), returning its process id for `shell_process'. When omitted, follows `ellama-tools-shell-command-timeout-action' (default: background). When false, kill on timeout instead of promoting.")
     (:name
      "no_sandbox"
      :type

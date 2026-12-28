@@ -744,10 +744,11 @@ Return list with result and prompt."
     (should (= (ellama-tools--shell-command-timeout nil) 5))))
 
 (ert-deftest test-ellama-shell-command-tool-times-out ()
-  (should
-   (string-match-p
-    "Command timed out after 0\\.1 seconds\\."
-    (ellama-test--wait-shell-command-result "sleep 1" 0.1))))
+  (let ((ellama-tools-shell-command-timeout-action 'kill))
+    (should
+     (string-match-p
+      "Command timed out after 0\\.1 seconds\\."
+      (ellama-test--wait-shell-command-result "sleep 1" 0.1)))))
 
 (ert-deftest test-ellama-shell-command-tool-uses-cat-pager ()
   (let ((process-environment (copy-sequence process-environment)))
