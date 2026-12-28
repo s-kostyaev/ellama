@@ -734,7 +734,8 @@ after TIMEOUT seconds without blocking indefinitely."
           (cons ans timed-out))
       (cons (condition-case nil
                 (read-char-choice prompt choices)
-              (quit (or default-char ?n)))
+              (quit (or default-char ?n))
+              (error (or default-char ?n)))
             nil))))
 
 (defun ellama-tools--mandatory-effective-timeout (&optional timeout)
@@ -3207,7 +3208,10 @@ CALL-DETAILS contains named printable arguments for prompt and view output."
                                      timeout)))
                         (quit "")
                         (error ""))
-                    (read-string base-prompt))))
+                    (condition-case nil
+                        (read-string base-prompt)
+                      (quit "")
+                      (error "")))))
             (cond
              ((string= typed ellama-tools-irreversible-typed-confirm-phrase)
               (throw 'done t))

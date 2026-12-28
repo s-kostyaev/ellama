@@ -6322,7 +6322,10 @@ Return one of symbols `allow', `redact', or `block'."
                         (read-char-choice full-prompt '(?a ?r ?b)))
                     (quit ?b)
                     (error ?r)))
-              (read-char-choice base-prompt '(?a ?r ?b)))))
+              (condition-case nil
+                  (read-char-choice base-prompt '(?a ?r ?b))
+                (quit ?b)
+                (error ?r)))))
       (pcase ans
         (?a 'allow)
         (?r 'redact)
