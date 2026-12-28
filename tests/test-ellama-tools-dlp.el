@@ -3086,5 +3086,43 @@
            (res (ellama-tools-dlp--scan-text clean ctx)))
       (should (eq (plist-get (plist-get res :verdict) :action) 'allow)))))
 
+(ert-deftest test-ellama-tools-dlp-secret-cli-flag-avoids-non-password-p ()
+  "Ensure `secret-cli-flag' ignores non-password `-p' commands and paths."
+  (let ((ctx (ellama-tools-dlp--make-scan-context
+              :direction 'input
+              :tool-name "shell_command"
+              :arg-name "cmd"
+              :payload-length 0
+              :truncated nil)))
+    ;; Safe non-password `-p'/`-P' commands and filesystem paths.
+    (dolist (cmd '("mkdir -p ~/elisp/ellama/.smoke-pr471"
+                   "mkdir -p .smoke-pr471/nested-dir"
+                   "mkdir -p ./tmp/build-output"
+                   "custom-tool -p ./tmp/build-output"
+                   "custom-tool -p ../shared/config-dir"
+                   "grep -P 'fooBar_12345' file.txt"
+                   "docker run -p 127.0.0.1:8080:80 nginx"))
+      (let* ((findings (ellama-tools-dlp--detect-findings cmd ctx cmd)))
+        (should-not (cl-some (lambda (f)
+                               (equal (plist-get f :rule-id) "secret-cli-flag"))
+                             findings))))
+    ;; Real password/secret flags must still be caught.
+    (dolist (cmd '("mysql -u root -p Sup3rS3cret!Pass"
+                   "docker login -u me -p Sup3rS3cret!Pass"
+                   "mycli --password Sup3rS3cret!Pass"
+                   "mycli --password ./Sk7!pq9zXy2"
+                   "mycli --api-key Ak9!xYz123456789"
+                   "custom-tool -p Sup3rS3cret!Pass"))
+      (let* ((findings (ellama-tools-dlp--detect-findings cmd ctx cmd)))
+        (should (cl-some (lambda (f)
+                           (equal (plist-get f :rule-id) "secret-cli-flag"))
+                         findings))))
+    ;; `./'-prefixed values in generic secret assignments must still be caught.
+    (let* ((assign "DB_PASSWORD=./Sk7!pq9zXy2")
+           (findings (ellama-tools-dlp--detect-findings assign ctx assign)))
+      (should (cl-some (lambda (f)
+                         (equal (plist-get f :rule-id) "secret-generic-assignment"))
+                       findings)))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

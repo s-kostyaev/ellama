@@ -744,10 +744,11 @@ Return list with result and prompt."
     (should (= (ellama-tools--shell-command-timeout nil) 5))))
 
 (ert-deftest test-ellama-shell-command-tool-times-out ()
-  (should
-   (string-match-p
-    "Command timed out after 0\\.1 seconds\\."
-    (ellama-test--wait-shell-command-result "sleep 1" 0.1))))
+  (let ((ellama-tools-shell-command-timeout-action 'kill))
+    (should
+     (string-match-p
+      "Command timed out after 0\\.1 seconds\\."
+      (ellama-test--wait-shell-command-result "sleep 1" 0.1)))))
 
 (ert-deftest test-ellama-shell-command-tool-uses-cat-pager ()
   (let ((process-environment (copy-sequence process-environment)))
@@ -1307,6 +1308,7 @@ Return list with result and prompt."
 (ert-deftest test-ellama-tools-grep-tool-uses-shared-command-helper ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-shell-command-default-timeout 5)
+        (ellama-tools-grep-backend 'grep)
         captured)
     (cl-letf (((symbol-function 'ellama-tools--call-command-with-timeout)
                (lambda (&rest args)
@@ -1315,9 +1317,13 @@ Return list with result and prompt."
       (should (equal (ellama-tools-grep-tool default-directory "match")
                      "\"a:1:match\"")))
     (should (equal captured
-                   '(5 "find" "." "-type" "f" "-exec"
-                       "grep" "--color=never" "-i" "-F" "-nH" "-e"
-                       "match" "{}" "+")))))
+                   '(5 "grep" "-r" "-I" "--color=never"
+                       "--exclude-dir=.git"
+                       "--exclude-dir=node_modules"
+                       "--exclude-dir=_build"
+                       "--exclude-dir=target"
+                       "-i" "-F" "-nH" "-e"
+                       "match" "--" ".")))))
 
 (ert-deftest test-ellama-tools-grep-tool-passes-timeout ()
   (ellama-test--ensure-local-ellama-tools)
@@ -1341,6 +1347,7 @@ Return list with result and prompt."
 (ert-deftest test-ellama-tools-grep-tool-can-match-case-sensitively ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-shell-command-default-timeout 5)
+        (ellama-tools-grep-backend 'grep)
         captured)
     (cl-letf (((symbol-function 'ellama-tools--call-command-with-timeout)
                (lambda (&rest args)
@@ -1349,9 +1356,13 @@ Return list with result and prompt."
       (should (equal (ellama-tools-grep-tool default-directory "Match" t)
                      "\"a:1:Match\"")))
     (should (equal captured
-                   '(5 "find" "." "-type" "f" "-exec"
-                       "grep" "--color=never" "-F" "-nH" "-e"
-                       "Match" "{}" "+")))))
+                   '(5 "grep" "-r" "-I" "--color=never"
+                       "--exclude-dir=.git"
+                       "--exclude-dir=node_modules"
+                       "--exclude-dir=_build"
+                       "--exclude-dir=target"
+                       "-F" "-nH" "-e"
+                       "Match" "--" ".")))))
 
 (ert-deftest test-ellama-tools-grep-tool-explains-no-matches ()
   (ellama-test--ensure-local-ellama-tools)
@@ -1412,7 +1423,8 @@ Return list with result and prompt."
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-uses-shared-command-helper ()
   (ellama-test--ensure-local-ellama-tools)
-  (let ((file (make-temp-file "ellama-grep-in-file-"))
+  (let ((ellama-tools-grep-backend 'grep)
+        (file (make-temp-file "ellama-grep-in-file-"))
         truename
         captured)
     (unwind-protect
@@ -1430,11 +1442,12 @@ Return list with result and prompt."
         (delete-file file)))
     (should (equal captured
                    (list "grep" "--color=never" "-i" "-F" "-nh" "-e"
-                         "hello" truename)))))
+                         "hello" "--" truename)))))
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-can-match-case-sensitively ()
   (ellama-test--ensure-local-ellama-tools)
-  (let ((file (make-temp-file "ellama-grep-in-file-"))
+  (let ((ellama-tools-grep-backend 'grep)
+        (file (make-temp-file "ellama-grep-in-file-"))
         truename
         captured)
     (unwind-protect
@@ -1452,7 +1465,7 @@ Return list with result and prompt."
         (delete-file file)))
     (should (equal captured
                    (list "grep" "--color=never" "-F" "-nh" "-e"
-                         "hello" truename)))))
+                         "hello" "--" truename)))))
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-explains-no-matches ()
   (ellama-test--ensure-local-ellama-tools)
@@ -1491,6 +1504,70 @@ Return list with result and prompt."
                          "\"1:value[0]\"")))
       (when (file-exists-p file)
         (delete-file file)))))
+
+(ert-deftest test-ellama-tools-grep-json-false-booleans-stay-case-insensitive ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-grep-json-false-" t))
+         (file (expand-file-name "sample.txt" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "Needle\n"))
+          (dolist (backend (if (executable-find "rg") '(rg grep) '(grep)))
+            (let ((ellama-tools-grep-backend backend))
+              (should (equal (ellama-tools-grep-tool dir "needle" :false nil :false)
+                             "\"./sample.txt:1:Needle\""))
+              (should (equal (ellama-tools-grep-tool dir "needle" :json-false nil :json-false)
+                             "\"./sample.txt:1:Needle\""))
+              (should (equal (ellama-tools-grep-in-file-tool "needle" file :false :false)
+                             "\"1:Needle\"")))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
+
+(ert-deftest test-ellama-tools-grep-regex-glob-context-and-git-exclusion ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-grep-ax-" t))
+         (el-file (expand-file-name "code.el" dir))
+         (txt-file (expand-file-name "notes.txt" dir))
+         (git-dir (expand-file-name ".git" dir))
+         (git-file (expand-file-name "config" git-dir)))
+    (unwind-protect
+        (progn
+          (make-directory git-dir t)
+          (with-temp-file el-file
+            (insert ";; header\n(defun alpha_42 () nil)\n;; footer\n"))
+          (with-temp-file txt-file
+            (insert "alpha_42 in notes\n"))
+          (with-temp-file git-file
+            (insert "alpha_42 in git\n"))
+          (dolist (backend (if (executable-find "rg") '(rg grep) '(grep)))
+            (let ((ellama-tools-grep-backend backend))
+              ;; Regex + file_glob + context_lines.
+              (let ((res (json-parse-string
+                          (ellama-tools-grep-tool
+                           dir "alpha_[0-9]+|beta" nil nil t "*.el" 1))))
+                (should (string-match-p "code\\.el:2:(defun alpha_42" res))
+                (should (string-match-p "header" res))
+                (should (string-match-p "footer" res))
+                (should-not (string-match-p "notes\\.txt" res))
+                (should-not (string-match-p "\\.git" res)))
+              ;; Single-file regex + context.
+              (let ((fres (json-parse-string
+                           (ellama-tools-grep-in-file-tool
+                            "defun.*alpha_[0-9]+" el-file nil t 1))))
+                (should (string-match-p "2:(defun alpha_42" fres))
+                (should (string-match-p "header" fres)))
+              ;; Hinted retry when literal mode misses a regex-looking query.
+              (let ((hint (json-parse-string
+                           (ellama-tools-grep-tool dir "alpha_42|beta"))))
+                (should (string-match-p "pass regex=true" hint)))
+              ;; Hinted retry on invalid regex when regex=t.
+              (let ((err-res (json-parse-string
+                              (ellama-tools-grep-in-file-tool
+                               "(unclosed" el-file nil t))))
+                (should (string-match-p "pass regex=false" err-res))))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
 
 (ert-deftest test-ellama-tools-grep-in-file-tool-explains-missing-file ()
   (ellama-test--ensure-local-ellama-tools)
@@ -8213,6 +8290,1077 @@ END_ELLAMA_AGENT_STATE"))
             (should (equal recenter-args '(-1 -1 -1)))))
       (when (buffer-live-p buffer)
         (kill-buffer buffer)))))
+
+(ert-deftest test-ellama-tools-confirm-timeout-selects-safe-default ()
+  (ellama-test--ensure-local-ellama-tools)
+  (ellama-test--clear-tool-call-log-buffer)
+  (unwind-protect
+      (let ((ellama-tools-confirm-allowed (make-hash-table))
+            (ellama-tools-allow-all nil)
+            (ellama-tools-allowed nil)
+            (ellama-tools-confirm-timeout 0.05))
+        (cl-letf (((symbol-function 'read-char-choice)
+                   (lambda (_prompt _choices)
+                     (sleep-for 0.3)
+                     ?y)))
+          (let ((res (ellama-tools-confirm 'ellama-test--named-tool-one-arg "A")))
+            (should (string-match-p "Timed out waiting for user confirmation" res))
+            (should (string-match-p " timed-out "
+                                    (ellama-test--tool-call-log-buffer-string))))))
+    (ellama-test--clear-tool-call-log-buffer)))
+
+(ert-deftest test-ellama-tools-confirm-mandatory-ignores-allow-all-and-times-out ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-allow-all t)
+        (ellama-tools-confirm-allowed (make-hash-table))
+        (prompt-called nil))
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (_prompt _choices)
+                 (setq prompt-called t)
+                 ?y)))
+      (should (eq t (ellama-tools-confirm-mandatory "Run unsandboxed?" nil 1))))
+    (should prompt-called)
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (_prompt _choices)
+                 (sleep-for 0.3)
+                 ?y)))
+      (should-not (ellama-tools-confirm-mandatory "Run unsandboxed?" nil 0.05)))))
+
+(ert-deftest test-ellama-tools-normalize-process-output ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((raw "\e]0;Title\a\e[32mStarting\e[0m\r\n10%\r50%\r100% done\n"))
+    (should (equal (ellama-tools--normalize-process-output raw)
+                   "Starting\n100% done\n"))))
+
+(defun ellama-test--wait-for-result (result-box &optional max-seconds)
+  "Wait up to MAX-SECONDS until car of RESULT-BOX becomes non-nil."
+  (let ((deadline (+ (float-time) (or max-seconds 5.0))))
+    (while (and (null (car result-box)) (< (float-time) deadline))
+      (accept-process-output nil 0.05)
+      (sleep-for 0.02))
+    (car result-box)))
+
+(ert-deftest test-ellama-tools-shell-background-read-send-stop ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (ellama-tools-shell-command-timeout-action 'kill))
+    (unwind-protect
+        (let* ((start-box (list nil))
+               (cmd "python3 -u -c 'import sys, time; print(\"READY\"); sys.stdout.flush(); line = sys.stdin.readline().strip(); print(\"GOT:\" + line); sys.stdout.flush(); time.sleep(0.1)'"))
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           cmd 0.25 t)
+          (let ((start-res (ellama-test--wait-for-result start-box 3.0)))
+            (should (stringp start-res))
+            (should (string-match-p "Process p1 is still running in the background" start-res)))
+          ;; List reports p1 running.
+          (let ((list-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar list-box res)) "list")
+            (should (string-match-p "p1  running" (ellama-test--wait-for-result list-box 2.0))))
+          ;; Send stdin and wait for echoed pattern + exit.
+          (let ((send-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar send-box res))
+             "send" "p1" nil nil nil nil nil "hello-stdin\n")
+            (should (string-match-p "Sent 12 bytes to process p1"
+                                    (ellama-test--wait-for-result send-box 2.0))))
+          (let ((read-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar read-box res))
+             "read" "p1" t nil 3.0 "GOT:hello-stdin")
+            (let ((read-res (ellama-test--wait-for-result read-box 4.0)))
+              (should (string-match-p "GOT:hello-stdin" read-res))
+              (should (string-match-p "wait condition matched" read-res))))
+          (let ((exit-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar exit-box res))
+             "read" "p1" t nil 3.0 nil t)
+            (let ((exit-res (ellama-test--wait-for-result exit-box 4.0)))
+              (should (string-match-p "exit, exit code 0" exit-res)))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-shell-timeout-action-background-and-stop ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (ellama-tools-shell-command-timeout-action 'background))
+    (unwind-protect
+        (let ((start-box (list nil)))
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           "sleep 10" 0.15)
+          (let ((start-res (ellama-test--wait-for-result start-box 3.0)))
+            (should (string-match-p "Process p1 is still running in the background" start-res)))
+          (let ((stop-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar stop-box res))
+             "stop" "p1" nil nil nil nil nil nil nil "SIGKILL")
+            (should (string-match-p "Sent SIGKILL to process p1"
+                                    (ellama-test--wait-for-result stop-box 2.0))))
+          (let ((deadline (+ (float-time) 2.0))
+                (entry (gethash "p1" ellama-tools--processes)))
+            (while (and (ellama-tools--process-entry-live-p entry)
+                        (< (float-time) deadline))
+              (accept-process-output nil 0.05)
+              (sleep-for 0.02))
+            (should-not (ellama-tools--process-entry-live-p entry))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-unsandboxed-requires-mandatory-confirm ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-all t)
+        (ellama-tools-allow-unsandboxed-commands t)
+        (ellama-tools-unsandboxed-confirm-timeout 15)
+        (ellama-tools-confirm-allowed (make-hash-table))
+        (prompted nil)
+        (seen-choices nil)
+        (seen-timeout nil)
+        (spawned nil)
+        (result-box (list nil)))
+    (puthash #'ellama-tools-shell-command-tool t ellama-tools-confirm-allowed)
+    (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+               (lambda (prompt choices &optional timeout _default)
+                 (setq prompted prompt
+                       seen-choices choices
+                       seen-timeout timeout)
+                 (cons ?n nil)))
+              ((symbol-function 'start-file-process)
+               (lambda (&rest _args)
+                 (setq spawned t)
+                 (error "Should not spawn when denied"))))
+      (ellama-tools-confirm
+       #'ellama-tools-shell-command-tool
+       (lambda (res) (setcar result-box res))
+       "ixtty open --unsandboxed -- echo hi" 5 nil t "Need host tool")
+      (should (stringp prompted))
+      (should (string-match-p "\\[UNSANDBOXED\\]" prompted))
+      (should-not (memq ?a seen-choices))
+      (should (equal seen-timeout 15))
+      (should-not spawned)
+      (should (equal (car result-box)
+                     "Unsandboxed execution was denied by the user."))
+      (should ellama-tools-use-srt))))
+
+(ert-deftest test-ellama-tools-unsandboxed-timeout-fails-closed ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-all t)
+        (ellama-tools-allow-unsandboxed-commands t)
+        (ellama-tools-unsandboxed-confirm-timeout 0.05)
+        (spawned nil)
+        (result-box (list nil)))
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (_prompt _choices &rest _rest)
+                 (sleep-for 0.3)
+                 ?y))
+              ((symbol-function 'start-file-process)
+               (lambda (&rest _args)
+                 (setq spawned t)
+                 (error "Should not spawn on timeout"))))
+      (ellama-tools-shell-command-tool
+       (lambda (res) (setcar result-box res))
+       "echo secret" 5 nil t "Testing fail-closed timeout")
+      (should-not spawned)
+      (should (string-match-p "Timed out.*fail-closed: denied"
+                              (car result-box)))
+      (should ellama-tools-use-srt))))
+
+(ert-deftest test-ellama-tools-unsandboxed-disabled-rejects-without-prompt ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-unsandboxed-commands nil)
+        (prompted nil)
+        (result-box (list nil)))
+    (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+               (lambda (&rest _args)
+                 (setq prompted t)
+                 (cons ?y nil))))
+      (ellama-tools-shell-command-tool
+       (lambda (res) (setcar result-box res))
+       "echo hi" 5 nil t "Should be disabled")
+      (should-not prompted)
+      (should (string-match-p "Unsandboxed execution is disabled"
+                              (car result-box))))))
+
+(ert-deftest test-ellama-tools-unsandboxed-preserves-background-processes ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt t)
+        (ellama-tools-allow-unsandboxed-commands t)
+        (ellama-tools-unsandboxed-confirm-timeout 0.05)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (ellama-tools-shell-command-timeout-action 'kill)
+        (seen-argvs nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'ellama-tools--command-argv)
+                   (lambda (program &rest args)
+                     (let ((argv (if ellama-tools-use-srt
+                                     (list "env" "ELLAMA_TEST_SANDBOX=srt"
+                                           program (car args) (cadr args))
+                                   (cons program args))))
+                       (push (cons ellama-tools-use-srt argv) seen-argvs)
+                       argv))))
+          ;; 1. Start a sandboxed background process p1.
+          (let ((bg-box (list nil)))
+            (ellama-tools-shell-command-tool
+             (lambda (res) (setcar bg-box res))
+             "python3 -u -c 'import os, time; print(\"BG_SB=\" + os.environ.get(\"ELLAMA_TEST_SANDBOX\", \"none\")); time.sleep(10)'"
+             0.25 t)
+            (should (string-match-p "Process p1 is still running in the background"
+                                    (ellama-test--wait-for-result bg-box 3.0))))
+          ;; 2. Trigger a timed-out unsandboxed request; p1 must keep running.
+          (let ((to-box (list nil)))
+            (cl-letf (((symbol-function 'read-char-choice)
+                       (lambda (_prompt _choices &rest _rest)
+                         (sleep-for 0.2)
+                         ?y)))
+              (ellama-tools-shell-command-tool
+               (lambda (res) (setcar to-box res))
+               "echo never" 5 nil t "timeout test"))
+            (should (string-match-p "fail-closed: denied" (car to-box)))
+            (should (ellama-tools--process-entry-live-p
+                     (gethash "p1" ellama-tools--processes))))
+          ;; 3. Approve a single unsandboxed foreground command; verify no srt wrapper
+          ;;    and p1 stays alive.
+          (let ((fg-box (list nil)))
+            (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+                       (lambda (&rest _args) (cons ?y nil))))
+              (ellama-tools-shell-command-tool
+               (lambda (res) (setcar fg-box res))
+               "python3 -c 'import os; print(\"FG_SB=\" + os.environ.get(\"ELLAMA_TEST_SANDBOX\", \"none\"))'"
+               5 nil t "approved host check"))
+            (should (equal (ellama-test--wait-for-result fg-box 3.0)
+                           "FG_SB=none"))
+            (should ellama-tools-use-srt)
+            (should (ellama-tools--process-entry-live-p
+                     (gethash "p1" ellama-tools--processes))))
+          ;; 4. Approve an unsandboxed background process p2 alongside sandboxed p1.
+          (let ((bg2-box (list nil)))
+            (cl-letf (((symbol-function 'ellama-tools--read-char-choice)
+                       (lambda (&rest _args) (cons ?y nil))))
+              (ellama-tools-shell-command-tool
+               (lambda (res) (setcar bg2-box res))
+               "sleep 10" 0.15 t t "approved host bg"))
+            (should (string-match-p "Process p2 is still running in the background"
+                                    (ellama-test--wait-for-result bg2-box 3.0))))
+          ;; 5. Verify both processes are listed with distinct sandbox labels.
+          (let ((list-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar list-box res)) "list")
+            (let ((listed (ellama-test--wait-for-result list-box 2.0)))
+              (should (string-match-p "p1  running   sandbox=srt" listed))
+              (should (string-match-p "p2  running   sandbox=none" listed))))
+          ;; 6. Next normal command still uses srt.
+          (let ((norm-box (list nil)))
+            (ellama-tools-shell-command-tool
+             (lambda (res) (setcar norm-box res))
+             "python3 -c 'import os; print(\"NEXT_SB=\" + os.environ.get(\"ELLAMA_TEST_SANDBOX\", \"none\"))'"
+             5)
+            (should (equal (ellama-test--wait-for-result norm-box 3.0)
+                           "NEXT_SB=srt"))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-edit-file-case-sensitive-unique-and-replace-all ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((file (make-temp-file "ellama-edit-ax-")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "FOO\nfoo\nfoo\n"))
+          ;; Empty oldcontent is rejected cleanly.
+          (let ((empty-res (ellama-test--wait-tool-result
+                            #'ellama-tools-edit-file-tool file "" "x")))
+            (should (string-match-p "must not be empty" empty-res)))
+          ;; Ambiguous match fails fast with exact case-sensitive line numbers (lines 2, 3, NOT line 1 FOO).
+          (let ((ambig-res (ellama-test--wait-tool-result
+                            #'ellama-tools-edit-file-tool file "foo" "bar")))
+            (should (string-match-p "matched 2 times" ambig-res))
+            (should (string-match-p "lines 2, 3" ambig-res))
+            (should (string-match-p "replace_all=true" ambig-res)))
+          ;; replace_all=t replaces only exact-case occurrences, leaving FOO untouched.
+          (let ((all-res (ellama-test--wait-tool-result
+                          #'ellama-tools-edit-file-tool file "foo" "bar" t)))
+            (should (string-match-p "2 replacements" all-res)))
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (equal (buffer-string) "FOO\nbar\nbar\n")))
+          ;; Missing match with slight indentation mismatch includes closest-line hint.
+          (with-temp-file file
+            (insert "line1\n  (defun sample () 1)\nline3\n"))
+          (let ((miss-res (ellama-test--wait-tool-result
+                           #'ellama-tools-edit-file-tool
+                           file "    (defun sample () 1)" "    (defun sample () 2)")))
+            (should (string-match-p "Closest line match at line 2" miss-res))))
+      (when (file-exists-p file)
+        (delete-file file)))))
+
+(ert-deftest test-ellama-tools-directory-tree-depth-ignore-and-hidden ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-tree-ax-" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "src/nested" dir) t)
+          (make-directory (expand-file-name "node_modules/pkg" dir) t)
+          (make-directory (expand-file-name ".github/workflows" dir) t)
+          (make-directory (expand-file-name ".git/objects" dir) t)
+          (with-temp-file (expand-file-name "src/nested/deep.el" dir) (insert "x"))
+          (with-temp-file (expand-file-name "node_modules/pkg/index.js" dir) (insert "x"))
+          (with-temp-file (expand-file-name ".github/workflows/ci.yml" dir) (insert "x"))
+          (with-temp-file (expand-file-name ".git/objects/obj" dir) (insert "x"))
+          ;; Default skips node_modules and hidden dirs.
+          (let ((default-tree (ellama-tools-directory-tree-tool dir)))
+            (should (string-match-p "deep\\.el" default-tree))
+            (should-not (string-match-p "node_modules" default-tree))
+            (should-not (string-match-p "\\.github" default-tree)))
+          ;; max_depth=1 shows src but does not recurse into nested/deep.el.
+          (let ((shallow (ellama-tools-directory-tree-tool dir nil 1)))
+            (should (string-match-p "src" shallow))
+            (should-not (string-match-p "nested" shallow))
+            (should-not (string-match-p "deep\\.el" shallow)))
+          ;; include_hidden=t shows .github but still skips .git.
+          (let ((with-hidden (ellama-tools-directory-tree-tool dir nil nil t)))
+            (should (string-match-p "\\.github" with-hidden))
+            (should (string-match-p "ci\\.yml" with-hidden))
+            (should-not (string-match-p "\\.git\n" with-hidden))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
+
+(ert-deftest test-ellama-tools-lines-range-empty-and-numbered ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((empty-file (make-temp-file "ellama-lines-empty-"))
+        (file (make-temp-file "ellama-lines-num-")))
+    (unwind-protect
+        (progn
+          (with-temp-file empty-file (insert ""))
+          (with-temp-file file (insert "alpha\nbeta\ngamma\n"))
+          (should (string-match-p
+                   "is empty (0 lines)"
+                   (json-parse-string
+                    (ellama-tools-lines-range-tool empty-file 1 10))))
+          (should (equal
+                   (json-parse-string
+                    (ellama-tools-lines-range-tool file 2 3 t))
+                   "2: beta\n3: gamma"))
+          (should (equal
+                   (json-parse-string
+                    (ellama-tools-lines-range-tool file 2 3 :false))
+                   "beta\ngamma")))
+      (when (file-exists-p empty-file) (delete-file empty-file))
+      (when (file-exists-p file) (delete-file file)))))
+
+(ert-deftest test-ellama-tools-ask-user-optional-variants-and-quit ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((noninteractive nil))
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (prompt &rest _args)
+                 (format "free:%s" (string-trim prompt)))))
+      (should (equal (ellama-tools-ask-user-tool "Your name?")
+                     "free:Your name?"))
+      (should (equal (ellama-tools-ask-user-tool "Your name?" "")
+                     "free:Your name?")))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt _choices &rest _args)
+                 (signal 'quit nil))))
+      (should (equal (ellama-tools-ask-user-tool "Pick?" '["a" "b"])
+                     "User cancelled the question.")))))
+
+(ert-deftest test-ellama-tools-directory-tree-org-safe-format ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-tree-org-" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name ".github" dir))
+          (make-directory (expand-file-name "deps" dir))
+          (with-temp-file (expand-file-name "README.org" dir) (insert "hi"))
+          (let ((tree (ellama-tools-directory-tree-tool dir nil 1 t)))
+            (should (string-match-p "├─ \\.github/" tree))
+            (should (string-match-p "├─ README\\.org" tree))
+            (should (string-match-p "└─ deps/" tree))
+            (should-not (string-match-p "^[[:space:]]*|-" tree))
+            (should-not (string-match-p "`-" tree))
+            (should (equal (string-trim-right
+                            (ellama--translate-markdown-to-org-builtin tree) "\n")
+                           (string-trim-right tree "\n")))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
+
+(ert-deftest test-ellama-tools-shell-process-send-newline-tail-and-wait-hint ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0))
+    (unwind-protect
+        (let ((start-box (list nil))
+              (cmd "python3 -u -c 'import sys; print(\"READY\"); print(\"LINE2\"); sys.stdout.flush(); line = sys.stdin.readline().strip(); print(\"ECHO:\" + line); sys.stdout.flush()'"))
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           cmd 0.25 t)
+          (should (string-match-p "READY" (ellama-test--wait-for-result start-box 3.0)))
+          ;; tail_lines without since_last reads last N lines of full buffer.
+          (let ((tail-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar tail-box res))
+             "read" "p1" nil 1)
+            (let ((tail-res (ellama-test--wait-for-result tail-box 2.0)))
+              (should (string-match-p "LINE2" tail-res))
+              (should-not (string-match-p "READY" tail-res))))
+          ;; wait_pattern on already-read output emits a hint on timeout.
+          (let ((hint-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar hint-box res))
+             "read" "p1" t nil 0.15 "READY")
+            (let ((hint-res (ellama-test--wait-for-result hint-box 2.0)))
+              (should (string-match-p "wait timed out" hint-res))
+              (should (string-match-p "already matches earlier output" hint-res))))
+          ;; send without trailing newline appends \n by default so readline wakes up.
+          (let ((send-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar send-box res))
+             "send" "p1" nil nil nil nil nil "ping")
+            (should (string-match-p "Sent 5 bytes to process p1"
+                                    (ellama-test--wait-for-result send-box 2.0))))
+          (let ((echo-box (list nil)))
+            (ellama-tools-shell-process-tool
+             (lambda (res) (setcar echo-box res))
+             "read" "p1" t nil 3.0 "ECHO:ping")
+            (should (string-match-p "ECHO:ping"
+                                    (ellama-test--wait-for-result echo-box 4.0)))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-dlp-skips-decision-for-safe-process-and-mandatory-unsandboxed ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-irreversible-enabled t)
+         (ellama-tools-use-srt t)
+         (ellama-tools-allow-unsandboxed-commands t)
+         (decision-calls 0)
+         (sp-tool (cl-find "shell_process" ellama-tools-available
+                           :key #'llm-tool-name :test #'equal))
+         (sc-tool (cl-find "shell_command" ellama-tools-available
+                           :key #'llm-tool-name :test #'equal))
+         (sp-plist (list :name "shell_process"
+                         :function #'ellama-tools-shell-process-tool
+                         :async t
+                         :args (llm-tool-args sp-tool)))
+         (sc-plist (list :name "shell_command"
+                         :function #'ellama-tools-shell-command-tool
+                         :async t
+                         :args (llm-tool-args sc-tool))))
+    (cl-letf (((symbol-function 'ellama-tools-dlp--irreversible-decision-check)
+               (lambda (context _details)
+                 (when (ellama-tools-dlp--irreversible-scan-p context)
+                   (setq decision-calls (1+ decision-calls)))
+                 nil)))
+      ;; shell_process list/read/stop skip irreversible decision model.
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "list"))
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "read" "p1"))
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "stop" "p1" nil nil nil nil nil nil nil "SIGKILL"))
+      (should (= decision-calls 0))
+      ;; shell_process send still runs irreversible check.
+      (ellama-tools--dlp-input-decision sp-plist (list #'ignore "send" "p1" nil nil nil nil nil "ping"))
+      (should (= decision-calls 1))
+      ;; shell_command with mandatory no_sandbox=t defers decision to user confirmation.
+      (ellama-tools--dlp-input-decision sc-plist (list #'ignore "ixtty open --unsandboxed -- python3 -q" 15 nil t "test"))
+      (should (= decision-calls 1))
+      ;; Normal sandboxed shell_command still runs irreversible check.
+      (ellama-tools--dlp-input-decision sc-plist (list #'ignore "echo hi" 5 nil nil nil))
+      (should (= decision-calls 2)))))
+
+(ert-deftest test-ellama-tools-list-processes-shows-active-fg-and-caps-bg-wait ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools-shell-command-default-timeout 0.2)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--active-shell-commands nil)
+        (ellama-tools--next-process-id 0)
+        (start-box (list nil)))
+    (unwind-protect
+        (progn
+          ;; Explicit background=t with large timeout=60 caps initial wait to default (0.2s).
+          ;; Multiline command must still render as a single line in *Ellama Processes*.
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           "echo line1\nsleep 10" 60 t)
+          ;; Before promotion, active command is immediately visible in *Ellama Processes*.
+          (should (eq ellama-tools-process-list-display-function #'pop-to-buffer))
+          (let ((displayed nil))
+            (let ((ellama-tools-process-list-display-function
+                   (lambda (buf) (setq displayed buf))))
+              (ellama-tools-list-processes))
+            (should (eq displayed (get-buffer "*Ellama Processes*"))))
+          (with-current-buffer "*Ellama Processes*"
+            (should (derived-mode-p 'ellama-tools-processes-mode))
+            (should (derived-mode-p 'tabulated-list-mode))
+            (should (string-match-p "fg[ \t]+running[ \t]+off" (buffer-string)))
+            (should (string-match-p "echo line1 sleep 10" (buffer-string)))
+            ;; Exactly 1 data row (header is in header-line-format, no embedded newlines).
+            (should (= (count-lines (point-min) (point-max)) 1))
+            (should (eq (key-binding (kbd "n")) #'next-line))
+            (should (eq (key-binding (kbd "p")) #'previous-line))
+            (should (eq (key-binding (kbd "k")) #'ellama-tools--processes-stop-at-point))
+            (goto-char (point-min))
+            (search-forward "running")
+            (should (eq (get-text-property (match-beginning 0) 'face) 'success)))
+          ;; Promotes to p1 promptly (~0.2s, not 60s).
+          (let ((res (ellama-test--wait-for-result start-box 2.0)))
+            (should (stringp res))
+            (should (string-match-p "Process p1 is still running in the background after 0\\.2 seconds" res)))
+          (should (null ellama-tools--active-shell-commands))
+          (let ((ellama-tools-process-list-display-function #'ignore))
+            (ellama-tools-list-processes))
+          (let ((switched nil))
+            (with-current-buffer "*Ellama Processes*"
+              (should-not (string-match-p "^[ \t]*fg " (buffer-string)))
+              (should (string-match-p "p1[ \t]+running[ \t]+off" (buffer-string)))
+              ;; Point starts on the first data row; RET opens output in same window.
+              (should (eq (key-binding (kbd "RET"))
+                          #'ellama-tools--processes-view-output))
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq switched buf)
+                           (set-buffer buf))))
+                (ellama-tools--processes-view-output)))
+            (should (eq switched (get-buffer "*Ellama Process Output: p1*"))))
+          (with-current-buffer "*Ellama Process Output: p1*"
+            (should (derived-mode-p 'ellama-tools-output-mode))
+            (should buffer-read-only)
+            (should (eq (key-binding (kbd "l")) #'ellama-tools--output-back-to-list))
+            (should (string-match-p "Command:   echo line1\nsleep 10" (buffer-string)))
+            (should (string-match-p "Status:    running" (buffer-string)))
+            (goto-char (point-min))
+            (should (eq (get-text-property (point) 'face) 'font-lock-keyword-face))
+            ;; Pressing `l' returns to *Ellama Processes* in the same window.
+            (let ((returned nil))
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq returned buf)
+                           (set-buffer buf))))
+                (ellama-tools--output-back-to-list))
+              (should (eq returned (get-buffer "*Ellama Processes*")))))
+          ;; Pressing `k' on p1 stops the background process.
+          (with-current-buffer "*Ellama Processes*"
+            (goto-char (point-min))
+            (ellama-tools--processes-stop-at-point))
+          (let ((deadline (+ (float-time) 2.0))
+                (entry (gethash "p1" ellama-tools--processes)))
+            (while (and (< (float-time) deadline)
+                        (ellama-tools--process-entry-live-p entry))
+              (accept-process-output nil 0.02))
+            (should-not (ellama-tools--process-entry-live-p entry))))
+      (ellama-tools--cleanup-all-processes)
+      (when (get-buffer "*Ellama Process Output: p1*")
+        (kill-buffer "*Ellama Process Output: p1*"))
+      (when (get-buffer "*Ellama Processes*")
+        (kill-buffer "*Ellama Processes*")))))
+
+(ert-deftest test-ellama-tools-list-subagents-and-view-output ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools--subagents (make-hash-table :test 'equal))
+         (ellama-tools--next-subagent-id 0)
+         (ellama--active-session-states (make-hash-table :test 'equal))
+         (worker-buf (generate-new-buffer " *test-subagent-buf*"))
+         (session (make-ellama-session
+                   :id "sub-display"
+                   :extra (list :uid "sub-uid-1"
+                                :subagent t
+                                :role "explorer"
+                                :task-completed nil
+                                :step-count 2
+                                :max-steps 15))))
+    (unwind-protect
+        (progn
+          (with-current-buffer worker-buf
+            (insert "Subagent trace line 1\nSubagent trace line 2\n")
+            (goto-char (point-min)))
+          (ellama-tools--register-subagent
+           session worker-buf "explorer" "parent-1" "Inspect auth token flow")
+          (let ((displayed nil))
+            (should (eq ellama-tools-subagent-list-display-function #'pop-to-buffer))
+            (let ((ellama-tools-subagent-list-display-function
+                   (lambda (buf) (setq displayed buf))))
+              (ellama-tools-list-subagents))
+            (should (eq displayed (get-buffer "*Ellama Subagents*"))))
+          (let ((pop-action nil))
+            (cl-letf (((symbol-function 'pop-to-buffer)
+                       (lambda (_buf &optional action &rest _)
+                         (setq pop-action action))))
+              (let ((ellama-tools-subagent-list-display-function
+                     #'display-buffer-same-window))
+                (ellama-tools-list-subagents)))
+            (should (equal pop-action (list #'display-buffer-same-window))))
+          (let ((switched nil))
+            (with-current-buffer "*Ellama Subagents*"
+              (should (derived-mode-p 'ellama-tools-subagents-mode))
+              (should (derived-mode-p 'tabulated-list-mode))
+              (should (string-match-p
+                       "s1[ \t]+running[ \t]+explorer[ \t]+2/15[ \t]+parent-1[ \t]+Inspect auth token flow"
+                       (buffer-string)))
+              (goto-char (point-min))
+              (search-forward "running")
+              (should (eq (get-text-property (match-beginning 0) 'face) 'success))
+              (goto-char (point-min))
+              (search-forward "s1")
+              (should (eq (key-binding (kbd "f")) #'ellama-tools--subagents-toggle-filter))
+              (should (eq (key-binding (kbd "a")) #'ellama-tools--subagents-show-all))
+              (should (eq (key-binding (kbd "k")) #'ellama-tools--subagents-cancel-at-point))
+              (should (eq (key-binding (kbd "n")) #'next-line))
+              (should (eq (key-binding (kbd "p")) #'previous-line))
+              (should (eq (key-binding (kbd "RET"))
+                          #'ellama-tools--subagents-view-output))
+              ;; Live session opens directly in the same window and moves to end for auto-scroll.
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq switched buf)
+                           (set-buffer buf))))
+                (ellama-tools--subagents-view-output)))
+            (should (eq switched worker-buf))
+            (with-current-buffer worker-buf
+              (should (= (point) (point-max)))))
+          ;; After completion and buffer kill, RET falls back to read-only output buffer.
+          (let ((cb (ellama-tools--make-subagent-result-callback #'ignore session)))
+            (funcall cb "Final summary OK"))
+          (setf (ellama-session-extra session)
+                (plist-put (copy-sequence (ellama-session-extra session))
+                           :task-completed t))
+          (kill-buffer worker-buf)
+          (let ((switched nil))
+            (with-current-buffer "*Ellama Subagents*"
+              (goto-char (point-min))
+              (search-forward "s1")
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq switched buf)
+                           (set-buffer buf))))
+                (ellama-tools--subagents-view-output)))
+            (should (eq switched (get-buffer "*Ellama Subagent Output: s1*"))))
+          (with-current-buffer "*Ellama Subagent Output: s1*"
+            (should (derived-mode-p 'ellama-tools-output-mode))
+            (should buffer-read-only)
+            (should (eq (key-binding (kbd "l")) #'ellama-tools--output-back-to-list))
+            (should (string-match-p "Session ID: sub-uid-1" (buffer-string)))
+            (should (string-match-p "Status:     done" (buffer-string)))
+            (should (string-match-p "Final summary OK" (buffer-string))))
+          ;; Switching to parent session works from subagent buffer, output buffer, and list buffer.
+          (let ((parent-buf (generate-new-buffer " *test-parent-session*"))
+                (sub-buf (generate-new-buffer " *test-live-sub*"))
+                (popped nil))
+            (unwind-protect
+                (progn
+                  (with-current-buffer sub-buf
+                    (setq-local ellama--current-session
+                                (make-ellama-session
+                                 :id "sub-live"
+                                 :extra (list :uid "sub-live-uid"
+                                              :subagent t
+                                              :parent-session "parent-1"
+                                              :max-steps 12))))
+                  (cl-letf (((symbol-function 'ellama-get-session-buffer)
+                             (lambda (id)
+                               (when (equal id "parent-1") parent-buf)))
+                            ((symbol-function 'pop-to-buffer)
+                             (lambda (buf &rest _) (setq popped buf))))
+                    (with-current-buffer sub-buf
+                      (ellama-tools-switch-to-parent-session)
+                      (should (eq popped parent-buf)))
+                    (setq popped nil)
+                    (with-current-buffer "*Ellama Subagent Output: s1*"
+                      (ellama-tools-switch-to-parent-session)
+                      (should (eq popped parent-buf)))
+                    (setq popped nil)
+                    (with-current-buffer "*Ellama Subagents*"
+                      (goto-char (point-min))
+                      (search-forward "s1")
+                      (ellama-tools-switch-to-parent-session)
+                      (should (eq popped parent-buf)))
+                    ;; Pre-existing live subagent buffer is auto-discovered on refresh,
+                    ;; and `f' toggles filtering by current parent session.
+                    (let ((other-session (make-ellama-session
+                                          :id "other-sub"
+                                          :extra (list :uid "other-sub-uid"
+                                                       :subagent t
+                                                       :role "coder"
+                                                       :parent-session "parent-2"
+                                                       :max-steps 10))))
+                      (ellama-tools--register-subagent
+                       other-session nil "coder" "parent-2" "Unrelated session task"))
+                    (let ((ellama-tools-subagent-list-display-function #'ignore))
+                      (with-current-buffer sub-buf
+                        (ellama-tools-list-subagents)))
+                    (with-current-buffer "*Ellama Subagents*"
+                      (should (string-match-p
+                               "s3[ \t]+running[ \t]+general[ \t]+0/12[ \t]+parent-1[ \t]+sub-live"
+                               (buffer-string)))
+                      (should (string-match-p "parent-2" (buffer-string)))
+                      ;; Toggle filter ON: hides parent-2, keeps parent-1 subagents.
+                      (ellama-tools--subagents-toggle-filter)
+                      (should (string-match-p "parent-1" (buffer-string)))
+                      (should-not (string-match-p "parent-2" (buffer-string)))
+                      ;; Toggle filter OFF via `a' (show all): shows all again.
+                      (ellama-tools--subagents-show-all)
+                      (should (string-match-p "parent-2" (buffer-string)))
+                      ;; Pressing `k' cancels a running subagent, cancels its request,
+                      ;; cleans up its session processes, and fires its parent callback.
+                      (let ((cancel-called nil)
+                            (cleaned-key nil)
+                            (cb-result nil))
+                        (setf (ellama-session-extra
+                               (buffer-local-value 'ellama--current-session sub-buf))
+                              (plist-put
+                               (copy-sequence
+                                (ellama-session-extra
+                                 (buffer-local-value 'ellama--current-session sub-buf)))
+                               :result-callback
+                               (lambda (res) (setq cb-result res))))
+                        (cl-letf (((symbol-function 'ellama--cancel-current-request)
+                                   (lambda (&rest _) (setq cancel-called (current-buffer))))
+                                  ((symbol-function 'ellama-tools--cleanup-session-processes)
+                                   (lambda (key) (setq cleaned-key key))))
+                          (goto-char (point-min))
+                          (search-forward "s3")
+                          (ellama-tools--subagents-cancel-at-point))
+                        (should (eq cancel-called sub-buf))
+                        (should (equal cleaned-key "sub-live-uid"))
+                        (should (equal cb-result "Subagent cancelled by user."))
+                        (should (string-match-p "s3[ \t]+cancelled" (buffer-string)))))))
+              (when (buffer-live-p parent-buf) (kill-buffer parent-buf))
+              (when (buffer-live-p sub-buf) (kill-buffer sub-buf)))))
+      (when (buffer-live-p worker-buf) (kill-buffer worker-buf))
+      (when (get-buffer "*Ellama Subagent Output: s1*")
+        (kill-buffer "*Ellama Subagent Output: s1*"))
+      (when (get-buffer "*Ellama Subagents*")
+        (kill-buffer "*Ellama Subagents*")))))
+
+(ert-deftest test-ellama-tools-grep-rg-ignores-ambient-parent-gitignore ()
+  (ellama-test--ensure-local-ellama-tools)
+  (skip-unless (executable-find "rg"))
+  (let* ((parent (make-temp-file "ellama-rg-parent-" t))
+         (plain-child (expand-file-name "plain" parent))
+         (git-child (expand-file-name "repo" parent))
+         (ellama-tools-grep-backend 'rg))
+    (unwind-protect
+        (progn
+          ;; Parent git repo ignores everything (e.g. ~/.emacs.d/.gitignore -> "*").
+          (make-directory (expand-file-name ".git" parent) t)
+          (with-temp-file (expand-file-name ".gitignore" parent)
+            (insert "*\n"))
+          ;; Case 1: non-git subdirectory under git-ignored parent must still match.
+          (make-directory plain-child t)
+          (with-temp-file (expand-file-name "hit.txt" plain-child)
+            (insert "needle_match_here\n"))
+          (let ((res (ellama-tools-grep-tool plain-child "needle_match_here")))
+            (should (string-match-p "hit\\.txt" res)))
+          ;; Case 2: nested git repo still respects its own .gitignore.
+          (make-directory (expand-file-name ".git" git-child) t)
+          (with-temp-file (expand-file-name ".gitignore" git-child)
+            (insert "skip.txt\n"))
+          (with-temp-file (expand-file-name "hit.txt" git-child)
+            (insert "needle_match_here\n"))
+          (with-temp-file (expand-file-name "skip.txt" git-child)
+            (insert "needle_match_here\n"))
+          (let ((res (ellama-tools-grep-tool git-child "needle_match_here")))
+            (should (string-match-p "hit\\.txt" res))
+            (should-not (string-match-p "skip\\.txt" res))))
+      (delete-directory parent t))))
+
+(ert-deftest test-ellama-tools-shell-process-session-isolation-and-parent-access ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (parent-sess (make-ellama-session :id "parent" :extra (list :uid "parent-uid")))
+         (sub-sess (make-ellama-session
+                    :id "sub"
+                    :extra (list :uid "sub-uid"
+                                 :subagent t
+                                 :parent-session "parent-uid")))
+         (other-sess (make-ellama-session :id "other" :extra (list :uid "other-uid")))
+         (sub-buf (generate-new-buffer " *test-sub-proc*"))
+         (parent-buf (generate-new-buffer " *test-parent-proc*"))
+         (sub-proc (start-file-process "sub-cat" sub-buf "/bin/cat"))
+         (parent-proc (start-file-process "parent-cat" parent-buf "/bin/cat"))
+         (call-proc
+          (lambda (sess &rest args)
+            (let ((box (list nil)))
+              (cl-letf (((symbol-function 'ellama-tools--active-session) (lambda () sess)))
+                (apply #'ellama-tools-shell-process-tool
+                       (lambda (res) (setcar box res))
+                       args))
+              (car box)))))
+    (unwind-protect
+        (progn
+          (ellama-tools--register-background-process sub-proc sub-buf "cat" default-directory sub-sess)
+          (ellama-tools--register-background-process parent-proc parent-buf "cat" default-directory parent-sess)
+          ;; Unrelated session cannot list, read, send, or stop p1.
+          (should (equal (funcall call-proc other-sess "list") "No managed background processes."))
+          (should (string-match-p "Unknown process id" (funcall call-proc other-sess "read" "p1")))
+          (should (string-match-p "Unknown process id" (funcall call-proc other-sess "send" "p1" nil nil nil nil nil "hi")))
+          (should (string-match-p "Unknown process id" (funcall call-proc other-sess "stop" "p1")))
+          ;; Subagent cannot access parent's process p2.
+          (should (string-match-p "Unknown process id" (funcall call-proc sub-sess "read" "p2")))
+          (should (string-match-p "Unknown process id" (funcall call-proc sub-sess "stop" "p2")))
+          ;; Parent can list, read, send, and stop its child subagent's process p1.
+          (let ((plist-out (funcall call-proc parent-sess "list")))
+            (should (string-match-p "p1" plist-out))
+            (should (string-match-p "p2" plist-out)))
+          (should (string-match-p "Sent .* to process p1"
+                                  (funcall call-proc parent-sess "send" "p1" nil nil nil nil nil "hello")))
+          (should (string-match-p "Sent SIGTERM to process p1"
+                                  (funcall call-proc parent-sess "stop" "p1" nil nil nil nil nil nil nil "SIGTERM"))))
+      (ellama-tools--cleanup-all-processes)
+      (dolist (p (list sub-proc parent-proc))
+        (when (process-live-p p) (delete-process p)))
+      (dolist (b (list sub-buf parent-buf))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest test-ellama-tools-shell-process-evicts-finished-beyond-limit ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools-process-max-finished 1)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (b1 (generate-new-buffer " *evict-1*"))
+         (b2 (generate-new-buffer " *evict-2*"))
+         (p1 (start-file-process "ev1" b1 "/bin/sh" "-c" "echo one"))
+         (p2 nil))
+    (unwind-protect
+        (progn
+          (let ((e1 (ellama-tools--register-background-process p1 b1 "echo one" default-directory nil)))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (< (float-time) deadline)
+                          (null (plist-get e1 :finished-at)))
+                (accept-process-output nil 0.02)))
+            (should (gethash "p1" ellama-tools--processes))
+            (should (buffer-live-p (plist-get e1 :buffer)))
+            ;; Start and finish a second process -> p1 should be evicted and its buffer killed.
+            (setq p2 (start-file-process "ev2" b2 "/bin/sh" "-c" "echo two"))
+            (let ((e2 (ellama-tools--register-background-process p2 b2 "echo two" default-directory nil)))
+              (let ((deadline (+ (float-time) 2.0)))
+                (while (and (< (float-time) deadline)
+                            (null (plist-get e2 :finished-at)))
+                  (accept-process-output nil 0.02)))
+              (should-not (gethash "p1" ellama-tools--processes))
+              (should-not (buffer-live-p (plist-get e1 :buffer)))
+              (should (gethash "p2" ellama-tools--processes))
+              (should (buffer-live-p (plist-get e2 :buffer))))))
+      (ellama-tools--cleanup-all-processes)
+      (dolist (b (list b1 b2))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest test-ellama-tools-shell-process-error-branches-and-utf8-bytes ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (call-proc
+          (lambda (&rest args)
+            (let ((box (list nil)))
+              (apply #'ellama-tools-shell-process-tool
+                     (lambda (res) (setcar box res))
+                     args)
+              (car box)))))
+    (unwind-protect
+        (progn
+          (should (string-match-p "Missing required `id'" (funcall call-proc "read")))
+          (should (string-match-p "Missing required `id'" (funcall call-proc "send")))
+          (should (string-match-p "Missing required `id'" (funcall call-proc "stop")))
+          (should (string-match-p "Unknown process id" (funcall call-proc "read" "p99")))
+          (should (string-match-p "Unknown process id" (funcall call-proc "send" "p99")))
+          (should (string-match-p "Unknown process id" (funcall call-proc "stop" "p99")))
+          (should (string-match-p "Unknown action" (funcall call-proc "bogus")))
+          (let* ((buf (generate-new-buffer " *utf8-cat*"))
+                 (proc (start-file-process "utf8-cat" buf "/bin/cat")))
+            (ellama-tools--register-background-process proc buf "cat" default-directory nil)
+            (should (string-match-p "Invalid signal"
+                                    (funcall call-proc "stop" "p1" nil nil nil nil nil nil nil "SIGBOGUS")))
+            ;; "привет" is 12 UTF-8 bytes + newline = 13 bytes (not 7 chars).
+            (let ((res (funcall call-proc "send" "p1" nil nil nil nil nil "привет" t)))
+              (should (string-match-p "Sent 13 bytes and EOF to process p1" res)))
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (< (float-time) deadline) (process-live-p proc))
+                (accept-process-output nil 0.02)))
+            (should (string-match-p "is no longer running"
+                                    (funcall call-proc "send" "p1" nil nil nil nil nil "more")))
+            (should (string-match-p "has already stopped"
+                                    (funcall call-proc "stop" "p1")))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-shell-process-stop-escalation-and-timer-cleanup ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (buf (generate-new-buffer " *int-ignore*"))
+         (proc (start-file-process
+                "int-ignore" buf "/bin/sh" "-c" "trap '' INT; echo READY; sleep 30")))
+    (unwind-protect
+        (let ((entry (ellama-tools--register-background-process
+                      proc buf "trap '' INT; sleep 30" default-directory nil)))
+          ;; Wait for shell to install the INT trap.
+          (let ((deadline (+ (float-time) 2.0)))
+            (while (and (< (float-time) deadline)
+                        (not (string-match-p "READY" (ellama-tools--process-peek-output entry nil))))
+              (accept-process-output nil 0.02)))
+          ;; Send SIGINT; process ignores SIGINT and must be killed by SIGTERM escalation (~1s).
+          (ellama-tools--stop-process-entry entry 'SIGINT)
+          (should (plist-get entry :stop-timers))
+          (let ((deadline (+ (float-time) 3.5)))
+            (while (and (< (float-time) deadline) (process-live-p proc))
+              (accept-process-output nil 0.05)))
+          (should-not (process-live-p proc))
+          (should (null (plist-get entry :stop-timers))))
+      (ellama-tools--cleanup-all-processes)
+      (when (process-live-p proc) (delete-process proc))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest test-ellama-tools-shell-process-trim-buffer-updates-read-pos ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-process-max-output-bytes 4096)
+         (buf (generate-new-buffer " *trim-test*"))
+         (entry (list :id "p1" :buffer buf :read-pos 1))
+         (chunk1 (concat (make-string 2500 ?a) "\n"))
+         (chunk2 (concat (make-string 3000 ?b) "\nTAIL_MARKER\n")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (insert chunk1))
+          (should (equal (ellama-tools--process-raw-output entry t)
+                         (string-trim-right chunk1 "\n")))
+          ;; Append enough output to exceed the 4096-byte floor and trigger trimming.
+          (with-current-buffer buf
+            (goto-char (point-max))
+            (insert chunk2))
+          (ellama-tools--process-trim-buffer entry)
+          (with-current-buffer buf
+            (should (<= (buffer-size) 4096)))
+          ;; Incremental read must still return the newest tail accurately.
+          (let ((delta (ellama-tools--process-raw-output entry t)))
+            (should (string-match-p "TAIL_MARKER" delta))
+            (should-not (string-match-p "aaaa" delta))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest test-ellama-tools-shell-process-session-buffer-kill-stops-processes ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt nil)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (sbuf (generate-new-buffer " *test-session-kill*"))
+         (sess (make-ellama-session :id "sess-kill" :extra (list :uid "sess-kill-uid")))
+         (pbuf (generate-new-buffer " *test-session-proc*"))
+         (proc (start-file-process "sess-sleep" pbuf "/bin/sleep" "30")))
+    (unwind-protect
+        (progn
+          (with-current-buffer sbuf
+            (setq-local ellama--current-session sess))
+          (cl-letf (((symbol-function 'ellama-get-session-buffer)
+                     (lambda (id) (when (equal id "sess-kill-uid") sbuf))))
+            (ellama-tools--register-background-process proc pbuf "sleep 30" default-directory sess))
+          (should (process-live-p proc))
+          (kill-buffer sbuf)
+          (let ((deadline (+ (float-time) 2.5)))
+            (while (and (< (float-time) deadline) (process-live-p proc))
+              (accept-process-output nil 0.02)))
+          (should-not (process-live-p proc)))
+      (ellama-tools--cleanup-all-processes)
+      (when (process-live-p proc) (delete-process proc))
+      (when (buffer-live-p sbuf) (kill-buffer sbuf))
+      (when (buffer-live-p pbuf) (kill-buffer pbuf)))))
+
+(ert-deftest test-ellama-tools-shell-process-unsandboxed-send-requires-approval ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-use-srt t)
+         (ellama-tools-allow-unsandboxed-commands t)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (pbuf (generate-new-buffer " *unsandboxed-cat*"))
+         (proc (start-file-process "unsandboxed-cat" pbuf "/bin/cat"))
+         (call-send
+          (lambda (input)
+            (let ((box (list nil)))
+              (ellama-tools-shell-process-tool
+               (lambda (res) (setcar box res))
+               "send" "p1" nil nil nil nil nil input)
+              (car box)))))
+    (unwind-protect
+        (progn
+          (ellama-tools--register-background-process proc pbuf "cat" default-directory nil t)
+          ;; Denied approval blocks sending input.
+          (cl-letf (((symbol-function 'ellama-tools--confirm-mandatory-detailed)
+                     (lambda (&rest _) 'rejected)))
+            (should (string-match-p "was denied" (funcall call-send "secret-cmd"))))
+          (accept-process-output proc 0.05)
+          (should (string-empty-p (with-current-buffer pbuf (buffer-string))))
+          ;; Timeout fails closed.
+          (cl-letf (((symbol-function 'ellama-tools--confirm-mandatory-detailed)
+                     (lambda (&rest _) 'timed-out)))
+            (should (string-match-p "Timed out.*fail-closed" (funcall call-send "secret-cmd"))))
+          ;; Approved sends input.
+          (cl-letf (((symbol-function 'ellama-tools--confirm-mandatory-detailed)
+                     (lambda (&rest _) 'approved)))
+            (should (string-match-p "Sent 6 bytes" (funcall call-send "hello")))))
+      (ellama-tools--cleanup-all-processes)
+      (when (process-live-p proc) (delete-process proc))
+      (when (buffer-live-p pbuf) (kill-buffer pbuf)))))
+
+(ert-deftest test-ellama-tools-shell-command-explicit-background-false-disables-promotion ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools-shell-command-timeout-action 'background)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--next-process-id 0)
+        (box (list nil)))
+    (unwind-protect
+        (progn
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar box res))
+           "sleep 10" 0.15 :json-false)
+          (let ((res (ellama-test--wait-for-result box 2.0)))
+            (should (stringp res))
+            (should (string-match-p "timed out" res))
+            (should (= (hash-table-count ellama-tools--processes) 0))))
+      (ellama-tools--cleanup-all-processes))))
+
+(ert-deftest test-ellama-tools-shell-command-background-records-backup-evidence ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-bg-backup-" t))
+         (default-directory dir)
+         (ellama-tools-use-srt nil)
+         (ellama-tools-shell-command-default-timeout 0.1)
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--next-process-id 0)
+         (ellama-tools--session-file-backups (make-hash-table :test 'eq))
+         (session (make-ellama-session :id "bg-bak" :extra (list :uid "bg-bak-uid")))
+         (box (list nil)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "data.txt" dir)
+            (insert "important\n"))
+          (cl-letf (((symbol-function 'ellama-tools--active-session) (lambda () session))
+                    ((symbol-function 'ellama-tools--command-argv)
+                     (lambda (shell switch cmd)
+                       (list shell switch (concat "sleep 0.25 && " cmd)))))
+            (ellama-tools-shell-command-tool
+             (lambda (res) (setcar box res))
+             "cp data.txt data.txt.bak" 0.1 t)
+            (let ((res (ellama-test--wait-for-result box 2.0)))
+              (should (string-match-p "still running in the background" res)))
+            ;; Wait for background process p1 sentinel to finish.
+            (let ((entry (gethash "p1" ellama-tools--processes))
+                  (deadline (+ (float-time) 2.5)))
+              (while (and (< (float-time) deadline)
+                          (null (plist-get entry :finished-at)))
+                (accept-process-output nil 0.02))
+              (should (eql (plist-get entry :exit-code) 0)))
+            ;; Backup evidence must be recorded after background exit 0.
+            (let ((ev (ellama-tools--file-overwrite-evidence
+                       (expand-file-name "data.txt" dir))))
+              (should (eq (plist-get ev :source) 'backup)))))
+      (ellama-tools--cleanup-all-processes)
+      (delete-directory dir t))))
 
 (provide 'test-ellama-tools)
 

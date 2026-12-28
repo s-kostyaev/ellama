@@ -141,6 +141,7 @@ Configuration
 * Session Compaction::
 * Image Input::
 * Audio Input::
+* Background Shell Processes and Search Tools::
 * Task Tool Subagents::
 * Plan-and-Act Agent Loop::
 * Edit Tool Shell Hooks::
@@ -202,6 +203,12 @@ Agent Skills
 * Directory Structure::
 * Creating a Skill::
 * How It Works::
+* Recommended CLI Tools and Skills::
+
+Recommended CLI Tools and Skills
+
+* External Runtime Dependencies::
+* External Companion Tool mq::
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -547,6 +554,26 @@ File: ellama.info,  Node: Tools and DLP,  Prev: Blueprints and Community Prompts
    • ‘ellama-tools-disable-all’: Disable all enabled tools
      simultaneously.  Use this command to reset the system to a minimal
      state, ensuring no tools are active.
+   • ‘ellama-tools-list-processes’: Display a ‘tabulated-list-mode’
+     buffer (‘ellama-tools-processes-mode’) listing active foreground
+     and managed background shell processes started by ‘shell_command’;
+     use ‘n~/~p’ to navigate, ‘RET’ to inspect output in
+     ‘ellama-tools-output-mode’ (‘l’ returns to the list), ‘k’ to stop a
+     running process, or ‘S’ to sort.
+   • ‘ellama-tools-stop-all-processes’: Stop all running managed
+     background shell processes across Ellama sessions.
+   • ‘ellama-tools-list-subagents’: Display a ‘tabulated-list-mode’
+     buffer (‘ellama-tools-subagents-mode’) listing active and completed
+     subagents started via ‘task’, ‘task_from_template’, or
+     ‘follow_up_task’ (with a ‘PARENT’ column); use ‘n~/~p’ to navigate,
+     ‘RET’ to switch to the live session buffer in the same window (or
+     ‘ellama-tools-output-mode’ summary if closed), ‘k’ to cancel a
+     running subagent, ‘^’ to jump to the parent session, ‘f’ to toggle
+     filtering by the current session, ‘a’ to show all subagents, or ‘S’
+     to sort.
+   • ‘ellama-tools-switch-to-parent-session’: Switch from a subagent
+     buffer, ‘*Ellama Subagent Output*’ buffer, or ‘*Ellama Subagents*’
+     line back to the parent Ellama session buffer.
    • ‘ellama-tools-dlp-show-incident-stats’: Show a summary buffer with
      recent DLP incident statistics.
    • ‘ellama-tools-dlp-clear-session-bypasses’: Clear session-scoped DLP
@@ -639,6 +666,7 @@ below is grouped by area so the common settings are easier to find.
 * Session Compaction::
 * Image Input::
 * Audio Input::
+* Background Shell Processes and Search Tools::
 * Task Tool Subagents::
 * Plan-and-Act Agent Loop::
 * Edit Tool Shell Hooks::
@@ -880,6 +908,29 @@ File: ellama.info,  Node: Tool Prompts and Edit Behavior,  Next: DLP and Irrever
      for tool operations.
    • ‘ellama-tools-shell-command-default-timeout’: Default timeout for
      shell command execution.
+   • ‘ellama-tools-shell-command-timeout-action’: Action when
+     ‘shell_command’ exceeds its timeout (‘background’, the default,
+     keeps it running as a managed background process accessible via
+     ‘shell_process’; ‘kill’ terminates the process).
+   • ‘ellama-tools-process-max-output-bytes’: Maximum output bytes
+     retained in each managed background process buffer before trimming
+     the oldest output (default 524288).
+   • ‘ellama-tools-process-max-finished’: Maximum number of exited
+     managed background processes kept in memory before older entries
+     are evicted and their raw output buffers are killed (default 20).
+   • ‘ellama-tools-process-list-display-function’: Function used by
+     ‘ellama-tools-list-processes’ to display the ‘*Ellama Processes*’
+     buffer.  Defaults to ‘pop-to-buffer’ (other window, selected); can
+     also be set to ‘switch-to-buffer’, ‘display-buffer’, or a
+     ‘display-buffer’ action function such as
+     ‘display-buffer-same-window’.
+   • ‘ellama-tools-grep-backend’: Search backend for ‘grep’ and
+     ‘grep_in_file’ (‘auto’ uses ‘rg’ when available and falls back to
+     ‘grep’; set to ‘rg’ or ‘grep’ to force one).
+   • ‘ellama-tools-directory-tree-ignore-dirs’: List of directory names
+     skipped by ‘directory_tree’ during recursive traversal (includes
+     ‘node_modules’, ‘_build’, ‘target’, ‘__pycache__’, ‘dist’, ‘.git’,
+     ‘.venv’, and ‘venv’).
 
 
 File: ellama.info,  Node: DLP and Irreversible Actions,  Next: Transient Menus Community Prompts and Diagnostics,  Prev: Tool Prompts and Edit Behavior,  Up: Option Reference
@@ -954,6 +1005,24 @@ File: ellama.info,  Node: Tool Access and Sandboxing,  Next: Task Templates Blue
 
    • ‘ellama-tools-allow-all’: Allow ‘ellama’ using all the tools
      without user confirmation.  Dangerous.  Use at your own risk.
+   • ‘ellama-tools-confirm-timeout’: Optional timeout in seconds for
+     tool confirmation prompts.  When set to a positive number,
+     unanswered prompts fall back to denying the call instead of
+     blocking the session indefinitely.
+   • ‘ellama-tools-mandatory-confirm-default-timeout’: Default timeout
+     in seconds (default 30) for mandatory user confirmation prompts
+     that cannot be bypassed by ‘ellama-tools-allow-all’ and default to
+     deny when unanswered.
+   • ‘ellama-tools-allow-unsandboxed-commands’: Allow ‘shell_command’ to
+     request running a single command outside ‘srt’ via its optional
+     ‘no_sandbox’ argument (default ‘t’).  Each request still goes
+     through mandatory user approval with a fail-closed timeout and
+     never interrupts running background processes.  Set to ‘nil’ to
+     reject all ‘no_sandbox’ requests without prompting.
+   • ‘ellama-tools-unsandboxed-confirm-timeout’: Fail-closed timeout in
+     seconds (default 30) for approving an unsandboxed ‘shell_command’.
+     Unanswered prompts auto-deny without touching other commands or
+     background processes.
    • ‘ellama-tools-allowed’: List of allowed ‘ellama’ tools.  Tools from
      this list will work without user confirmation.
    • ‘ellama-tools-trash-command’: Executable used by ‘trash_files’.
@@ -1059,6 +1128,12 @@ File: ellama.info,  Node: Agent and Subagent Loops,  Prev: Task Templates Bluepr
      ‘task’ tool.  The built-in ‘explorer’ and ‘coder’ roles include
      ‘session_file’ so a compacted sub-agent can recover details from
      its own live transcript.
+   • ‘ellama-tools-subagent-list-display-function’: Function used by
+     ‘ellama-tools-list-subagents’ to display the ‘*Ellama Subagents*’
+     buffer.  Defaults to ‘pop-to-buffer’ (other window, selected); can
+     also be set to ‘switch-to-buffer’, ‘display-buffer’, or a
+     ‘display-buffer’ action function such as
+     ‘display-buffer-same-window’.
 
 
 File: ellama.info,  Node: Session Provider Keys,  Next: Session Compaction,  Prev: Option Reference,  Up: Configuration
@@ -1214,7 +1289,7 @@ Tool calls can request image handling explicitly:
      }
 
 
-File: ellama.info,  Node: Audio Input,  Next: Task Tool Subagents,  Prev: Image Input,  Up: Configuration
+File: ellama.info,  Node: Audio Input,  Next: Background Shell Processes and Search Tools,  Prev: Image Input,  Up: Configuration
 
 4.5 Audio Input
 ===============
@@ -1337,9 +1412,50 @@ Stopping the recording adds the file to context, using
 or persistent.
 
 
-File: ellama.info,  Node: Task Tool Subagents,  Next: Plan-and-Act Agent Loop,  Prev: Audio Input,  Up: Configuration
+File: ellama.info,  Node: Background Shell Processes and Search Tools,  Next: Task Tool Subagents,  Prev: Audio Input,  Up: Configuration
 
-4.6 Task Tool Subagents
+4.6 Background Shell Processes and Search Tools
+===============================================
+
+Long-running ‘shell_command’ invocations are promoted to managed
+background processes on timeout by default
+(‘ellama-tools-shell-command-timeout-action’ defaults to ‘background’),
+or after a short capped wait when ‘background: true’ is passed
+explicitly (passing ‘background: false’ kills on timeout instead).
+Promoted processes return a process ID (such as ‘p1’) for the
+‘shell_process’ tool, which supports four actions:
+
+   • ‘list’: List managed processes belonging to the current session
+     (and its subagents).
+   • ‘read’: Read incremental (‘since_last: true’) or tailed
+     (‘tail_lines’) output, optionally waiting for ‘wait_pattern’ or
+     ‘wait_exit’ up to ‘wait_seconds’.
+   • ‘send’: Write stdin (‘input’, appending a newline by default unless
+     ‘newline: false’) and/or close stdin (‘eof: true’).  Sending stdin
+     to an unsandboxed host process requires the same fail-closed
+     mandatory approval as launching one.
+   • ‘stop’: Send ‘SIGINT’, ‘SIGTERM’, or ‘SIGKILL’ to the process and
+     its process group, escalating automatically if the process stays
+     alive.
+
+Access to ‘shell_process’ actions is scoped to the owning session, while
+a parent session may also inspect or clean up background processes
+started by its subagents.  Finished processes beyond
+‘ellama-tools-process-max-finished’ are evicted FIFO and their raw
+output buffers are killed.
+
+The ‘grep’ and ‘grep_in_file’ tools search literal text by default
+(‘regex: false’) so characters such as ‘.’, ‘[’, ‘(’, or ‘$’ match
+literally unless ‘regex: true’ is requested.  With
+‘ellama-tools-grep-backend’ set to ‘auto’ (the default), Ellama uses
+ripgrep (‘rg’) when available—respecting ‘.gitignore’ files inside the
+target directory while ignoring ambient parent ‘.gitignore’ files
+(‘--no-ignore-parent’)—and falls back to ‘grep’ otherwise.
+
+
+File: ellama.info,  Node: Task Tool Subagents,  Next: Plan-and-Act Agent Loop,  Prev: Background Shell Processes and Search Tools,  Up: Configuration
+
+4.7 Task Tool Subagents
 =======================
 
 Ellama provides three tools for working with asynchronous sub-agents.
@@ -1448,7 +1564,7 @@ it started, and sub-agents cannot call ‘follow_up_task’ themselves.
 
 File: ellama.info,  Node: Plan-and-Act Agent Loop,  Next: Edit Tool Shell Hooks,  Prev: Task Tool Subagents,  Up: Configuration
 
-4.7 Plan-and-Act Agent Loop
+4.8 Plan-and-Act Agent Loop
 ===========================
 
 ‘ellama-plan-and-act’ runs a local agent in the current Ellama chat
@@ -1499,7 +1615,7 @@ canonical state is the session state used by the continuation handler.
 
 File: ellama.info,  Node: Edit Tool Shell Hooks,  Next: DLP for Tool Input/Output,  Prev: Plan-and-Act Agent Loop,  Up: Configuration
 
-4.8 Edit Tool Shell Hooks
+4.9 Edit Tool Shell Hooks
 =========================
 
 Projects can define shell commands that run around mutating edit tools:
@@ -1548,8 +1664,8 @@ and is not scanned by tool output DLP.
 
 File: ellama.info,  Node: DLP for Tool Input/Output,  Next: SRT Filesystem Policy for Tools,  Prev: Edit Tool Shell Hooks,  Up: Configuration
 
-4.9 DLP for Tool Input/Output
-=============================
+4.10 DLP for Tool Input/Output
+==============================
 
 Ellama's data loss prevention (DLP) checks tool arguments before
 execution and scans tool output before returning it to the model.  It
@@ -1755,8 +1871,8 @@ Example:
 
 File: ellama.info,  Node: How Ellama handles findings,  Next: The irreversible-action decision model,  Up: DLP for Tool Input/Output
 
-4.9.1 How Ellama handles findings
----------------------------------
+4.10.1 How Ellama handles findings
+----------------------------------
 
 An input ‘block’ stops the call.  An input ‘warn’ asks before running
 it.  For output, ‘block’ returns a denial and ‘redact’ replaces the
@@ -1782,8 +1898,8 @@ interactive session.
 
 File: ellama.info,  Node: The irreversible-action decision model,  Next: File overwrites and backups,  Prev: How Ellama handles findings,  Up: DLP for Tool Input/Output
 
-4.9.2 The irreversible-action decision model
---------------------------------------------
+4.10.2 The irreversible-action decision model
+---------------------------------------------
 
 Ellama first checks the arguments locally.  It applies the irreversible
 policy to known risks such as a direct ‘rm’ with recognized options and
@@ -1885,8 +2001,8 @@ supplies no separate signal for provider-side truncation or abstention.
 
 File: ellama.info,  Node: File overwrites and backups,  Next: Moving files to the trash,  Prev: The irreversible-action decision model,  Up: DLP for Tool Input/Output
 
-4.9.3 File overwrites and backups
----------------------------------
+4.10.3 File overwrites and backups
+----------------------------------
 
 For built-in file edits and supported literal shell redirections, Ellama
 accepts three kinds of local recovery evidence.
@@ -1930,8 +2046,8 @@ reports an incomplete scan, split the edit first.
 
 File: ellama.info,  Node: Moving files to the trash,  Prev: File overwrites and backups,  Up: DLP for Tool Input/Output
 
-4.9.4 Moving files to the trash
--------------------------------
+4.10.4 Moving files to the trash
+--------------------------------
 
 Use ‘trash_files’ when you want to be able to recover a removed file.
 Ellama chooses a backend through ‘ellama-tools-trash-command’.
@@ -2141,7 +2257,7 @@ Troubleshooting:
 
 File: ellama.info,  Node: SRT Filesystem Policy for Tools,  Prev: DLP for Tool Input/Output,  Up: Configuration
 
-4.10 SRT Filesystem Policy for Tools
+4.11 SRT Filesystem Policy for Tools
 ====================================
 
 When ‘ellama-tools-use-srt’ is non-nil, the ‘srt’ settings file is the
@@ -2694,6 +2810,7 @@ model reads the full instructions when it chooses a skill.
 * Directory Structure::
 * Creating a Skill::
 * How It Works::
+* Recommended CLI Tools and Skills::
 
 
 File: ellama.info,  Node: Directory Structure,  Next: Creating a Skill,  Up: Agent Skills
@@ -2737,7 +2854,7 @@ The ‘SKILL.md’ file must include YAML frontmatter:
      To extract text from a PDF...
 
 
-File: ellama.info,  Node: How It Works,  Prev: Creating a Skill,  Up: Agent Skills
+File: ellama.info,  Node: How It Works,  Next: Recommended CLI Tools and Skills,  Prev: Creating a Skill,  Up: Agent Skills
 
 9.3 How It Works
 ================
@@ -2748,6 +2865,126 @@ File: ellama.info,  Node: How It Works,  Prev: Creating a Skill,  Up: Agent Skil
      into the system prompt.
    • *Activation*: The LLM loads ‘SKILL.md’ content via ‘read_file’ when
      needed.
+
+
+File: ellama.info,  Node: Recommended CLI Tools and Skills,  Prev: How It Works,  Up: Agent Skills
+
+9.4 Recommended CLI Tools and Skills
+====================================
+
+Ellama keeps its built-in toolset intentionally small so tool schemas do
+not crowd the context window.  For specialized workflows (interactive
+terminals, browser UI verification, web/local research, and
+structure-first document querying), pair ‘shell_command’ with dedicated
+native CLI tools and their ‘SKILL.md’ instructions.
+
+The five companion OCaml CLIs below ship as prebuilt binaries (no OCaml
+toolchain required) with bundled skills:
+
+   • ixtty (https://github.com/s-kostyaev/ixtty) (skill: ‘ixtty’):
+     ‘libvterm’-backed PTY and TUI inspection CLI for interactive
+     programs (‘curses’, ‘emacs -nw’, ‘pdb’, REPLs, debuggers).
+     Supports structured keys, styled screen snapshots, resize/reflow
+     checks, ‘handoff~/~attach’ for passwords or 2FA, and host-approved
+     ‘--unsandboxed’ sessions via ‘shell_command’ with
+     ‘no_sandbox=true’.
+   • ixprobe (https://github.com/s-kostyaev/ixprobe) (skill: ‘ixprobe’):
+     Chrome DevTools Protocol CLI for inspecting and verifying live web
+     pages and frontend apps (accessibility snapshots, clicks/forms,
+     screenshots, uploads and downloads, and visible-window login
+     handoff) without heavy browser MCP schemas.
+   • sandwalk (https://github.com/s-kostyaev/sandwalk) and ‘swq’
+     (skills: ‘swq’, ‘deep-research’): deterministic stateless
+     web/local/Info search and fetch (‘swq’), plus durable multi-step
+     research with immutable snapshots, exact excerpts, and interruption
+     recovery (‘deep-research’).
+   • oq (https://github.com/s-kostyaev/oq) (skill: ‘oq’): deterministic,
+     structure-first querying for Org-mode files and directories
+     (headings, sections, TODOs, properties, tables) so agents extract
+     only relevant sections instead of loading entire files.
+   • texiq (https://github.com/s-kostyaev/texiq) (skill: ‘texiq’):
+     structure-first querying of installed GNU Info manuals (Emacs,
+     Elisp, Org, GCC, and more), including ‘--emacs’ to reuse the active
+     Emacs ‘Info-directory-list’.
+
+Install all five via the shared Homebrew tap (macOS Apple Silicon and
+Linux x86_64) or download platform archives from each project's GitHub
+Releases:
+
+     brew tap s-kostyaev/tap
+     # Newer Homebrew versions may require trusting third-party taps once:
+     brew trust s-kostyaev/tap
+     brew install ixtty ixprobe sandwalk oq texiq
+
+Link their bundled skills into ‘ellama-skills-global-path’
+(‘~/.emacs.d/ellama/skills/’ by default):
+
+     mkdir -p ~/.emacs.d/ellama/skills
+     PREFIX="$(brew --prefix)"
+     ln -s "$PREFIX/share/ixtty/skills/ixtty" ~/.emacs.d/ellama/skills/ixtty
+     ln -s "$PREFIX/share/ixprobe/skills/ixprobe" ~/.emacs.d/ellama/skills/ixprobe
+     ln -s "$PREFIX/share/sandwalk/skills/swq" ~/.emacs.d/ellama/skills/swq
+     ln -s "$PREFIX/share/sandwalk/skills/deep-research" ~/.emacs.d/ellama/skills/deep-research
+     ln -s "$PREFIX/share/oq/skills/oq" ~/.emacs.d/ellama/skills/oq
+     ln -s "$PREFIX/share/texiq/skills/texiq" ~/.emacs.d/ellama/skills/texiq
+
+When ‘ellama-tools-use-srt’ is enabled, start the host daemons ‘ixtty
+serve’ and ‘ixprobe serve’ outside the sandbox and add their ‘sessions’
+directories to ‘network.allowUnixSockets’ in ‘~/.srt-settings.json’ (see
+the ‘srt’ policy section above).
+
+* Menu:
+
+* External Runtime Dependencies::
+* External Companion Tool mq::
+
+
+File: ellama.info,  Node: External Runtime Dependencies,  Next: External Companion Tool mq,  Up: Recommended CLI Tools and Skills
+
+9.4.1 External Runtime Dependencies
+-----------------------------------
+
+The OCaml CLIs ship as standalone native binaries (no OCaml toolchain
+needed), and ‘oq’, ‘texiq’, and ‘ixtty’ require no extra packages
+(‘ixtty serve’ uses ‘srt’ automatically when installed; ‘texiq --emacs’
+uses ‘emacsclient’).  The browser and research workflows rely on
+external tools depending on which features you use:
+
+   • *‘ixprobe’*: Chrome or Chromium (Brave, Edge, and Chrome for
+     Testing are also auto-detected).
+   • *‘sandwalk’ / ‘swq’ (core web fetch & adapters)*: ‘jq’, ‘pandoc’,
+     ‘curl’, and ‘python3’ (‘jq’ and ‘pandoc’ are installed
+     automatically by the Homebrew formula).
+   • *‘sandwalk’ / ‘swq’ (optional adapters)*:
+        • *Web search*: Docker (for the default managed local SearXNG
+          service), an external SearXNG endpoint, API keys
+          (‘EXA_API_KEY’, ‘TAVILY_API_KEY’, ‘SERPER_API_KEY’), or
+          ‘ddgr’.
+        • *JS-rendered or authenticated web pages*: ‘ixprobe’ +
+          Chrome/Chromium.
+        • *Rich local documents (PDF, DOCX, XLSX, PPTX)*: ‘docling’
+          (default extractor), optional ‘xberg’ + ‘tesseract’ (fast
+          extractor), ‘poppler’ (‘pdftoppm’) and LibreOffice (‘soffice’)
+          for visual page rendering.
+        • *Local discovery & snapshots*: ‘ugrep’ (‘ugrep+’), optional
+          ‘qmd’ (local semantic index), ‘rg’, and ‘mq’.
+        • *YouTube transcripts*: ‘yt-dlp’.
+
+
+File: ellama.info,  Node: External Companion Tool mq,  Prev: External Runtime Dependencies,  Up: Recommended CLI Tools and Skills
+
+9.4.2 External Companion Tool: mq
+---------------------------------
+
+mq (https://github.com/muqsitnawaz/mq) (skill: ‘mq’) is an independent
+third-party CLI originally built for structure-first Markdown querying,
+with built-in support for Markdown, HTML, JSON, JSONL, YAML, and office
+formats (CSV/XLSX/DOCX/PPTX), plus optional PDF querying via external
+tools (‘pdftotext’ and Python/PyMuPDF). It complements ‘oq’ (Org-mode)
+and ‘texiq’ (GNU Info) for triaging large documentation trees without
+embeddings or vector databases; install the binary and link its
+‘skills/mq’ directory into ‘~/.emacs.d/ellama/skills/mq’ following the
+upstream repository instructions.
 
 
 File: ellama.info,  Node: Acknowledgments,  Next: Contributions,  Prev: Agent Skills,  Up: Top
@@ -3267,73 +3504,77 @@ their use in free software.
 
 Tag Table:
 Node: Top2548
-Node: Installation6949
-Node: Commands10017
-Node: Core Chat and Agent Setup10359
-Node: Ask and Media Input11634
-Node: Text Writing and Transformation13974
-Node: Code16237
-Node: Providers and Models17341
-Node: Sessions18287
-Node: Context18930
-Node: Chat Translation20837
-Node: Blueprints and Community Prompts21141
-Node: Tools and DLP21713
-Node: Keymap23181
-Node: Configuration26740
-Node: Option Reference27335
-Node: Core Behavior and Providers27864
-Node: Sessions and Naming29474
-Node: Task Providers and Media33024
-Node: Display Context and Reasoning33957
-Node: Blueprints Prompts and Conversion37060
-Node: Tool Prompts and Edit Behavior38361
-Node: DLP and Irreversible Actions39188
-Node: Transient Menus Community Prompts and Diagnostics41419
-Node: Tool Access and Sandboxing42849
-Node: Task Templates Blueprints and Skills46737
-Node: Agent and Subagent Loops48116
-Node: Session Provider Keys49575
-Node: Session Compaction51020
-Node: Image Input54070
-Node: Audio Input56385
-Node: macOS microphone permission59053
-Node: Task Tool Subagents61214
-Node: Plan-and-Act Agent Loop66187
-Node: Edit Tool Shell Hooks68768
-Node: DLP for Tool Input/Output71061
-Node: How Ellama handles findings82912
-Node: The irreversible-action decision model84270
-Node: File overwrites and backups89752
-Node: Moving files to the trash92283
-Node: SRT Filesystem Policy for Tools101555
-Node: Context Management107226
-Node: Transient Menus for Context Management108294
-Node: Managing the Context110368
-Node: Considerations111143
-Node: Minor modes111470
-Node: ellama-context-header-line-mode111982
-Node: ellama-context-header-line-global-mode112600
-Node: ellama-context-mode-line-mode113004
-Node: ellama-context-mode-line-global-mode113583
-Node: ellama-session-header-line-mode113977
-Node: ellama-session-mode-line-mode114481
-Node: Using Blueprints114908
-Node: Key Components115304
-Node: Creating and Managing115663
-Node: Blueprint Files116301
-Node: Variables116720
-Node: Keymap and Mode117056
-Node: Transient Menus117580
-Node: Running Blueprints Programmatically118094
-Node: MCP Integration118648
-Node: Agent Skills120442
-Node: Directory Structure120841
-Node: Creating a Skill121821
-Node: How It Works122211
-Node: Acknowledgments122617
-Node: Contributions123303
-Node: GNU Free Documentation License123828
+Node: Installation7134
+Node: Commands10202
+Node: Core Chat and Agent Setup10544
+Node: Ask and Media Input11819
+Node: Text Writing and Transformation14159
+Node: Code16422
+Node: Providers and Models17526
+Node: Sessions18472
+Node: Context19115
+Node: Chat Translation21022
+Node: Blueprints and Community Prompts21326
+Node: Tools and DLP21898
+Node: Keymap24754
+Node: Configuration28313
+Node: Option Reference28956
+Node: Core Behavior and Providers29485
+Node: Sessions and Naming31095
+Node: Task Providers and Media34645
+Node: Display Context and Reasoning35578
+Node: Blueprints Prompts and Conversion38681
+Node: Tool Prompts and Edit Behavior39982
+Node: DLP and Irreversible Actions42376
+Node: Transient Menus Community Prompts and Diagnostics44607
+Node: Tool Access and Sandboxing46037
+Node: Task Templates Blueprints and Skills51101
+Node: Agent and Subagent Loops52480
+Node: Session Provider Keys54329
+Node: Session Compaction55774
+Node: Image Input58824
+Node: Audio Input61139
+Node: macOS microphone permission63831
+Node: Background Shell Processes and Search Tools65992
+Node: Task Tool Subagents68232
+Node: Plan-and-Act Agent Loop73237
+Node: Edit Tool Shell Hooks75818
+Node: DLP for Tool Input/Output78111
+Node: How Ellama handles findings89964
+Node: The irreversible-action decision model91324
+Node: File overwrites and backups96808
+Node: Moving files to the trash99341
+Node: SRT Filesystem Policy for Tools108615
+Node: Context Management114286
+Node: Transient Menus for Context Management115354
+Node: Managing the Context117428
+Node: Considerations118203
+Node: Minor modes118530
+Node: ellama-context-header-line-mode119042
+Node: ellama-context-header-line-global-mode119660
+Node: ellama-context-mode-line-mode120064
+Node: ellama-context-mode-line-global-mode120643
+Node: ellama-session-header-line-mode121037
+Node: ellama-session-mode-line-mode121541
+Node: Using Blueprints121968
+Node: Key Components122364
+Node: Creating and Managing122723
+Node: Blueprint Files123361
+Node: Variables123780
+Node: Keymap and Mode124116
+Node: Transient Menus124640
+Node: Running Blueprints Programmatically125154
+Node: MCP Integration125708
+Node: Agent Skills127502
+Node: Directory Structure127938
+Node: Creating a Skill128918
+Node: How It Works129308
+Node: Recommended CLI Tools and Skills129755
+Node: External Runtime Dependencies133380
+Node: External Companion Tool mq135115
+Node: Acknowledgments135937
+Node: Contributions136623
+Node: GNU Free Documentation License137148
 
 End Tag Table
 

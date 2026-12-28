@@ -784,6 +784,17 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
                 (member w ellama-tools-dlp--generic-secret-placeholders))
               words)))))
 
+(defconst ellama-tools-dlp--cli-non-password-p-commands
+  '("mkdir" "rmdir" "cp" "mv" "rm" "ln" "install" "chmod" "chown"
+    "ls" "cat" "head" "tail" "tar" "gzip" "grep" "egrep" "fgrep"
+    "rg" "ag" "sed" "awk" "find" "xargs" "git" "diff" "patch"
+    "ps" "pgrep" "pkill" "lsof" "kill" "top" "htop"
+    "ssh" "scp" "sftp" "rsync" "psql" "redis-cli" "nc" "netcat"
+    "nmap" "curl" "wget" "python" "python3" "node" "npm" "npx"
+    "pnpm" "yarn" "cargo" "go" "dune" "opam" "emacs" "emacsclient"
+    "make" "cmake")
+  "CLI commands whose `-p'/`-P' flag is not a password or secret.")
+
 (defun ellama-tools-dlp--generic-secret-valid-p (match-text _text _start _end)
   "Return non-nil when MATCH-TEXT is a plausible assigned secret value."
   (let* ((val (string-trim match-text))
@@ -792,7 +803,9 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
     (when (and (>= len 8)
                (<= len 256)
                (not (string-match-p "\\[REDACTED:" val))
-               (not (string-match-p "\\`\\(?:\\$\\|{{\\|<\\|https?://\\|/\\)" val))
+               (not (string-match-p
+                     "\\`\\(?:\\$\\|{{\\|<\\|https?://\\|/\\)"
+                     val))
                (not (string-match-p "[ \t\r\n]" val))
                ;; Reject UUIDs.
                (not (string-match-p
@@ -837,6 +850,48 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
                "\\.env\\.\\(?:example\\|sample\\|template\\|dist\\|defaults?\\)\\'"
                lower))
          (not (string-match-p "\\.pub\\'" lower)))))
+
+(defun ellama-tools-dlp--cli-command-before-pos (text pos)
+  "Return `(COMMAND . SUBCOMMAND)' for shell segment in TEXT before POS."
+  (let* ((prefix (substring text 0 pos))
+         (seg-start (if (string-match ".*\\(?:&&\\|||\\|[;|\n]\\)" prefix)
+                        (match-end 0)
+                      0))
+         (segment (string-trim (substring prefix seg-start)))
+         (tokens (split-string segment "[ \t]+" t)))
+    (while (and tokens
+                (or (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*=" (car tokens))
+                    (member (file-name-nondirectory (car tokens))
+                            '("sudo" "env" "command" "nohup" "time" "exec"))))
+      (setq tokens (cdr tokens)))
+    (when tokens
+      (cons (downcase (file-name-nondirectory (car tokens)))
+            (when (cadr tokens) (downcase (cadr tokens)))))))
+
+(defun ellama-tools-dlp--cli-flag-secret-valid-p (match-text text start end)
+  "Return non-nil when MATCH-TEXT in TEXT between START and END is a secret.
+Avoids false positives for `-p'/`-P' flags on common non-password commands
+such as `mkdir -p', `grep -P', or `docker run -p', while still flagging
+explicit secret flags and password-bearing `-p' invocations."
+  (when (ellama-tools-dlp--generic-secret-valid-p match-text text start end)
+    (let ((prefix (substring text 0 start))
+          (val (string-trim match-text)))
+      (if (let ((case-fold-search t))
+            (string-match-p
+             "--\\(?:api-key\\|password\\|token\\|secret\\)[ \t=]+[\"'`]?\\'"
+             prefix))
+          t
+        (and (not (string-prefix-p "-" val))
+             (not (string-match-p "\\`\\(?:~/\\|\\./\\|\\.\\./\\)" val))
+             (not (string-match-p
+                   "\\`\\(?:[0-9.]+:\\)?[0-9]+:[0-9]+\\(?:/\\(?:tcp\\|udp\\)\\)?\\'"
+                   val))
+             (let* ((cmd-pair (ellama-tools-dlp--cli-command-before-pos text start))
+                    (cmd (car cmd-pair))
+                    (sub (cdr cmd-pair)))
+               (and (not (member cmd ellama-tools-dlp--cli-non-password-p-commands))
+                    (not (and (member cmd '("docker" "podman"))
+                              (not (equal sub "login")))))))))))
 
 (defconst ellama-tools-dlp--default-file-secret-rules
   (list
@@ -1001,7 +1056,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
           "[ \t=]+[\"'`]?\\([^] \t\r\n\"'`,;)}\\]\\{8,256\\}\\)")
          :case-fold t
          :match-group 1
-         :validator 'ellama-tools-dlp--generic-secret-valid-p
+         :validator 'ellama-tools-dlp--cli-flag-secret-valid-p
          :severity 'high)
    (list :id "secret-credential-file-path"
          :pattern
@@ -1336,7 +1391,8 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
     ("agent_update_plan" . recoverable)
     ("agent_report_result" . recoverable)
     ("report_result" . recoverable)
-    ("shell_command" . mutating))
+    ("shell_command" . mutating)
+    ("shell_process" . mutating))
   "Default risk profile for built-in tools.")
 
 (defconst ellama-tools-dlp--default-policy-overrides
