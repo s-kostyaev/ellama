@@ -534,19 +534,11 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
   '("example.com" "example.org" "example.net")
   "RFC 2606 reserved documentation second-level domains.")
 
-(defconst ellama-tools-dlp--rfc2606-placeholder-locals
-  '("admin" "bar" "contact" "demo" "email" "example" "foo" "info" "name"
-    "no-reply" "noreply" "placeholder" "sample" "support" "test" "user"
-    "username" "you" "yourname")
-  "Generic local-parts treated as RFC 2606 documentation placeholders.")
-
 (defun ellama-tools-dlp--rfc2606-email-p (lower-email)
-  "Return non-nil when LOWER-EMAIL is an RFC 2606 placeholder address."
+  "Return non-nil when LOWER-EMAIL belongs to an RFC 2606 domain."
   (when-let* ((at (string-match-p "@" lower-email)))
-    (and (member (substring lower-email 0 at)
-                 ellama-tools-dlp--rfc2606-placeholder-locals)
-         (member (substring lower-email (1+ at))
-                 ellama-tools-dlp--rfc2606-doc-domains))))
+    (member (substring lower-email (1+ at))
+            ellama-tools-dlp--rfc2606-doc-domains)))
 
 (defun ellama-tools-dlp--email-valid-p (match-text text start end)
   "Return non-nil when MATCH-TEXT at START..END in TEXT is an email address."
