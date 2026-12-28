@@ -8781,35 +8781,47 @@ END_ELLAMA_AGENT_STATE"))
     (unwind-protect
         (progn
           ;; Explicit background=t with large timeout=60 caps initial wait to default (0.2s).
+          ;; Multiline command must still render as a single line in *Ellama Processes*.
           (ellama-tools-shell-command-tool
            (lambda (res) (setcar start-box res))
-           "sleep 10" 60 t)
+           "echo line1\nsleep 10" 60 t)
           ;; Before promotion, active command is immediately visible in *Ellama Processes*.
-          (cl-letf (((symbol-function 'display-buffer) #'ignore))
-            (ellama-tools-list-processes))
+          (should (eq ellama-tools-process-list-display-function #'pop-to-buffer))
+          (let ((displayed nil))
+            (let ((ellama-tools-process-list-display-function
+                   (lambda (buf) (setq displayed buf))))
+              (ellama-tools-list-processes))
+            (should (eq displayed (get-buffer "*Ellama Processes*"))))
           (with-current-buffer "*Ellama Processes*"
             (should (string-match-p "fg    running     off" (buffer-string)))
-            (should (string-match-p "sleep 10" (buffer-string))))
+            (should (string-match-p "echo line1 sleep 10" (buffer-string)))
+            ;; Exactly header + separator + 1 data row (no embedded newlines).
+            (should (= (count-lines (point-min) (point-max)) 3))
+            (should (eq (key-binding (kbd "n")) #'next-line))
+            (should (eq (key-binding (kbd "p")) #'previous-line)))
           ;; Promotes to p1 promptly (~0.2s, not 60s).
           (let ((res (ellama-test--wait-for-result start-box 2.0)))
             (should (stringp res))
             (should (string-match-p "Process p1 is still running in the background after 0\\.2 seconds" res)))
           (should (null ellama-tools--active-shell-commands))
-          (cl-letf (((symbol-function 'display-buffer) #'ignore))
+          (let ((ellama-tools-process-list-display-function #'ignore))
             (ellama-tools-list-processes))
-          (with-current-buffer "*Ellama Processes*"
-            (should-not (string-match-p "^fg " (buffer-string)))
-            (should (string-match-p "p1    running     off" (buffer-string)))
-            ;; Pressing RET opens a read-only output buffer for the process on point.
-            (goto-char (point-min))
-            (search-forward "p1")
-            (should (eq (key-binding (kbd "RET"))
-                        #'ellama-tools--processes-view-output))
-            (cl-letf (((symbol-function 'display-buffer) #'ignore))
-              (ellama-tools--processes-view-output)))
+          (let ((switched nil))
+            (with-current-buffer "*Ellama Processes*"
+              (should-not (string-match-p "^fg " (buffer-string)))
+              (should (string-match-p "p1    running     off" (buffer-string)))
+              ;; Point starts on the first data row; RET opens read-only output in same window.
+              (should (eq (key-binding (kbd "RET"))
+                          #'ellama-tools--processes-view-output))
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (buf &rest _)
+                           (setq switched buf)
+                           (set-buffer buf))))
+                (ellama-tools--processes-view-output)))
+            (should (eq switched (get-buffer "*Ellama Process Output: p1*"))))
           (with-current-buffer "*Ellama Process Output: p1*"
             (should buffer-read-only)
-            (should (string-match-p "Command:   sleep 10" (buffer-string)))
+            (should (string-match-p "Command:   echo line1\nsleep 10" (buffer-string)))
             (should (string-match-p "Status:    running" (buffer-string)))))
       (ellama-tools--cleanup-all-processes)
       (when (get-buffer "*Ellama Process Output: p1*")
@@ -8858,6 +8870,8 @@ END_ELLAMA_AGENT_STATE"))
                                       (buffer-string)))
               (goto-char (point-min))
               (search-forward "s1")
+              (should (eq (key-binding (kbd "n")) #'next-line))
+              (should (eq (key-binding (kbd "p")) #'previous-line))
               (should (eq (key-binding (kbd "RET"))
                           #'ellama-tools--subagents-view-output))
               ;; Live session opens directly in the same window and moves to end for auto-scroll.

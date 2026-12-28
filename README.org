@@ -575,6 +575,11 @@ generated text string.
 - ~ellama-tools-process-max-output-bytes~: Maximum output bytes retained in each
   managed background process buffer before trimming the oldest output (default
   524288).
+- ~ellama-tools-process-list-display-function~: Function used by
+  ~ellama-tools-list-processes~ to display the ~*Ellama Processes*~ buffer.
+  Defaults to ~pop-to-buffer~ (other window, selected); can also be set to
+  ~switch-to-buffer~, ~display-buffer~, or a ~display-buffer~ action function
+  such as ~display-buffer-same-window~.
 - ~ellama-tools-grep-backend~: Search backend for ~grep~ and ~grep_in_file~
   (~auto~ uses ~rg~ when available and falls back to ~grep~; set to ~rg~ or
   ~grep~ to force one).
