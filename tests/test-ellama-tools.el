@@ -8770,6 +8770,40 @@ END_ELLAMA_AGENT_STATE"))
       (ellama-tools--dlp-input-decision sc-plist (list #'ignore "echo hi" 5 nil nil nil))
       (should (= decision-calls 2)))))
 
+(ert-deftest test-ellama-tools-list-processes-shows-active-fg-and-caps-bg-wait ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-use-srt nil)
+        (ellama-tools-shell-command-default-timeout 0.2)
+        (ellama-tools--processes (make-hash-table :test 'equal))
+        (ellama-tools--active-shell-commands nil)
+        (ellama-tools--next-process-id 0)
+        (start-box (list nil)))
+    (unwind-protect
+        (progn
+          ;; Explicit background=t with large timeout=60 caps initial wait to default (0.2s).
+          (ellama-tools-shell-command-tool
+           (lambda (res) (setcar start-box res))
+           "sleep 10" 60 t)
+          ;; Before promotion, active command is immediately visible in *Ellama Processes*.
+          (cl-letf (((symbol-function 'display-buffer) #'ignore))
+            (ellama-tools-list-processes))
+          (with-current-buffer "*Ellama Processes*"
+            (should (string-match-p "fg    running     off" (buffer-string)))
+            (should (string-match-p "sleep 10" (buffer-string))))
+          ;; Promotes to p1 promptly (~0.2s, not 60s).
+          (let ((res (ellama-test--wait-for-result start-box 2.0)))
+            (should (stringp res))
+            (should (string-match-p "Process p1 is still running in the background after 0\\.2 seconds" res)))
+          (should (null ellama-tools--active-shell-commands))
+          (cl-letf (((symbol-function 'display-buffer) #'ignore))
+            (ellama-tools-list-processes))
+          (with-current-buffer "*Ellama Processes*"
+            (should-not (string-match-p "^fg " (buffer-string)))
+            (should (string-match-p "p1    running     off" (buffer-string)))))
+      (ellama-tools--cleanup-all-processes)
+      (when (get-buffer "*Ellama Processes*")
+        (kill-buffer "*Ellama Processes*")))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

@@ -6556,6 +6556,9 @@ ambiguous edits that match more than once."
 (defvar ellama-tools--processes (make-hash-table :test 'equal)
   "Hash table mapping managed background process IDs to state plists.")
 
+(defvar ellama-tools--active-shell-commands nil
+  "List of currently running foreground `shell_command' process plists.")
+
 (defvar ellama-tools--next-process-id 0
   "Monotonic counter for managed background process IDs.")
 
@@ -6896,8 +6899,9 @@ explicit mandatory user approval (with a fail-closed timeout) to run ONLY
 this command outside `srt', displaying optional REASON."
   (let* ((want-unsandboxed (and ellama-tools-use-srt
                                 (ellama-tools--json-truthy-p no-sandbox)))
+         (explicit-bg (ellama-tools--json-truthy-p background))
          (promote-to-bg
-          (or (ellama-tools--json-truthy-p background)
+          (or explicit-bg
               (eq ellama-tools-shell-command-timeout-action 'background)))
          (workdir default-directory)
          (approval
@@ -6918,21 +6922,25 @@ this command outside `srt', displaying optional REASON."
               ellama-tools-unsandboxed-confirm-timeout)))
            (_
             "Unsandboxed execution was denied by the user.")))
-      (let ((argv (let ((ellama-tools-use-srt (and ellama-tools-use-srt
-                                                   (not want-unsandboxed))))
-                    (ellama-tools--command-argv
-                     shell-file-name shell-command-switch cmd)))
-            (timeout (ellama-tools--shell-command-timeout timeout))
-            (process-environment
-             (ellama-tools--shell-command-process-environment))
-            (session (ellama-tools--active-session))
-            (file-buffers
-             (ellama-tools--prepare-shell-command-file-buffers
-              workdir)))
+      (let* ((argv (let ((ellama-tools-use-srt (and ellama-tools-use-srt
+                                                    (not want-unsandboxed))))
+                     (ellama-tools--command-argv
+                      shell-file-name shell-command-switch cmd)))
+             (timeout (ellama-tools--shell-command-timeout timeout))
+             (default-wait (ellama-tools--shell-command-timeout nil))
+             (wait-timeout (if explicit-bg
+                               (min timeout default-wait)
+                             timeout))
+             (process-environment
+              (ellama-tools--shell-command-process-environment))
+             (session (ellama-tools--active-session))
+             (file-buffers
+              (ellama-tools--prepare-shell-command-file-buffers
+               workdir)))
         (condition-case err
             (let ((buf (get-buffer-create
                         (concat (make-temp-name " *ellama shell command") "*")))
-                  process timer done timed-out promoted write-origin tracked-digest backup-plan)
+                  process fg-entry timer done timed-out promoted write-origin tracked-digest backup-plan)
               (cl-labels
                   ((command-output ()
                      ;; trim trailing newline to reduce noisy tool output
@@ -6945,12 +6953,16 @@ this command outside `srt', displaying optional REASON."
                      (let ((output (command-output)))
                        (if (string-empty-p output)
                            (format "Command timed out after %s seconds."
-                                   timeout)
+                                   wait-timeout)
                          (format "Command timed out after %s seconds.\n%s"
-                                 timeout output))))
+                                 wait-timeout output))))
                    (finish (result &optional keep-buffer)
                      (unless done
                        (setq done t)
+                       (when fg-entry
+                         (setq ellama-tools--active-shell-commands
+                               (delq fg-entry ellama-tools--active-shell-commands))
+                         (setq fg-entry nil))
                        (when timer
                          (cancel-timer timer))
                        (unwind-protect
@@ -7022,6 +7034,15 @@ this command outside `srt', displaying optional REASON."
                       (apply #'start-file-process
                              "*ellama-shell-command*" buf
                              (car argv) (cdr argv)))
+                (setq fg-entry
+                      (list :process process
+                            :buffer buf
+                            :cmd cmd
+                            :directory workdir
+                            :unsandboxed (and want-unsandboxed t)
+                            :sandboxed (and ellama-tools-use-srt (not want-unsandboxed) t)
+                            :started-at (float-time)))
+                (push fg-entry ellama-tools--active-shell-commands)
                 (set-process-sentinel
                  process
                  (lambda (proc _)
@@ -7029,12 +7050,16 @@ this command outside `srt', displaying optional REASON."
                      (finish-process proc))))
                 (setq timer
                       (run-at-time
-                       timeout nil
+                       wait-timeout nil
                        (lambda ()
                          (when (and process (process-live-p process))
                            (if promote-to-bg
                                (progn
                                  (setq promoted t)
+                                 (when fg-entry
+                                   (setq ellama-tools--active-shell-commands
+                                         (delq fg-entry ellama-tools--active-shell-commands))
+                                   (setq fg-entry nil))
                                  (let* ((entry (ellama-tools--register-background-process
                                                 process buf cmd workdir session want-unsandboxed))
                                         (id (plist-get entry :id))
@@ -7045,7 +7070,7 @@ this command outside `srt', displaying optional REASON."
                                         (summary
                                          (concat
                                           (format "Process %s is still running in the background after %s seconds.\n"
-                                                  id timeout)
+                                                  id wait-timeout)
                                           (format "Command: %s\n" cmd)
                                           (format "Use `shell_process' with id %S to read output, wait for a pattern/exit, send input, or stop it."
                                                   id)
@@ -7099,7 +7124,7 @@ this command outside `srt', displaying optional REASON."
      :optional
      t
      :description
-     "When true, keep the command running as a managed background process if it has not exited within timeout, returning its process id for `shell_process'.")
+     "When true, promote the command to a managed background process if still running after a short initial wait (at most min(timeout, default timeout)), returning its process id for `shell_process'.")
     (:name
      "no_sandbox"
      :type
@@ -7395,10 +7420,26 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
 
 ;;;###autoload
 (defun ellama-tools-list-processes ()
-  "Display managed Ellama background shell processes in a buffer."
+  "Display active and managed Ellama shell processes in a buffer."
   (interactive)
   (let ((buf (get-buffer-create "*Ellama Processes*"))
-        rows)
+        fg-rows
+        bg-rows)
+    (setq ellama-tools--active-shell-commands
+          (cl-remove-if-not #'ellama-tools--process-entry-live-p
+                            ellama-tools--active-shell-commands))
+    (dolist (entry ellama-tools--active-shell-commands)
+      (let ((pbuf (plist-get entry :buffer)))
+        (push (format "%-4s  %-10s  %-12s  %-22s  %s"
+                      "fg"
+                      "running"
+                      (cond
+                       ((plist-get entry :unsandboxed) "none")
+                       ((plist-get entry :sandboxed) "srt")
+                       (t "off"))
+                      (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
+                      (plist-get entry :cmd))
+              fg-rows)))
     (maphash
      (lambda (_id entry)
        (let* ((live (ellama-tools--process-entry-live-p entry))
@@ -7418,18 +7459,24 @@ SIGNAL selects the stop signal (\"SIGINT\", \"SIGTERM\", or \"SIGKILL\")."
                         (t "off"))
                        (if (buffer-live-p pbuf) (buffer-name pbuf) "(killed)")
                        (plist-get entry :cmd))
-               rows)))
+               bg-rows)))
      ellama-tools--processes)
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert "ID    STATUS      SANDBOX       BUFFER                  COMMAND\n")
         (insert "----  ----------  ------------  ----------------------  -------\n")
-        (if rows
-            (dolist (row (sort rows #'string<))
-              (insert row "\n"))
-          (insert "(no managed background processes)\n")))
-      (special-mode))
+        (if (or fg-rows bg-rows)
+            (progn
+              (dolist (row (nreverse fg-rows))
+                (insert row "\n"))
+              (dolist (row (sort bg-rows #'string<))
+                (insert row "\n")))
+          (insert "(no active or managed shell processes)\n")))
+      (special-mode)
+      (setq-local revert-buffer-function
+                  (lambda (_ignore-auto _noconfirm)
+                    (ellama-tools-list-processes))))
     (display-buffer buf)))
 
 ;;;###autoload
