@@ -1,4 +1,4 @@
-This is ellama.info, produced by makeinfo version 7.1 from ellama.texi.
+This is ellama.info, produced by makeinfo version 7.2 from ellama.texi.
 
 Copyright (C) 2023-2026 Free Software Foundation, Inc.
 
@@ -208,7 +208,6 @@ Recommended CLI Tools and Skills
 
 * External Runtime Dependencies::
 * External Companion Tool mq::
-
 
 
 File: ellama.info,  Node: Installation,  Next: Commands,  Prev: Top,  Up: Top
@@ -3454,84 +3453,84 @@ recommend releasing these examples in parallel under your choice of free
 software license, such as the GNU General Public License, to permit
 their use in free software.
 
-
 
 Tag Table:
 Node: Top2548
-Node: Installation7087
-Node: Commands10155
-Node: Core Chat and Agent Setup10497
-Node: Ask and Media Input11772
-Node: Text Writing and Transformation14112
-Node: Code16375
-Node: Providers and Models17479
-Node: Sessions18425
-Node: Context19068
-Node: Chat Translation20975
-Node: Blueprints and Community Prompts21279
-Node: Tools and DLP21851
-Node: Keymap24547
-Node: Configuration28106
-Node: Option Reference28701
-Node: Core Behavior and Providers29230
-Node: Sessions and Naming30840
-Node: Task Providers and Media34390
-Node: Display Context and Reasoning35323
-Node: Blueprints Prompts and Conversion38426
-Node: Tool Prompts and Edit Behavior39727
-Node: DLP and Irreversible Actions41893
-Node: Transient Menus Community Prompts and Diagnostics44124
-Node: Tool Access and Sandboxing45554
-Node: Task Templates Blueprints and Skills50618
-Node: Agent and Subagent Loops51997
-Node: Session Provider Keys53846
-Node: Session Compaction55291
-Node: Image Input58341
-Node: Audio Input60656
-Node: macOS microphone permission63324
-Node: Task Tool Subagents65485
-Node: Plan-and-Act Agent Loop70458
-Node: Edit Tool Shell Hooks73039
-Node: DLP for Tool Input/Output75332
-Node: How Ellama handles findings87183
-Node: The irreversible-action decision model88541
-Node: File overwrites and backups94023
-Node: Moving files to the trash96554
-Node: SRT Filesystem Policy for Tools105826
-Node: Context Management111497
-Node: Transient Menus for Context Management112565
-Node: Managing the Context114639
-Node: Considerations115414
-Node: Minor modes115741
-Node: ellama-context-header-line-mode116253
-Node: ellama-context-header-line-global-mode116871
-Node: ellama-context-mode-line-mode117275
-Node: ellama-context-mode-line-global-mode117854
-Node: ellama-session-header-line-mode118248
-Node: ellama-session-mode-line-mode118752
-Node: Using Blueprints119179
-Node: Key Components119575
-Node: Creating and Managing119934
-Node: Blueprint Files120572
-Node: Variables120991
-Node: Keymap and Mode121327
-Node: Transient Menus121851
-Node: Running Blueprints Programmatically122365
-Node: MCP Integration122919
-Node: Agent Skills124713
-Node: Directory Structure125149
-Node: Creating a Skill126129
-Node: How It Works126519
-Node: Recommended CLI Tools and Skills126966
-Node: External Runtime Dependencies130591
-Node: External Companion Tool mq132326
-Node: Acknowledgments133148
-Node: Contributions133834
-Node: GNU Free Documentation License134359
+Node: Installation7086
+Node: Commands10154
+Node: Core Chat and Agent Setup10496
+Node: Ask and Media Input11771
+Node: Text Writing and Transformation14111
+Node: Code16374
+Node: Providers and Models17478
+Node: Sessions18424
+Node: Context19067
+Node: Chat Translation20974
+Node: Blueprints and Community Prompts21278
+Node: Tools and DLP21850
+Node: Keymap24546
+Node: Configuration28105
+Node: Option Reference28700
+Node: Core Behavior and Providers29229
+Node: Sessions and Naming30839
+Node: Task Providers and Media34389
+Node: Display Context and Reasoning35322
+Node: Blueprints Prompts and Conversion38425
+Node: Tool Prompts and Edit Behavior39726
+Node: DLP and Irreversible Actions41892
+Node: Transient Menus Community Prompts and Diagnostics44123
+Node: Tool Access and Sandboxing45553
+Node: Task Templates Blueprints and Skills50617
+Node: Agent and Subagent Loops51996
+Node: Session Provider Keys53845
+Node: Session Compaction55290
+Node: Image Input58340
+Node: Audio Input60655
+Node: macOS microphone permission63323
+Node: Task Tool Subagents65484
+Node: Plan-and-Act Agent Loop70457
+Node: Edit Tool Shell Hooks73038
+Node: DLP for Tool Input/Output75331
+Node: How Ellama handles findings87182
+Node: The irreversible-action decision model88540
+Node: File overwrites and backups94022
+Node: Moving files to the trash96553
+Node: SRT Filesystem Policy for Tools105825
+Node: Context Management111496
+Node: Transient Menus for Context Management112564
+Node: Managing the Context114638
+Node: Considerations115413
+Node: Minor modes115740
+Node: ellama-context-header-line-mode116252
+Node: ellama-context-header-line-global-mode116870
+Node: ellama-context-mode-line-mode117274
+Node: ellama-context-mode-line-global-mode117853
+Node: ellama-session-header-line-mode118247
+Node: ellama-session-mode-line-mode118751
+Node: Using Blueprints119178
+Node: Key Components119574
+Node: Creating and Managing119933
+Node: Blueprint Files120571
+Node: Variables120990
+Node: Keymap and Mode121326
+Node: Transient Menus121850
+Node: Running Blueprints Programmatically122364
+Node: MCP Integration122918
+Node: Agent Skills124712
+Node: Directory Structure125148
+Node: Creating a Skill126128
+Node: How It Works126518
+Node: Recommended CLI Tools and Skills126965
+Node: External Runtime Dependencies130590
+Node: External Companion Tool mq132325
+Node: Acknowledgments133147
+Node: Contributions133833
+Node: GNU Free Documentation License134358
 
 End Tag Table
 
 
 Local Variables:
 coding: utf-8
+Info-documentlanguage: en
 End:
