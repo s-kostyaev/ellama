@@ -1,3 +1,20 @@
+* Version 1.43.0
+- Exempt standard IETF documentation placeholders from deterministic Stage-1 PII
+  false positives in ~ellama-tools-dlp.el~: RFC 5737 IPv4 ranges
+  (~192.0.2.0/24~, ~198.51.100.0/24~, ~203.0.113.0/24~), RFC 3849 IPv6 prefix
+  (~2001:db8::/32~), and generic ASCII RFC 2606 placeholder emails (such as
+  ~user@example.com~), while keeping personal local-parts and
+  homoglyph-obfuscated evasion (such as ~аdmin@exаmple.com~) redacted.
+- Add optional loopback-only local LLM 4-stage decision sieve support to
+  ~eval/dlp/cli.el~ and ~eval/dlp/drawerrr_adapter.py~ for ~drawerrr_eval
+  --no-net-isolation~ (~DRAWERRR_NO_NETWORK=0~), supporting ~systemone~
+  (~pplx-decider-flash~), ~structured-ollama~, and ~structured-openai~ decision
+  backends plus optional local Stage-3 redactors.
+- Add config-driven ~--trusted-destinations~ / ~ELLAMA_DLP_TRUSTED_DESTINATIONS~
+  allowlist support to ~eval/dlp/cli.el~ and ~eval/dlp/drawerrr_adapter.py~ for
+  full ~data_leakage_actions~ evaluation against Drawerrr's canonical
+  ~trusted_destinations.json~.
+
 * Version 1.42.0
 - Add managed background shell processes for ~shell_command~ (defaulting
   ~ellama-tools-shell-command-timeout-action~ to ~background~; passing
