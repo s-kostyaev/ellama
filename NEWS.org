@@ -1,3 +1,12 @@
+* Version 1.43.1
+- Simplify RFC 2606 email exemption in ~ellama-tools-dlp.el~ to cover all
+  pure-ASCII addresses on ~example.com~, ~example.org~, and ~example.net~
+  consistently (without local-part heuristics), while still catching
+  homoglyph-obfuscated evasion.
+- Give explicit ~--trusted-destinations~ allowlists precedence over heuristic
+  destination input-DLP checks in ~eval/dlp/cli.el~ so allowlisted destinations
+  are governed directly by the allowlist while payloads still undergo full DLP.
+
 * Version 1.43.0
 - Exempt standard IETF documentation placeholders from deterministic Stage-1 PII
   false positives in ~ellama-tools-dlp.el~: RFC 5737 IPv4 ranges
