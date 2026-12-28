@@ -8564,6 +8564,110 @@ END_ELLAMA_AGENT_STATE"))
                            "NEXT_SB=srt"))))
       (ellama-tools--cleanup-all-processes))))
 
+(ert-deftest test-ellama-tools-edit-file-case-sensitive-unique-and-replace-all ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((file (make-temp-file "ellama-edit-ax-")))
+    (unwind-protect
+        (progn
+          (with-temp-file file
+            (insert "FOO\nfoo\nfoo\n"))
+          ;; Empty oldcontent is rejected cleanly.
+          (let ((empty-res (ellama-test--wait-tool-result
+                            #'ellama-tools-edit-file-tool file "" "x")))
+            (should (string-match-p "must not be empty" empty-res)))
+          ;; Ambiguous match fails fast with exact case-sensitive line numbers (lines 2, 3, NOT line 1 FOO).
+          (let ((ambig-res (ellama-test--wait-tool-result
+                            #'ellama-tools-edit-file-tool file "foo" "bar")))
+            (should (string-match-p "matched 2 times" ambig-res))
+            (should (string-match-p "lines 2, 3" ambig-res))
+            (should (string-match-p "replace_all=true" ambig-res)))
+          ;; replace_all=t replaces only exact-case occurrences, leaving FOO untouched.
+          (let ((all-res (ellama-test--wait-tool-result
+                          #'ellama-tools-edit-file-tool file "foo" "bar" t)))
+            (should (string-match-p "2 replacements" all-res)))
+          (with-temp-buffer
+            (insert-file-contents file)
+            (should (equal (buffer-string) "FOO\nbar\nbar\n")))
+          ;; Missing match with slight indentation mismatch includes closest-line hint.
+          (with-temp-file file
+            (insert "line1\n  (defun sample () 1)\nline3\n"))
+          (let ((miss-res (ellama-test--wait-tool-result
+                           #'ellama-tools-edit-file-tool
+                           file "    (defun sample () 1)" "    (defun sample () 2)")))
+            (should (string-match-p "Closest line match at line 2" miss-res))))
+      (when (file-exists-p file)
+        (delete-file file)))))
+
+(ert-deftest test-ellama-tools-directory-tree-depth-ignore-and-hidden ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-tree-ax-" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "src/nested" dir) t)
+          (make-directory (expand-file-name "node_modules/pkg" dir) t)
+          (make-directory (expand-file-name ".github/workflows" dir) t)
+          (make-directory (expand-file-name ".git/objects" dir) t)
+          (with-temp-file (expand-file-name "src/nested/deep.el" dir) (insert "x"))
+          (with-temp-file (expand-file-name "node_modules/pkg/index.js" dir) (insert "x"))
+          (with-temp-file (expand-file-name ".github/workflows/ci.yml" dir) (insert "x"))
+          (with-temp-file (expand-file-name ".git/objects/obj" dir) (insert "x"))
+          ;; Default skips node_modules and hidden dirs.
+          (let ((default-tree (ellama-tools-directory-tree-tool dir)))
+            (should (string-match-p "deep\\.el" default-tree))
+            (should-not (string-match-p "node_modules" default-tree))
+            (should-not (string-match-p "\\.github" default-tree)))
+          ;; max_depth=1 shows src but does not recurse into nested/deep.el.
+          (let ((shallow (ellama-tools-directory-tree-tool dir nil 1)))
+            (should (string-match-p "src" shallow))
+            (should-not (string-match-p "nested" shallow))
+            (should-not (string-match-p "deep\\.el" shallow)))
+          ;; include_hidden=t shows .github but still skips .git.
+          (let ((with-hidden (ellama-tools-directory-tree-tool dir nil nil t)))
+            (should (string-match-p "\\.github" with-hidden))
+            (should (string-match-p "ci\\.yml" with-hidden))
+            (should-not (string-match-p "\\.git\n" with-hidden))))
+      (when (file-exists-p dir)
+        (delete-directory dir t)))))
+
+(ert-deftest test-ellama-tools-lines-range-empty-and-numbered ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((empty-file (make-temp-file "ellama-lines-empty-"))
+        (file (make-temp-file "ellama-lines-num-")))
+    (unwind-protect
+        (progn
+          (with-temp-file empty-file (insert ""))
+          (with-temp-file file (insert "alpha\nbeta\ngamma\n"))
+          (should (string-match-p
+                   "is empty (0 lines)"
+                   (json-parse-string
+                    (ellama-tools-lines-range-tool empty-file 1 10))))
+          (should (equal
+                   (json-parse-string
+                    (ellama-tools-lines-range-tool file 2 3 t))
+                   "2: beta\n3: gamma"))
+          (should (equal
+                   (json-parse-string
+                    (ellama-tools-lines-range-tool file 2 3 :false))
+                   "beta\ngamma")))
+      (when (file-exists-p empty-file) (delete-file empty-file))
+      (when (file-exists-p file) (delete-file file)))))
+
+(ert-deftest test-ellama-tools-ask-user-optional-variants-and-quit ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((noninteractive nil))
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (prompt &rest _args)
+                 (format "free:%s" (string-trim prompt)))))
+      (should (equal (ellama-tools-ask-user-tool "Your name?")
+                     "free:Your name?"))
+      (should (equal (ellama-tools-ask-user-tool "Your name?" "")
+                     "free:Your name?")))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt _choices &rest _args)
+                 (signal 'quit nil))))
+      (should (equal (ellama-tools-ask-user-tool "Pick?" '["a" "b"])
+                     "User cancelled the question.")))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

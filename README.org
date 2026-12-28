@@ -569,6 +569,9 @@ generated text string.
 - ~ellama-tools-grep-backend~: Search backend for ~grep~ and ~grep_in_file~
   (~auto~ uses ~rg~ when available and falls back to ~grep~; set to ~rg~ or
   ~grep~ to force one).
+- ~ellama-tools-directory-tree-ignore-dirs~: List of directory names skipped by
+  ~directory_tree~ during recursive traversal (includes ~node_modules~,
+  ~_build~, ~target~, ~__pycache__~, ~dist~, ~.git~, ~.venv~, and ~venv~).
 
 *** DLP and Irreversible Actions
 

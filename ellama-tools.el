@@ -293,6 +293,12 @@ specific backend."
                  (const :tag "grep" grep))
   :group 'ellama)
 
+(defcustom ellama-tools-directory-tree-ignore-dirs
+  '("node_modules" "_build" "target" "__pycache__" "dist" ".git" ".venv" "venv")
+  "Directory names skipped by `directory_tree' during recursive traversal."
+  :type '(repeat string)
+  :group 'ellama)
+
 (defcustom ellama-tools-confirm-timeout nil
   "Optional timeout in seconds for tool confirmation prompts.
 When set to a positive number, unanswered confirmation prompts
@@ -5161,7 +5167,7 @@ MODE can be `auto', `text', `image' or `audio'."
      :description
      "Read mode: auto, text, image, or audio."))
    :description
-   "Read the file FILE_NAME."))
+   "Read the file FILE_NAME. For large files, prefer `lines_range' or `grep_in_file'."))
 
 (defun ellama-tools--file-parent-directory-error-message (operation file-name)
   "Return parent directory error for OPERATION on FILE-NAME."
@@ -6074,20 +6080,35 @@ OUTPUT is the partial directory tree collected before the timeout."
     (format "directory_tree timed out after %s seconds.\n%s"
             timeout output)))
 
+(defvar ellama-tools--directory-tree-max-depth nil
+  "Dynamic maximum depth bound for `ellama-tools--directory-tree'.")
+
+(defvar ellama-tools--directory-tree-include-hidden nil
+  "Dynamic hidden-entry flag for `ellama-tools--directory-tree'.")
+
+(defun ellama-tools--json-truthy-p (value)
+  "Return non-nil when JSON boolean VALUE is truthy."
+  (and value (not (memq value '(:false :json-false)))))
+
 (defun ellama-tools--directory-tree (dir depth deadline &optional visited)
   "Return directory tree under DIR at DEPTH until DEADLINE.
 VISITED tracks canonical directory paths to avoid symlink cycles."
   (let* ((visited (or visited (make-hash-table :test #'equal)))
          (canon (file-truename (file-name-as-directory dir)))
-         (indent (make-string (* (or depth 0) 2) ? ))
+         (cur-depth (or depth 0))
+         (indent (make-string (* cur-depth 2) ? ))
+         (include-hidden ellama-tools--directory-tree-include-hidden)
+         (max-depth ellama-tools--directory-tree-max-depth)
          (entries
           (sort (cl-remove-if
                  (lambda (f)
-                   (string-prefix-p "." f))
+                   (or (member f '("." ".." ".git"))
+                       (and (not include-hidden)
+                            (string-prefix-p "." f))))
                  (directory-files dir))
                 #'string-lessp))
          (single-entry-p (= (length entries) 1))
-         (tree "")
+         chunks
          timed-out)
     (puthash canon t visited)
     (catch 'done
@@ -6097,38 +6118,52 @@ VISITED tracks canonical directory paths to avoid symlink cycles."
           (throw 'done nil))
         (let* ((full (expand-file-name f dir))
                (is-dir (file-directory-p full))
+               (ignored-dir
+                (and is-dir
+                     (member f ellama-tools-directory-tree-ignore-dirs)))
                (denied (and is-dir
+                            (not ignored-dir)
                             (ellama-tools--tool-check-file-access full 'list))))
-          (unless denied
+          (unless (or ignored-dir denied)
             (let* ((name (file-name-nondirectory f))
                    (type (if is-dir "|-" "`-"))
                    (line (concat indent
                                  (unless single-entry-p type)
                                  name "\n")))
-              (setq tree (concat tree line))
-              (when is-dir
+              (push line chunks)
+              (when (and is-dir
+                         (or (not (and (integerp max-depth) (> max-depth 0)))
+                             (< (1+ cur-depth) max-depth)))
                 (let ((child-canon (file-truename (file-name-as-directory full))))
                   (unless (gethash child-canon visited)
                     (let ((child (ellama-tools--directory-tree
                                   full
-                                  (+ (or depth 0) 1)
+                                  (1+ cur-depth)
                                   deadline
                                   visited)))
-                      (setq tree (concat tree (car child)))
+                      (push (car child) chunks)
                       (when (cdr child)
                         (setq timed-out t)
                         (throw 'done nil)))))))))))
-    (cons tree timed-out)))
+    (cons (apply #'concat (nreverse chunks)) timed-out)))
 
-(defun ellama-tools-directory-tree-tool (dir &optional timeout)
+(defun ellama-tools-directory-tree-tool
+    (dir &optional timeout max-depth include-hidden)
   "Return a string representing the directory tree under DIR.
-TIMEOUT is the optional command timeout in seconds."
+TIMEOUT is the optional command timeout in seconds.
+MAX-DEPTH optionally limits recursion depth (1 shows immediate children).
+When INCLUDE-HIDDEN is non-nil, include hidden entries except `.git'."
   (or (ellama-tools--tool-check-file-access dir 'list)
       (if (not (file-exists-p dir))
           (format "Directory %s does not exist." dir)
         (if (not (file-directory-p dir))
             (format "%s is not a directory." dir)
           (let* ((timeout (ellama-tools--shell-command-timeout timeout))
+                 (ellama-tools--directory-tree-max-depth
+                  (when (and (numberp max-depth) (> max-depth 0))
+                    (truncate max-depth)))
+                 (ellama-tools--directory-tree-include-hidden
+                  (ellama-tools--json-truthy-p include-hidden))
                  (result (ellama-tools--directory-tree
                           dir
                           0
@@ -6157,9 +6192,25 @@ TIMEOUT is the optional command timeout in seconds."
      :optional
      t
      :description
-     "Command timeout in seconds. Defaults to 5."))
+     "Command timeout in seconds. Defaults to 5.")
+    (:name
+     "max_depth"
+     :type
+     integer
+     :optional
+     t
+     :description
+     "Optional maximum recursion depth (1 shows only immediate children). Omit for unlimited depth.")
+    (:name
+     "include_hidden"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "When true, include hidden files and directories (except .git). Defaults to false."))
    :description
-   "Return a string representing the directory tree under DIR."))
+   "Return a string representing the directory tree under DIR, skipping .git and common build/dependency directories."))
 
 (defun ellama-tools-move-file-tool (file-name new-file-name)
   "Move the file from the specified FILE-NAME to the NEW-FILE-NAME."
@@ -6228,14 +6279,80 @@ TIMEOUT is the optional command timeout in seconds."
    :description
    "Move the file from the specified FILE_NAME to the NEW_FILE_NAME."))
 
-(defun ellama-tools--edit-file-old-content-not-found-message (file-name)
-  "Return edit failure message for missing old content in FILE-NAME."
-  (format
-   (concat
-    "No replacement made: old content was not found in %s. "
-    "Ensure oldcontent matches the file text exactly, including actual "
-    "newline characters rather than escaped \\n sequences.")
-   file-name))
+(defun ellama-tools--edit-file-closest-line-hint (content oldcontent)
+  "Return a closest trimmed-line hint for OLDCONTENT in CONTENT, or nil."
+  (let* ((first-non-empty
+          (cl-find-if
+           (lambda (line) (not (string-empty-p (string-trim line))))
+           (split-string (or oldcontent "") "\n")))
+         (needle (when first-non-empty
+                   (downcase (string-trim first-non-empty)))))
+    (when (and needle (>= (length needle) 3))
+      (let ((lines (split-string content "\n"))
+            (idx 1)
+            found)
+        (while (and lines (not found))
+          (let* ((raw (car lines))
+                 (trimmed (downcase (string-trim raw))))
+            (when (or (string= trimmed needle)
+                      (and (>= (length needle) 6)
+                           (string-search needle trimmed)))
+              (setq found (cons idx raw))))
+          (setq lines (cdr lines)
+                idx (1+ idx)))
+        (when found
+          (format " Closest line match at line %d: %S."
+                  (car found)
+                  (string-truncate-left (cdr found) 120)))))))
+
+(defun ellama-tools--edit-file-old-content-not-found-message
+    (file-name &optional content oldcontent)
+  "Return edit failure message for missing OLDCONTENT in FILE-NAME.
+When CONTENT and OLDCONTENT are supplied, append a closest-line hint if
+a trimmed line match exists."
+  (let ((base
+         (format
+          (concat
+           "No replacement made: old content was not found in %s. "
+           "Ensure oldcontent matches the file text exactly (including "
+           "case and whitespace) and uses actual newline characters rather "
+           "than escaped \\n sequences.")
+          file-name))
+        (hint (when (and content oldcontent)
+                (ellama-tools--edit-file-closest-line-hint content oldcontent))))
+    (if hint (concat base hint) base)))
+
+(defun ellama-tools--edit-file-find-matches (content oldcontent)
+  "Return list of (POS . LINE-NUM) for exact case-sensitive OLDCONTENT in CONTENT."
+  (let ((case-fold-search nil)
+        (step (max 1 (length oldcontent)))
+        (pos 0)
+        (len (length content))
+        matches)
+    (with-temp-buffer
+      (insert content)
+      (while (and (<= pos len)
+                  (setq pos (string-search oldcontent content pos)))
+        (let ((line-num (line-number-at-pos (1+ pos))))
+          (push (cons pos line-num) matches))
+        (setq pos (+ pos step))))
+    (nreverse matches)))
+
+(defun ellama-tools--edit-file-apply-replacement
+    (content oldcontent newcontent replace-all)
+  "Return CONTENT with exact case-sensitive OLDCONTENT replaced by NEWCONTENT.
+When REPLACE-ALL is non-nil, replace every occurrence; otherwise replace
+only the single match."
+  (with-temp-buffer
+    (insert content)
+    (goto-char (point-min))
+    (let ((case-fold-search nil))
+      (if replace-all
+          (while (search-forward oldcontent nil t)
+            (replace-match newcontent t t))
+        (when (search-forward oldcontent nil t)
+          (replace-match newcontent t t))))
+    (buffer-string)))
 
 (defun ellama-tools--write-file-buffer-content (file-name content)
   "Write CONTENT to FILE-NAME and update any visiting buffer."
@@ -6281,52 +6398,87 @@ TIMEOUT is the optional command timeout in seconds."
                (message "Ellama: unable to revert %s after save: %s"
                         file-name (error-message-string err))))))))))
 
-(defun ellama-tools-edit-file-tool (callback file-name oldcontent newcontent)
+(defun ellama-tools-edit-file-tool
+    (callback file-name oldcontent newcontent &optional replace-all)
   "Edit FILE-NAME and call CALLBACK with the result.
-Replace OLDCONTENT with NEWCONTENT."
-  (let ((result
-         (or (ellama-tools--tool-check-file-access file-name 'read)
-             (ellama-tools--tool-check-file-access file-name 'write)
-             (when (not (file-exists-p file-name))
-               (format "Cannot edit %s: file does not exist." file-name))
-             (when (file-directory-p file-name)
-               (format "Cannot edit %s: path is a directory." file-name))
-             (condition-case err
-                 (let ((content (with-temp-buffer
-                                  (insert-file-contents file-name)
-                                  (buffer-string))))
-                   (if (not (string-match (regexp-quote oldcontent) content))
-                       (ellama-tools--edit-file-old-content-not-found-message
-                        file-name)
-                     (ellama-tools--mark-file-read file-name)
-                     (let* ((candidate (replace-match newcontent t t content))
-                            (decision
-                             (ellama-tools--balanced-edit-check-candidate
-                              "Edit" file-name candidate content oldcontent
-                              newcontent))
-                            (rejection (plist-get decision :rejection))
-                            (auto-fixed (plist-get decision :auto-fixed))
-                            (fixed-text (plist-get decision :fixed-text))
-                            (text-to-write (if (and auto-fixed fixed-text)
-                                               fixed-text
-                                             candidate)))
-                       (if rejection
-                           rejection
-                         (ellama-tools--run-edit-with-shell-hooks
-                          "edit_file" "edit" file-name
-                          (lambda ()
-                            (ellama-tools--write-file-buffer-content
-                             file-name text-to-write))
-                          (format "Edited %s%s."
-                                  file-name
-                                  (ellama-tools--balanced-edit-success-suffix
-                                   decision))
-                          callback)
-                         nil))))
-               (file-error
-                (format "Cannot edit %s: %s"
-                        file-name
-                        (error-message-string err)))))))
+Replace exact, case-sensitive OLDCONTENT with NEWCONTENT.
+When REPLACE-ALL is non-nil, replace every occurrence; otherwise reject
+ambiguous edits that match more than once."
+  (let* ((do-replace-all (ellama-tools--json-truthy-p replace-all))
+         (result
+          (or (ellama-tools--tool-check-file-access file-name 'read)
+              (ellama-tools--tool-check-file-access file-name 'write)
+              (when (not (file-exists-p file-name))
+                (format "Cannot edit %s: file does not exist." file-name))
+              (when (file-directory-p file-name)
+                (format "Cannot edit %s: path is a directory." file-name))
+              (when (or (not (stringp oldcontent)) (string-empty-p oldcontent))
+                (concat
+                 "No replacement made: oldcontent must not be empty. "
+                 "Use `prepend_file', `append_file', or `write_file' instead."))
+              (condition-case err
+                  (let* ((content (with-temp-buffer
+                                    (insert-file-contents file-name)
+                                    (buffer-string)))
+                         (matches (ellama-tools--edit-file-find-matches
+                                   content oldcontent))
+                         (match-count (length matches)))
+                    (cond
+                     ((zerop match-count)
+                      (ellama-tools--edit-file-old-content-not-found-message
+                       file-name content oldcontent))
+                     ((and (> match-count 1) (not do-replace-all))
+                      (let* ((line-nums (mapcar (lambda (m)
+                                                  (number-to-string (cdr m)))
+                                                matches))
+                             (shown (if (> (length line-nums) 10)
+                                        (concat
+                                         (mapconcat #'identity
+                                                    (seq-take line-nums 10)
+                                                    ", ")
+                                         ", ...")
+                                      (mapconcat #'identity line-nums ", "))))
+                        (format
+                         (concat
+                          "No replacement made: oldcontent matched %d times in %s "
+                          "(lines %s). Include more surrounding context to make "
+                          "the match unique, or pass replace_all=true.")
+                         match-count file-name shown)))
+                     (t
+                      (ellama-tools--mark-file-read file-name)
+                      (let* ((candidate
+                              (ellama-tools--edit-file-apply-replacement
+                               content oldcontent newcontent do-replace-all))
+                             (decision
+                              (ellama-tools--balanced-edit-check-candidate
+                               "Edit" file-name candidate content oldcontent
+                               newcontent))
+                             (rejection (plist-get decision :rejection))
+                             (auto-fixed (plist-get decision :auto-fixed))
+                             (fixed-text (plist-get decision :fixed-text))
+                             (text-to-write (if (and auto-fixed fixed-text)
+                                                fixed-text
+                                              candidate)))
+                        (if rejection
+                            rejection
+                          (ellama-tools--run-edit-with-shell-hooks
+                           "edit_file" "edit" file-name
+                           (lambda ()
+                             (ellama-tools--write-file-buffer-content
+                              file-name text-to-write))
+                           (format "Edited %s%s%s."
+                                   file-name
+                                   (if (> match-count 1)
+                                       (format " (%d replacements)" match-count)
+                                     "")
+                                   (ellama-tools--balanced-edit-success-suffix
+                                    decision))
+                           callback)
+                          nil)))))
+                (file-error
+                 (format "Cannot edit %s: %s"
+                         file-name
+                         (error-message-string err)))))))
     (when result
       (funcall callback result)))
   nil)
@@ -6363,19 +6515,23 @@ Replace OLDCONTENT with NEWCONTENT."
      :type
      string
      :description
-     "New content to replace with."))
+     "New content to replace with.")
+    (:name
+     "replace_all"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "When true, replace every exact occurrence of oldcontent. When false or omitted, fail if oldcontent matches more than once."))
    :description
-   "Edit file FILE_NAME. Replace OLDCONTENT with NEWCONTENT."))
+   "Edit file FILE_NAME by replacing exact, case-sensitive OLDCONTENT with NEWCONTENT. Fails on empty or ambiguous matches unless replace_all is true."))
 
 (defvar ellama-tools--processes (make-hash-table :test 'equal)
   "Hash table mapping managed background process IDs to state plists.")
 
 (defvar ellama-tools--next-process-id 0
   "Monotonic counter for managed background process IDs.")
-
-(defun ellama-tools--json-truthy-p (value)
-  "Return non-nil when JSON boolean VALUE is true."
-  (and value (not (eq value :json-false))))
 
 (defun ellama-tools--normalize-process-output (text)
   "Strip ANSI escapes and resolve carriage-return overwrites in TEXT."
@@ -7315,10 +7471,6 @@ Prefer this tool to permanent deletion when removing valuable or uncertain
 files. Uses the user-configured trash command; reports an error if unavailable.
 Paths are literal; glob patterns are not expanded. Never empties the trash."))
 
-(defun ellama-tools--grep-bool-p (value)
-  "Return non-nil when JSON boolean VALUE is truthy."
-  (and value (not (memq value '(:false :json-false)))))
-
 (defun ellama-tools--grep-resolve-backend ()
   "Return effective search backend symbol (`rg' or `grep')."
   (pcase ellama-tools-grep-backend
@@ -7328,7 +7480,7 @@ Paths are literal; glob patterns are not expanded. Never empties the trash."))
 
 (defun ellama-tools--grep-case-args (case-sensitive)
   "Return grep/rg arguments for CASE-SENSITIVE matching."
-  (unless (ellama-tools--grep-bool-p case-sensitive)
+  (unless (ellama-tools--json-truthy-p case-sensitive)
     '("-i")))
 
 (defun ellama-tools--grep-context-args (context-lines)
@@ -7339,7 +7491,7 @@ Paths are literal; glob patterns are not expanded. Never empties the trash."))
 (defun ellama-tools--grep-search-args (case-sensitive &optional regex backend)
   "Return backend arguments for CASE-SENSITIVE and REGEX matching.
 BACKEND is `rg' or `grep' (defaults to `grep')."
-  (let ((use-regex (ellama-tools--grep-bool-p regex)))
+  (let ((use-regex (ellama-tools--json-truthy-p regex)))
     (append
      (ellama-tools--grep-case-args case-sensitive)
      (cond
@@ -7435,7 +7587,7 @@ optionally restricts searched files (for example \"*.el\").
 CONTEXT-LINES optionally includes up to 5 lines of surrounding context."
   (let ((search-dir (expand-file-name dir))
         (timeout (ellama-tools--shell-command-timeout timeout))
-        (use-regex (ellama-tools--grep-bool-p regex)))
+        (use-regex (ellama-tools--json-truthy-p regex)))
     (or (ellama-tools--tool-check-file-access search-dir 'list)
         (json-encode
          (cond
@@ -7525,7 +7677,7 @@ expression matching.  Match case-insensitively unless CASE-SENSITIVE is
 non-nil.  CONTEXT-LINES optionally includes up to 5 lines of surrounding
 context."
   (setq file (ellama-tools--resolve-read-file-name file))
-  (let ((use-regex (ellama-tools--grep-bool-p regex)))
+  (let ((use-regex (ellama-tools--json-truthy-p regex)))
     (or (ellama-tools--tool-check-file-access file 'read)
         (json-encode
          (cond
@@ -7596,19 +7748,35 @@ context."
    :description
    "Return current project root directory."))
 
-(defun ellama-tools-ask-user-tool (question answer-variant-list)
+(defun ellama-tools-ask-user-tool (question &optional answer-variant-list)
   "Ask user a QUESTION to receive a clarification.
-ANSWER-VARIANT-LIST is a list of possible answer variants."
+ANSWER-VARIANT-LIST is an optional list of possible answer variants."
   (if noninteractive
       (format
        (concat "Cannot prompt user interactively in noninteractive mode "
                "(question: %s).  Proceed with available information or stop "
                "and report the blocker.")
        question)
-    (completing-read (concat question " ")
-                     (if (stringp answer-variant-list)
-                         (seq--into-list (json-parse-string answer-variant-list))
-                       (seq--into-list answer-variant-list)))))
+    (let ((variants
+           (cond
+            ((null answer-variant-list) nil)
+            ((stringp answer-variant-list)
+             (let ((trimmed (string-trim answer-variant-list)))
+               (unless (string-empty-p trimmed)
+                 (condition-case nil
+                     (let ((parsed (json-parse-string trimmed)))
+                       (if (sequencep parsed)
+                           (seq--into-list parsed)
+                         (list trimmed)))
+                   (error (list trimmed))))))
+            ((sequencep answer-variant-list)
+             (seq--into-list answer-variant-list))
+            (t nil))))
+      (condition-case nil
+          (if variants
+              (completing-read (concat question " ") variants)
+            (read-string (concat question " ")))
+        (quit "User cancelled the question.")))))
 
 (ellama-tools-define-tool
  '(:function
@@ -7625,12 +7793,13 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."
     (:name
      "answer_variant_list"
      :type array
+     :optional t
      :description
-     "List of possible answer variants."
+     "Optional list of possible answer variants. Omit for free-form input."
      :items (:type string)))
    :description
    "Ask user a QUESTION to receive a clarification.
-ANSWER-VARIANT-LIST is a list of possible answer variants."))
+ANSWER-VARIANT-LIST is an optional list of possible answer variants."))
 
 (defun ellama-tools-count-lines-tool (file-name)
   "Count lines in file FILE-NAME."
@@ -7659,62 +7828,85 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."))
    :description
    "Count lines in file FILE_NAME."))
 
-(defun ellama-tools-lines-range-tool (file-name from to)
-  "Return content of file FILE-NAME lines in range FROM TO."
+(defun ellama-tools--number-lines-from (text start-line)
+  "Prefix each line in TEXT with its 1-based line number from START-LINE."
+  (let ((idx start-line)
+        numbered)
+    (dolist (line (split-string text "\n"))
+      (push (format "%d: %s" idx line) numbered)
+      (setq idx (1+ idx)))
+    (mapconcat #'identity (nreverse numbered) "\n")))
+
+(defun ellama-tools-lines-range-tool
+    (file-name from to &optional with-line-numbers)
+  "Return content of file FILE-NAME lines in range FROM TO.
+When WITH-LINE-NUMBERS is non-nil, prefix each line with its line number."
   (setq file-name (ellama-tools--resolve-read-file-name file-name))
-  (or (ellama-tools--tool-check-file-access file-name 'read)
-      (json-encode
-       (cond
-        ((not (file-exists-p file-name))
-         (format "File %s does not exist." file-name))
-        ((file-directory-p file-name)
-         (format "%s is a directory, not a file." file-name))
-        ((> from to)
-         (format "Invalid line range for %s: from (%s) is greater than to (%s)."
-                 file-name
-                 from
-                 to))
-        ((< from 1)
-         (format "Invalid line range for %s: from (%s) must be at least 1."
-                 file-name
-                 from))
-        (t
-         (with-temp-buffer
-           (insert-file-contents file-name)
-           (let ((line-count (count-lines (point-min) (point-max))))
-             (if (> from line-count)
+  (let ((from (if (numberp from) (truncate from) from))
+        (to (if (numberp to) (truncate to) to))
+        (number-lines (ellama-tools--json-truthy-p with-line-numbers)))
+    (or (ellama-tools--tool-check-file-access file-name 'read)
+        (json-encode
+         (cond
+          ((not (file-exists-p file-name))
+           (format "File %s does not exist." file-name))
+          ((file-directory-p file-name)
+           (format "%s is a directory, not a file." file-name))
+          ((> from to)
+           (format "Invalid line range for %s: from (%s) is greater than to (%s)."
+                   file-name
+                   from
+                   to))
+          ((< from 1)
+           (format "Invalid line range for %s: from (%s) must be at least 1."
+                   file-name
+                   from))
+          (t
+           (with-temp-buffer
+             (insert-file-contents file-name)
+             (let ((line-count (count-lines (point-min) (point-max))))
+               (cond
+                ((zerop line-count)
+                 (ellama-tools--mark-file-read file-name)
+                 (format "File %s is empty (0 lines)." file-name))
+                ((> from line-count)
                  (format
                   "Invalid line range for %s: from (%s) exceeds line count (%s)."
                   file-name
                   from
-                  line-count)
-               (let* ((actual-to (min to line-count))
-                      (start (progn
+                  line-count))
+                (t
+                 (let* ((actual-to (min to line-count))
+                        (start (progn
+                                 (goto-char (point-min))
+                                 (forward-line (1- from))
+                                 (beginning-of-line)
+                                 (point)))
+                        (end (progn
                                (goto-char (point-min))
-                               (forward-line (1- from))
-                               (beginning-of-line)
+                               (forward-line (1- actual-to))
+                               (end-of-line)
                                (point)))
-                      (end (progn
-                             (goto-char (point-min))
-                             (forward-line (1- actual-to))
-                             (end-of-line)
-                             (point)))
-                      (warning
-                       (when (> to line-count)
-                         (format
-                          (concat
-                           "Warning: file %s contains only %s lines; "
-                           "requested range ends at line %s.\n\n")
-                          file-name
-                          line-count
-                          to))))
-                 (prog1
-                     (concat
-                      warning
-                      (ellama-tools--sanitize-tool-text-output
-                       (buffer-substring-no-properties start end)
-                       (format "File %s" file-name)))
-                   (ellama-tools--mark-file-read file-name)))))))))))
+                        (raw (buffer-substring-no-properties start end))
+                        (body (if number-lines
+                                  (ellama-tools--number-lines-from raw from)
+                                raw))
+                        (warning
+                         (when (> to line-count)
+                           (format
+                            (concat
+                             "Warning: file %s contains only %s lines; "
+                             "requested range ends at line %s.\n\n")
+                            file-name
+                            line-count
+                            to))))
+                   (prog1
+                       (concat
+                        warning
+                        (ellama-tools--sanitize-tool-text-output
+                         body
+                         (format "File %s" file-name)))
+                     (ellama-tools--mark-file-read file-name)))))))))))))
 
 (ellama-tools-define-tool
  '(:function
@@ -7739,7 +7931,15 @@ ANSWER-VARIANT-LIST is a list of possible answer variants."))
      :type
      number
      :description
-     "Ending line number."))
+     "Ending line number.")
+    (:name
+     "with_line_numbers"
+     :type
+     boolean
+     :optional
+     t
+     :description
+     "When true, prefix each returned line with its 1-based line number. Defaults to false."))
    :description
    "Return content of file FILE_NAME lines in range FROM TO."))
 
