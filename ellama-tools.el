@@ -737,7 +737,7 @@ after TIMEOUT seconds without blocking indefinitely."
             nil))))
 
 (defun ellama-tools--mandatory-effective-timeout (&optional timeout)
-  "Return positive fail-closed timeout in seconds for mandatory prompts.
+  "Return positive fail-closed timeout in seconds for mandatory approval.
 Uses TIMEOUT when positive, else `ellama-tools-confirm-timeout', else
 `ellama-tools-mandatory-confirm-default-timeout', else 30."
   (cond
@@ -8034,7 +8034,7 @@ BACKEND is `rg' or `grep' (defaults to `grep')."
       (t '("-E"))))))
 
 (defun ellama-tools--pattern-looks-like-regex-p (pattern)
-  "Return non-nil when PATTERN contains common regular expression syntax."
+  "Return non-nil when PATTERN has common regular expression syntax."
   (and (stringp pattern)
        (> (length pattern) 1)
        (let ((case-fold-search nil))
