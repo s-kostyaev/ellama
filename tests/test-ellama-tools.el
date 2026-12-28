@@ -9362,6 +9362,46 @@ END_ELLAMA_AGENT_STATE"))
       (ellama-tools--cleanup-all-processes)
       (delete-directory dir t))))
 
+(ert-deftest test-ellama-tools-dlp-warn-prompts-respect-confirm-timeout ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((noninteractive nil)
+        (ellama-tools-confirm-timeout 0.05)
+        (ellama-tools-irreversible-require-typed-confirm t))
+    ;; Output warn choice falls back to `redact' on timeout.
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (&rest _) (sleep-for 0.3) ?a)))
+      (should (eq (ellama-tools--dlp-output-warn-choice "shell_command" "Secret detected")
+                  'redact))
+      ;; Input warn choice falls back to nil (deny) on timeout.
+      (should-not (ellama-tools--dlp-confirm-warn "shell_command" "Secret detected"))
+      ;; Outbound prompt warn choice falls back to `redact' on timeout.
+      (should (eq (ellama-tools-dlp--prompt-warn-choice "Secret in prompt")
+                  'redact)))
+    ;; Typed irreversible confirmation falls back to nil (deny) on timeout.
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _) (sleep-for 0.3) ellama-tools-irreversible-typed-confirm-phrase)))
+      (should-not (ellama-tools--dlp-confirm-warn-strong "shell_command" "Irreversible")))))
+
+(ert-deftest test-ellama-tools-dlp-output-warn-behavior-redact-auto-redacts ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-dlp-enabled t)
+        (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-scan-env-exact-secrets nil)
+        (ellama-tools-dlp-output-default-action 'warn)
+        (ellama-tools-dlp-output-warn-behavior 'redact)
+        (ellama-tools-dlp-regex-rules '((:id "token"
+                                             :pattern "SECRET"
+                                             :directions (output))))
+        (ellama-tools-dlp-log-targets '(memory))
+        (prompted nil))
+    (cl-letf (((symbol-function 'ellama-tools--dlp-output-warn-choice)
+               (lambda (&rest _) (setq prompted t) 'allow)))
+      (let ((out (ellama-tools--postprocess-output-result
+                  "shell_command"
+                  "xxSECRETyy")))
+        (should-not prompted)
+        (should (equal out "xx[REDACTED:token]yy"))))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

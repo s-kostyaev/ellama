@@ -63,6 +63,7 @@
 
 (defvar ellama-extraction-provider)
 (defvar ellama-provider)
+(defvar ellama-tools-confirm-timeout)
 
 (defgroup ellama-tools-dlp nil
   "DLP settings for `ellama' tools."
@@ -1801,10 +1802,13 @@ Replace `RULE_ID' with the detector rule identifier when redacting."
 (defcustom ellama-tools-dlp-output-warn-behavior 'confirm
   "Control how output `warn' verdicts are handled.
 `allow' passes output through.
-`confirm' asks whether to return output.
+`confirm' asks whether to return output (falling back to `redact' when
+`ellama-tools-confirm-timeout' expires).
+`redact' redacts detected findings automatically without prompting.
 `block' blocks output immediately."
   :type '(choice (const :tag "Allow" allow)
                  (const :tag "Confirm" confirm)
+                 (const :tag "Redact" redact)
                  (const :tag "Block" block))
   :group 'ellama-tools-dlp)
 
@@ -6301,13 +6305,28 @@ When COUNT is non-nil, summarize only the newest COUNT incidents."
 Return one of symbols `allow', `redact', or `block'."
   (if noninteractive
       'redact
-    (pcase (read-char-choice
-            (format "%s. Outbound prompt: (a)llow, (r)edact, (b)lock: "
-                    (or message "DLP warning"))
-            '(?a ?r ?b))
-      (?a 'allow)
-      (?r 'redact)
-      (_ 'block))))
+    (let* ((timeout (and (boundp 'ellama-tools-confirm-timeout)
+                         (numberp ellama-tools-confirm-timeout)
+                         (> ellama-tools-confirm-timeout 0)
+                         ellama-tools-confirm-timeout))
+           (base-prompt (format "%s. Outbound prompt: (a)llow, (r)edact, (b)lock: "
+                                (or message "DLP warning")))
+           (ans
+            (if timeout
+                (let ((full-prompt
+                       (format "%s [default r in %gs]: "
+                               (string-trim-right base-prompt "[: ]+")
+                               timeout)))
+                  (condition-case nil
+                      (with-timeout (timeout ?r)
+                        (read-char-choice full-prompt '(?a ?r ?b)))
+                    (quit ?b)
+                    (error ?r)))
+              (read-char-choice base-prompt '(?a ?r ?b)))))
+      (pcase ans
+        (?a 'allow)
+        (?r 'redact)
+        (_ 'block)))))
 
 ;;;###autoload
 (defun ellama-tools-dlp-scan-prompt (text &optional source)

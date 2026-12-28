@@ -325,10 +325,11 @@ specific backend."
   :group 'ellama)
 
 (defcustom ellama-tools-confirm-timeout nil
-  "Optional timeout in seconds for tool confirmation prompts.
-When set to a positive number, unanswered confirmation prompts
-automatically select the safe default (deny) after that many seconds so
-unattended sessions do not block indefinitely."
+  "Optional timeout in seconds for tool and DLP confirmation prompts.
+When set to a positive number, unanswered tool and input DLP confirmation
+prompts automatically select the safe default (deny), and unanswered output
+or outbound-prompt DLP warning prompts automatically select `redact', after
+that many seconds so unattended sessions do not block indefinitely."
   :type '(choice (const :tag "No timeout" nil)
                  (number :tag "Seconds"))
   :group 'ellama)
@@ -1300,6 +1301,9 @@ TOOL-METADATA may provide identity fields for scan context."
        (pcase ellama-tools-dlp-output-warn-behavior
          ('allow
           text)
+         ('redact
+          (ellama-tools--dlp-redact-output-from-scan
+           scan text tool-name))
          ('block
           (or (plist-get verdict :message)
               (format "DLP blocked output for tool %s" tool-name)))
@@ -3144,13 +3148,15 @@ CALL-DETAILS contains named printable arguments for prompt and view output."
     (save-window-excursion
       (catch 'done
         (while t
-          (pcase (read-char-choice
-                  (format "%s. Proceed with %s %s(%s)? (y/n/v): "
-                          (or message "DLP warning")
-                          (or subject "tool")
-                          tool-name
-                          (ellama-tools--dlp-call-summary call-details))
-                  '(?y ?n ?v))
+          (pcase (car (ellama-tools--read-char-choice
+                       (format "%s. Proceed with %s %s(%s)? (y/n/v): "
+                               (or message "DLP warning")
+                               (or subject "tool")
+                               tool-name
+                               (ellama-tools--dlp-call-summary call-details))
+                       '(?y ?n ?v)
+                       ellama-tools-confirm-timeout
+                       ?n))
             (?y
              (throw 'done t))
             (?v
@@ -3179,8 +3185,10 @@ CALL-DETAILS contains named printable arguments for prompt and view output."
     (save-window-excursion
       (catch 'done
         (while t
-          (let ((typed
-                 (read-string
+          (let* ((timeout (and (numberp ellama-tools-confirm-timeout)
+                               (> ellama-tools-confirm-timeout 0)
+                               ellama-tools-confirm-timeout))
+                 (base-prompt
                   (format
                    (concat
                     "%s. Type \"%s\" to proceed, \"v\" to view details, "
@@ -3188,7 +3196,18 @@ CALL-DETAILS contains named printable arguments for prompt and view output."
                    (or message "DLP warn-strong input")
                    ellama-tools-irreversible-typed-confirm-phrase
                    tool-name
-                   (ellama-tools--dlp-call-summary call-details)))))
+                   (ellama-tools--dlp-call-summary call-details)))
+                 (typed
+                  (if timeout
+                      (condition-case nil
+                          (with-timeout (timeout "")
+                            (read-string
+                             (format "%s [default deny in %gs]: "
+                                     (string-trim-right base-prompt "[: ]+")
+                                     timeout)))
+                        (quit "")
+                        (error ""))
+                    (read-string base-prompt))))
             (cond
              ((string= typed ellama-tools-irreversible-typed-confirm-phrase)
               (throw 'done t))
@@ -3206,15 +3225,17 @@ CALL-DETAILS contains named printable arguments for prompt and view output."
   (save-window-excursion
     (catch 'done
       (while t
-        (pcase (read-char-choice
-                (format
-                 (concat
-                  "%s. Audit sink write failed. Proceed without durable "
-                  "logging for irreversible call %s(%s)? (y/n/v): ")
-                 (or message "DLP blocked irreversible input")
-                 tool-name
-                 (ellama-tools--dlp-call-summary call-details))
-                '(?y ?n ?v))
+        (pcase (car (ellama-tools--read-char-choice
+                     (format
+                      (concat
+                       "%s. Audit sink write failed. Proceed without durable "
+                       "logging for irreversible call %s(%s)? (y/n/v): ")
+                      (or message "DLP blocked irreversible input")
+                      tool-name
+                      (ellama-tools--dlp-call-summary call-details))
+                     '(?y ?n ?v)
+                     ellama-tools-confirm-timeout
+                     ?n))
           (?y
            (throw 'done t))
           (?v
@@ -3275,12 +3296,14 @@ Return one of symbols `allow', `redact' or `block'."
     (save-window-excursion
       (catch 'done
         (while t
-          (pcase (read-char-choice
-                  (format
-                   "%s. Output from tool %s: (a)llow, (r)edact, (b)lock, (v)iew: "
-                   (or message "DLP warning")
-                   tool-name)
-                  '(?a ?r ?b ?y ?n ?v))
+          (pcase (car (ellama-tools--read-char-choice
+                       (format
+                        "%s. Output from tool %s: (a)llow, (r)edact, (b)lock, (v)iew: "
+                        (or message "DLP warning")
+                        tool-name)
+                       '(?a ?r ?b ?y ?n ?v)
+                       ellama-tools-confirm-timeout
+                       ?r))
             ((or ?a ?y)
              (throw 'done 'allow))
             (?r
@@ -8720,6 +8743,14 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                       ((or 'warn 'warn-strong)
                        (pcase ellama-tools-dlp-output-warn-behavior
                          ('allow raw-text)
+                         ('redact
+                          (if findings
+                              (ellama-tools--dlp-redact-output-from-scan
+                               scan raw-text "task_from_template")
+                            (error "%s"
+                                   (ellama-tools--task-template-error
+                                    (or (plist-get verdict :message)
+                                        "DLP blocked task template content")))))
                          ('block
                           (error "%s"
                                  (ellama-tools--task-template-error
