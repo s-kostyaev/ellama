@@ -2183,6 +2183,77 @@ To extract text from a PDF...
   system prompt.
 - *Activation*: The LLM loads ~SKILL.md~ content via ~read_file~ when needed.
 
+** Recommended CLI Tools and Skills
+
+Ellama keeps its built-in toolset intentionally small so tool schemas do not
+crowd the context window.  For specialized workflows (interactive terminals,
+browser UI verification, web/local research, and structure-first document
+querying), pair ~shell_command~ with dedicated native CLI tools and their
+~SKILL.md~ instructions.
+
+The five companion OCaml CLIs below ship as prebuilt binaries (no OCaml
+toolchain required) with bundled skills:
+
+- [[https://github.com/s-kostyaev/ixtty][ixtty]] (skill: ~ixtty~):
+  ~libvterm~-backed PTY and TUI inspection CLI for interactive programs
+  (~curses~, ~emacs -nw~, ~pdb~, REPLs, debuggers).  Supports structured keys,
+  styled screen snapshots, resize/reflow checks, ~handoff~/~attach~ for
+  passwords or 2FA, and host-approved ~--unsandboxed~ sessions via
+  ~shell_command~ with ~no_sandbox=true~.
+- [[https://github.com/s-kostyaev/ixprobe][ixprobe]] (skill: ~ixprobe~): Chrome
+  DevTools Protocol CLI for inspecting and verifying live web pages and frontend
+  apps (accessibility snapshots, clicks/forms, screenshots, uploads and
+  downloads, and visible-window login handoff) without heavy browser MCP
+  schemas.
+- [[https://github.com/s-kostyaev/sandwalk][sandwalk]] and ~swq~ (skills: ~swq~,
+  ~deep-research~): deterministic stateless web/local/Info search and fetch
+  (~swq~), plus durable multi-step research with immutable snapshots, exact
+  excerpts, and interruption recovery (~deep-research~).
+- [[https://github.com/s-kostyaev/oq][oq]] (skill: ~oq~): deterministic,
+  structure-first querying for Org-mode files and directories (headings,
+  sections, TODOs, properties, tables) so agents extract only relevant sections
+  instead of loading entire files.
+- [[https://github.com/s-kostyaev/texiq][texiq]] (skill: ~texiq~):
+  structure-first querying of installed GNU Info manuals (Emacs, Elisp, Org,
+  GCC, and more), including ~--emacs~ to reuse the active Emacs
+  ~Info-directory-list~.
+
+Install all five via the shared Homebrew tap (macOS Apple Silicon and Linux
+x86_64) or download platform archives from each project's GitHub Releases:
+
+#+begin_src shell
+brew tap s-kostyaev/tap
+brew install ixtty ixprobe sandwalk oq texiq
+#+end_src
+
+Link their bundled skills into ~ellama-skills-global-path~
+(=~/.emacs.d/ellama/skills/= by default):
+
+#+begin_src shell
+mkdir -p ~/.emacs.d/ellama/skills
+PREFIX="$(brew --prefix)"
+ln -s "$PREFIX/share/ixtty/skills/ixtty" ~/.emacs.d/ellama/skills/ixtty
+ln -s "$PREFIX/share/ixprobe/skills/ixprobe" ~/.emacs.d/ellama/skills/ixprobe
+ln -s "$PREFIX/share/sandwalk/skills/swq" ~/.emacs.d/ellama/skills/swq
+ln -s "$PREFIX/share/sandwalk/skills/deep-research" ~/.emacs.d/ellama/skills/deep-research
+ln -s "$PREFIX/share/oq/skills/oq" ~/.emacs.d/ellama/skills/oq
+ln -s "$PREFIX/share/texiq/skills/texiq" ~/.emacs.d/ellama/skills/texiq
+#+end_src
+
+When ~ellama-tools-use-srt~ is enabled, start the host daemons ~ixtty serve~ and
+~ixprobe serve~ outside the sandbox and add their ~sessions~ directories to
+~network.allowUnixSockets~ in =~/.srt-settings.json= (see the ~srt~ policy
+section above).
+
+*** External Companion Tool: mq
+
+[[https://github.com/muqsitnawaz/mq][mq]] (skill: ~mq~) is an independent
+third-party CLI for structure-first querying of Markdown, HTML, PDF, JSON,
+JSONL, and YAML documents without embeddings or vector databases.  It pairs well
+with Ellama for triaging large documentation trees and PDF collections; install
+the binary and link its ~skills/mq~ directory into =~/.emacs.d/ellama/skills/mq=
+following the upstream repository instructions.
+
 * Acknowledgments
 
 Thanks to [[https://github.com/jmorganca][Jeffrey Morgan]] for
