@@ -1,3 +1,26 @@
+* Version 1.41.0
+- Harden deterministic Stage-1 tool DLP in ~ellama-tools-dlp.el~: support
+  compressed RFC 4291 IPv6 addresses, compact and unsigned ~alg=none~ JWTs,
+  JSON-quoted secret keys, ~passphrase~ / ~aws_access_key_id~ / ~private_key~
+  assignments, non-bypassable generic secret placeholder filtering,
+  version-label IPv4 false-positive suppression, and US 10-digit dashed phone
+  numbers.
+- Add homoglyph (~ellama-tools-dlp--fold-confusables-with-map~),
+  ~+~-concatenation (~ellama-tools-dlp--deconcat-with-map~), and URL
+  percent-encoding (~ellama-tools-dlp--percent-decode-with-map~) shadow views
+  with exact source offset remapping, plus standalone Base64/Base64URL, RFC 4648
+  Base32, and printable Hex secret and structured-PII decoding, and fix
+  multibyte string construction in ~ellama-tools-dlp--dekern-with-map~.
+- Add built-in input DLP rule ~secret-credential-file-path~ blocking reads of
+  sensitive credential paths (such as ~~/.ssh/id_*~, ~~/.aws/credentials~,
+  ~/secrets/*~, ~*.key~, ~*.pem~, and ~.env~) while preserving public keys and
+  example files.
+- Add headless batch DLP CLI (~eval/dlp/cli.el~), Drawerrr evaluation adapter
+  (~eval/dlp/drawerrr_adapter.py~), ~srt~ sandbox-check wrapper
+  (~eval/dlp/srt_sandbox_runner.py~), offline Docker runner
+  (~docker/dlp-eval.Dockerfile~), and documented offline scope in
+  ~eval/dlp/README.md~.
+
 * Version 1.40.0
 - Add ~ellama-request-start-hook~, a normal hook run once in the target output
   buffer right before an LLM request starts in ~ellama-stream~. It does not
