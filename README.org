@@ -2223,6 +2223,8 @@ x86_64) or download platform archives from each project's GitHub Releases:
 
 #+begin_src shell
 brew tap s-kostyaev/tap
+# Newer Homebrew versions may require trusting third-party taps once:
+brew trust s-kostyaev/tap
 brew install ixtty ixprobe sandwalk oq texiq
 #+end_src
 
@@ -2248,11 +2250,13 @@ section above).
 *** External Companion Tool: mq
 
 [[https://github.com/muqsitnawaz/mq][mq]] (skill: ~mq~) is an independent
-third-party CLI for structure-first querying of Markdown, HTML, PDF, JSON,
-JSONL, and YAML documents without embeddings or vector databases.  It pairs well
-with Ellama for triaging large documentation trees and PDF collections; install
-the binary and link its ~skills/mq~ directory into =~/.emacs.d/ellama/skills/mq=
-following the upstream repository instructions.
+third-party CLI originally built for structure-first Markdown querying, with
+built-in support for Markdown, HTML, JSON, JSONL, YAML, and office formats
+(CSV/XLSX/DOCX/PPTX), plus optional PDF querying via external tools (~pdftotext~
+and Python/PyMuPDF).  It complements ~oq~ (Org-mode) and ~texiq~ (GNU Info) for
+triaging large documentation trees without embeddings or vector databases;
+install the binary and link its ~skills/mq~ directory into
+=~/.emacs.d/ellama/skills/mq= following the upstream repository instructions.
 
 * Acknowledgments
 
