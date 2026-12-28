@@ -566,6 +566,9 @@ generated text string.
 - ~ellama-tools-process-max-output-bytes~: Maximum output bytes retained in each
   managed background process buffer before trimming the oldest output (default
   524288).
+- ~ellama-tools-grep-backend~: Search backend for ~grep~ and ~grep_in_file~
+  (~auto~ uses ~rg~ when available and falls back to ~grep~; set to ~rg~ or
+  ~grep~ to force one).
 
 *** DLP and Irreversible Actions
 
