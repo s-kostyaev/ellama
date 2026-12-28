@@ -2247,6 +2247,31 @@ When ~ellama-tools-use-srt~ is enabled, start the host daemons ~ixtty serve~ and
 ~network.allowUnixSockets~ in =~/.srt-settings.json= (see the ~srt~ policy
 section above).
 
+*** External Runtime Dependencies
+
+The OCaml CLIs ship as standalone native binaries (no OCaml toolchain needed),
+and ~oq~, ~texiq~, and ~ixtty~ require no extra packages (~ixtty serve~ uses
+~srt~ automatically when installed; ~texiq --emacs~ uses ~emacsclient~).  The
+browser and research workflows rely on external tools depending on which
+features you use:
+
+- *~ixprobe~*: Chrome or Chromium (Brave, Edge, and Chrome for Testing are also
+  auto-detected).
+- *~sandwalk~ / ~swq~ (core web fetch & adapters)*: ~jq~, ~pandoc~, ~curl~, and
+  ~python3~ (~jq~ and ~pandoc~ are installed automatically by the Homebrew
+  formula).
+- *~sandwalk~ / ~swq~ (optional adapters)*:
+  - *Web search*: Docker (for the default managed local SearXNG service), an
+    external SearXNG endpoint, API keys (~EXA_API_KEY~, ~TAVILY_API_KEY~,
+    ~SERPER_API_KEY~), or ~ddgr~.
+  - *JS-rendered or authenticated web pages*: ~ixprobe~ + Chrome/Chromium.
+  - *Rich local documents (PDF, DOCX, XLSX, PPTX)*: ~docling~ (default
+    extractor), optional ~xberg~ + ~tesseract~ (fast extractor), ~poppler~
+    (~pdftoppm~) and LibreOffice (~soffice~) for visual page rendering.
+  - *Local discovery & snapshots*: ~ugrep~ (~ugrep+~), optional ~qmd~ (local
+    semantic index), ~rg~, and ~mq~.
+  - *YouTube transcripts*: ~yt-dlp~.
+
 *** External Companion Tool: mq
 
 [[https://github.com/muqsitnawaz/mq][mq]] (skill: ~mq~) is an independent
