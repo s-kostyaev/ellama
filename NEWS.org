@@ -1,3 +1,33 @@
+* Version 1.42.0
+- Add managed background shell processes for ~shell_command~ (defaulting
+  ~ellama-tools-shell-command-timeout-action~ to ~background~; passing
+  ~background: false~ kills on timeout) and the ~shell_process~ tool (~list~,
+  ~read~, ~send~, ~stop~) with session isolation, parent-session visibility for
+  subagent processes, FIFO eviction (~ellama-tools-process-max-finished~),
+  automatic cleanup on session close/Emacs exit, and write/backup evidence
+  recording on exit.
+- Add mandatory fail-closed user confirmation with configurable timeouts
+  (~ellama-tools-confirm-timeout~,
+  ~ellama-tools-mandatory-confirm-default-timeout~,
+  ~ellama-tools-unsandboxed-confirm-timeout~) for running single unsandboxed
+  ~shell_command~ invocations (~no_sandbox: true~) and sending stdin to
+  unsandboxed background processes without interrupting other commands.
+- Add interactive ~tabulated-list-mode~ inspectors for shell processes
+  (~ellama-tools-list-processes~, ~ellama-tools-processes-mode~) and subagents
+  (~ellama-tools-list-subagents~, ~ellama-tools-subagents-mode~) with
+  customizable display functions, syntax-highlighted output buffers
+  (~ellama-tools-output-mode~), ~n~/~p~ navigation, ~k~ process/subagent
+  cancellation, ~f~/~a~ parent-session filtering,
+  ~ellama-tools-switch-to-parent-session~, and transient menu bindings.
+- Improve tool AX across ~grep~ and ~grep_in_file~ (literal-by-default search,
+  optional ~regex~, ripgrep backend with ~--no-ignore-parent~, ~file_glob~,
+  ~context_lines~), ~directory_tree~ (Unicode connectors, ignored build/VCS
+  dirs), ~edit_file~, ~lines_range~, ~read_file~, and ~ask_user~.
+- Reduce ~secret-cli-flag~ DLP false positives on non-password ~-p~ commands and
+  paths while preserving detection for secret flags and generic assignments, and
+  document companion CLI tools and skills (~ixtty~, ~ixprobe~, ~sandwalk~, ~oq~,
+  ~texiq~, ~mq~) in ~README.org~.
+
 * Version 1.41.0
 - Harden deterministic Stage-1 tool DLP in ~ellama-tools-dlp.el~: support
   compressed RFC 4291 IPv6 addresses, compact and unsigned ~alg=none~ JWTs,
