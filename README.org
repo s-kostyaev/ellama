@@ -322,8 +322,8 @@ Optional provider-specific settings:
   via ~task~, ~task_from_template~, or ~follow_up_task~ (with a ~PARENT~
   column); use ~n~/~p~ to navigate, ~RET~ to switch to the live session buffer
   in the same window (or =ellama-tools-output-mode= summary if closed), ~^~ to
-  jump to the parent session, ~f~ to toggle filtering by the current session, or
-  ~S~ to sort.
+  jump to the parent session, ~f~ to toggle filtering by the current session,
+  ~a~ to show all subagents, or ~S~ to sort.
 - ~ellama-tools-switch-to-parent-session~: Switch from a subagent buffer,
   ~*Ellama Subagent Output*~ buffer, or ~*Ellama Subagents*~ line back to the
   parent Ellama session buffer.

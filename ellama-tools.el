@@ -9532,6 +9532,17 @@ longer live."
     (let ((entry-ids (ellama-tools--parent-session-ids-for-id parent)))
       (cl-some (lambda (id) (member id parent-ids)) entry-ids))))
 
+(defun ellama-tools--subagents-show-all ()
+  "Clear any session filter in `*Ellama Subagents*' and show all subagents."
+  (interactive)
+  (unless (derived-mode-p 'ellama-tools-subagents-mode)
+    (user-error "Not in an Ellama subagents buffer"))
+  (setq ellama-tools--subagents-filter-active nil
+        mode-name "Ellama-Subagents")
+  (tabulated-list-revert)
+  (force-mode-line-update)
+  (message "Ellama: showing all subagents."))
+
 (defun ellama-tools--subagents-toggle-filter ()
   "Toggle filtering `*Ellama Subagents*' by current parent session."
   (interactive)
@@ -9603,6 +9614,7 @@ longer live."
     (define-key map (kbd "n") #'next-line)
     (define-key map (kbd "p") #'previous-line)
     (define-key map (kbd "f") #'ellama-tools--subagents-toggle-filter)
+    (define-key map (kbd "a") #'ellama-tools--subagents-show-all)
     (define-key map (kbd "RET") #'ellama-tools--subagents-view-output)
     (define-key map (kbd "<return>") #'ellama-tools--subagents-view-output)
     (define-key map (kbd "^") #'ellama-tools-switch-to-parent-session)
@@ -9615,7 +9627,8 @@ longer live."
 Use `n' and `p' to move between rows, RET to open the live session
 buffer in the same window (or a read-only summary if closed), `^' to
 jump to the parent session, `f' to toggle filtering by the current
-session, `S' to sort by column, `g' to refresh, or `q' to quit."
+session, `a' to show all subagents, `S' to sort by column, `g' to
+refresh, or `q' to quit."
   (setq tabulated-list-format
         [("ID" 6 t)
          ("STATUS" 10 t)
