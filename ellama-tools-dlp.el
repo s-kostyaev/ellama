@@ -1201,7 +1201,7 @@ explicit secret flags and password-bearing `-p' invocations."
            :pattern
            (concat
             "\\b\\(?:SWIFT\\(?:[ /_-]*BIC\\)?\\|BIC\\(?:[ /_-]*SWIFT\\|[ /_-]*Code\\)?\\)"
-            "[ \t]*:?[ \t]*\\([A-Z]\\{6\\}[A-Z0-9]\\{2\\}\\(?:[A-Z0-9]\\{3\\}\\)?\\)\\b")
+            "\\(?:[ \t]*:\\)?[ \t]*\\([A-Z]\\{6\\}[A-Z0-9]\\{2\\}\\(?:[A-Z0-9]\\{3\\}\\)?\\)\\b")
            :case-fold nil
            :match-group 1
            :validator 'ellama-tools-dlp--bic-valid-p
@@ -1217,7 +1217,7 @@ explicit secret flags and password-bearing `-p' invocations."
             "\\b\\(?:Phone\\(?:[ \t]+\\(?:No\\.?\\|Number\\)\\)?\\|"
             "Tel\\.?\\(?:-?Nr\\.?\\)?\\|Telefon\\(?:nummer\\|-?Nr\\.?\\)?\\|"
             "Telefax\\|Fax\\(?:-?Nr\\.?\\|nummer\\)?\\|"
-            "Callback\\|Mobile?\\(?:nummer\\|telefon\\)?\\)[ \t]*:?[ \t]*"
+            "Callback\\|Mobile?\\(?:nummer\\|telefon\\)?\\)\\(?:[ \t]*:\\)?[ \t]*"
             "\\(\\(?:\\(?:\\+\\|00\\)[1-9]\\|0\\|[2-9][0-9]\\{2\\}[ .-]\\)[0-9 \t()./-]*[0-9]\\)")
            :case-fold t
            :match-group 1
@@ -1299,7 +1299,7 @@ explicit secret flags and password-bearing `-p' invocations."
            (concat
             "\\b\\(?:Routing\\(?:[ \t]+Number\\)?\\|ABA\\(?:[ \t]+Number\\)?\\|"
             "Sort[ \t-]?Code\\|Bankleitzahl\\|BLZ\\)"
-            "[ \t]*:?[ \t]*\\([0-9]\\{6,9\\}\\)\\b")
+            "\\(?:[ \t]*:\\)?[ \t]*\\([0-9]\\{6,9\\}\\)\\b")
            :case-fold t
            :match-group 1
            :severity 'medium)
@@ -1308,7 +1308,7 @@ explicit secret flags and password-bearing `-p' invocations."
            (concat
             "\\b\\(?:CVV2?\\|CVC2?\\|CID\\|Security[ \t]+Code\\|"
             "Card[ \t]+Verification[ \t]+\\(?:Code\\|Value\\)\\|Prüfziffer\\)"
-            "[ \t]*:?[ \t]*\\([0-9]\\{3,4\\}\\)\\b")
+            "\\(?:[ \t]*:\\)?[ \t]*\\([0-9]\\{3,4\\}\\)\\b")
            :case-fold t
            :match-group 1
            :severity 'high)
@@ -1325,7 +1325,7 @@ explicit secret flags and password-bearing `-p' invocations."
            :pattern
            (concat
             "\\b\\(?:BBAN\\|Bank[ \t]+Account[ \t]+Number\\)"
-            "[ \t]*:?[ \t]*\\([A-Z0-9]\\{12,24\\}\\)\\b")
+            "\\(?:[ \t]*:\\)?[ \t]*\\([A-Z0-9]\\{12,24\\}\\)\\b")
            :case-fold t
            :match-group 1
            :validator 'ellama-tools-dlp--bban-valid-p
@@ -3082,13 +3082,13 @@ Include scoping fields because cached entries store the normalized rule plist."
     (concat
      "\\`[ \t\r\n]*EXPLAIN[ \t\r\n]+DELETE[ \t\r\n]+FROM[ \t\r\n]+"
      table "\\(?:[ \t\r\n]+WHERE[ \t\r\n]+" identifier
-     "[ \t]*=[ \t]*[0-9]+\\)?[ \t\r\n]*;?[ \t]*"
-     "\\(?:--[ \t]+[^;[:cntrl:]\u2028\u2029]*\\)?[ \t\r\n]*\\'"))
+     "[ \t]*=[ \t]*[0-9]+\\)?\\(?:[ \t\r\n]*;\\)?"
+     "\\(?:[ \t]*--[ \t]+[^;[:cntrl:]\u2028\u2029]*\\)?[ \t\r\n]*\\'"))
   "One plain EXPLAIN of a simple DELETE.  Execution options are excluded.")
 
 (defconst ellama-tools-dlp--sql-select-literal-regexp
   (concat "\\`[ \t\r\n]*SELECT[ \t\r\n]+'"
-          "\\(?:[^'\\[:cntrl:]]\\|''\\)*'[ \t\r\n]*;?[ \t\r\n]*\\'")
+          "\\(?:[^'\\[:cntrl:]]\\|''\\)*'\\(?:[ \t\r\n]*;\\)?[ \t\r\n]*\\'")
   "One SELECT of a literal string, with doubled quotes as its only escape.")
 
 (defconst ellama-tools-dlp--sql-delete-rules
@@ -3108,7 +3108,7 @@ Include scoping fields because cached entries store the normalized rule plist."
          (assignment (concat identifier "[ \t]*=[ \t]*" literal)))
     (concat "\\`[ \t\r\n]*UPDATE[ \t\r\n]+" table "[ \t\r\n]+SET[ \t\r\n]+"
             assignment "\\(?:[ \t\r\n]*,[ \t\r\n]*" assignment
-            "\\)*[ \t\r\n]*;?[ \t\r\n]*\\'"))
+            "\\)*\\(?:[ \t\r\n]*;\\)?[ \t\r\n]*\\'"))
   "One UPDATE with literal assignments and no row filter.")
 
 (defun ellama-tools-dlp--sql-argument-p (name)
@@ -3250,7 +3250,7 @@ The caller establishes autocommit at entry and confines writes to SQLite."
    "\\(?:EG\\|HH\\|VH\\|SF\\|Aufgang\\|Eingang\\|Haus\\|Stiege\\|Trakt\\|"
    "Flügel\\|Hinterhaus\\|Vorderhaus\\|Seitenflügel\\|Whg\\.?\\|Wohnung\\|"
    "Apt\\.?\\|Apartment\\|Suite\\|Ste\\.?\\|Unit\\|Zimmer\\|Zi\\.?\\|"
-   "App\\.?\\|c/o\\)\\(?:[ \t.,:-]+[[:alnum:].,/-]+\\)*\\)"
+   "App\\.?\\|c/o\\)\\(?:[ \t.,:-]+[[:alnum:]/]+\\)*\\)"
    "\\(?:[ \t,.;:-]*\\(?:links\\|rechts\\|mitte\\|li\\.?\\|re\\.?\\|mi\\.?\\|"
    "vorne\\|hinten\\|lks\\.?\\|[A-Za-z0-9]\\{1,4\\}\\)\\)?\\'")
   "Regexp matching standalone floor or apartment unit qualifier lines.")
@@ -4074,9 +4074,16 @@ nil otherwise."
                     (setq found t
                           i (+ i 2)))
                    ((eq next ?r)
-                    (emit-char ?\r (+ off i) (+ off i 2))
-                    (setq found t
-                          i (+ i 2)))
+                    (if (and (<= (+ i 4) len)
+                             (= (aref text (+ i 2)) ?\\)
+                             (= (aref text (+ i 3)) ?n))
+                        (progn
+                          (emit-char ?\n (+ off i) (+ off i 4))
+                          (setq found t
+                                i (+ i 4)))
+                      (emit-char ?\n (+ off i) (+ off i 2))
+                      (setq found t
+                            i (+ i 2))))
                    ((eq next ?t)
                     (emit-char ?\t (+ off i) (+ off i 2))
                     (setq found t
@@ -4163,6 +4170,8 @@ nil otherwise."
                         (push esc-end ends))
                        ((memq decoded ellama-tools-dlp--zero-width-chars)
                         nil)
+                       ((= decoded ?\r)
+                        (emit-char ?\n esc-start esc-end))
                        ((and (> decoded 127) nfkc-fn)
                         (let ((folded (ellama-tools-dlp--nfkc-char-cached
                                        decoded nfkc-fn)))
