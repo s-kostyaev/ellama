@@ -9510,6 +9510,152 @@ END_ELLAMA_AGENT_STATE"))
       (when (buffer-live-p bg-buf) (kill-buffer bg-buf))
       (when (buffer-live-p fg-buf) (kill-buffer fg-buf)))))
 
+(ert-deftest test-ellama-tools-oversized-output-budget-lookahead-no-overflow ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-dlp-max-scan-size 12000)
+         (ellama-tools-output-line-budget-enabled t)
+         (ellama-tools-output-line-budget-max-lines 4)
+         (ellama-tools-output-line-budget-max-line-length 45)
+         (ellama-tools-output-line-budget-save-overflow-file t)
+         (line-secret (concat "sk_" "live_" "crossline1234567890"))
+         (pem-body "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (tail-secret (concat "sk_" "live_" "far_tail_9999888877776666"))
+         (payload
+          (concat
+           "line 1 ok\n"
+           (make-string 30 ?a) line-secret " end\n"
+           "-----BEGIN RSA PRIVATE KEY-----\n"
+           pem-body "\n"
+           pem-body "\n"
+           "-----END RSA PRIVATE KEY-----\n"
+           (mapconcat (lambda (_) (make-string 100 ?z)) (number-sequence 1 150) "\n")
+           "\n" tail-secret "\n"))
+         (out (ellama-tools--postprocess-output-result "shell_command" payload)))
+    (should (string-search "[ELLAMA OUTPUT TRUNCATED]" out))
+    (should (string-search "line 1 ok" out))
+    (should (string-search "raw overflow file was not saved" out))
+    (should-not (string-search "Full output saved to:" out))
+    (should-not (string-search "crossline" out))
+    (should-not (string-search pem-body out))
+    (should-not (string-search tail-secret out))))
+
+(ert-deftest test-ellama-tools-lines-range-and-shell-process-redact-pem-middle ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-pem-mid-" t))
+         (key-file (expand-file-name "notes.txt" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (body2 "aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6iJ8kL0mN2oP4=")
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-allow-all t)
+         (ellama-tools-use-srt nil)
+         (ellama-tools-confirm-allowed (make-hash-table)))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "header\n"
+                    "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n"
+                    body2 "\n"
+                    "-----END RSA PRIVATE KEY-----\n"
+                    "footer\n"))
+          ;; 1. Wrapped lines_range reading pure middle lines (3..4) with line numbers.
+          (let* ((tool-plist
+                  '(:function ellama-tools-lines-range-tool
+                              :name "lines_range"
+                              :args ((:name "file_name" :type string)
+                                     (:name "from" :type integer)
+                                     (:name "to" :type integer)
+                                     (:name "with_line_numbers" :type boolean :optional t))))
+                 (wrapped (plist-get (ellama-tools-wrap-with-confirm tool-plist) :function))
+                 (res (funcall wrapped key-file 3 4 t)))
+            (should (string-search "[REDACTED:secret-private-key]" res))
+            (should-not (string-search body1 res))
+            (should-not (string-search body2 res)))
+          ;; 2. shell_process reading tail lines after BEGIN header in process buffer.
+          (let* ((buf (generate-new-buffer " *test-pem-proc*"))
+                 (entry (list :id "p99" :buffer buf :status 'exited :read-pos 1)))
+            (unwind-protect
+                (progn
+                  (with-current-buffer buf
+                    (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                            body1 "\n"
+                            body2 "\n"))
+                  (let* ((raw (ellama-tools--process-raw-output entry nil 2))
+                         (formatted (ellama-tools--process-format-read-result entry raw))
+                         (filtered (ellama-tools--postprocess-output-result
+                                    "shell_process" formatted)))
+                    (should (get-text-property
+                             0 ellama-tools--dlp-pem-open-before-property formatted))
+                    (should (string-search "[REDACTED:secret-private-key]" filtered))
+                    (should-not (string-search body1 filtered))
+                    (should-not (string-search body2 filtered))))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (delete-directory dir t))))
+
+(ert-deftest test-ellama-tools-shell-command-source-files-redact-middle ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-sh-src-" t))
+         (default-directory (file-name-as-directory dir))
+         (key-file (expand-file-name "id_rsa" dir))
+         (env-file (expand-file-name ".env" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (body2 "aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6iJ8kL0mN2oP4=")
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-use-srt nil))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n" body2 "\n"
+                    "-----END RSA PRIVATE KEY-----\n"))
+          (with-temp-file env-file
+            (insert "TOKEN=" "sk_" "live_" "4455667788990011223344\n"))
+          (should (member key-file
+                          (ellama-tools--shell-command-source-files
+                           "sed -n '2,3p' id_rsa")))
+          (should (member env-file
+                          (ellama-tools--shell-command-source-files
+                           "head -c 25 < .env")))
+          (should (member key-file
+                          (ellama-tools--shell-command-source-files
+                           "dd if=id_rsa bs=1 skip=32 count=64")))
+          ;; Output postprocessing with shell_command context redacts middle of id_rsa.
+          (let* ((ctx (ellama-tools--tool-output-context
+                       '(:name "shell_command" :async t)
+                       (list #'ignore "sed -n '2,3p' id_rsa")))
+                 (out (ellama-tools--postprocess-output-result
+                       "shell_command" (concat body1 "\n" body2) ctx)))
+            (should (string-search "[REDACTED:secret-private-key]" out))
+            (should-not (string-search body1 out))
+            (should-not (string-search body2 out)))
+          ;; Benign output like `wc -l id_rsa` is unaffected.
+          (let* ((ctx (ellama-tools--tool-output-context
+                       '(:name "shell_command" :async t)
+                       (list #'ignore "wc -l id_rsa")))
+                 (out (ellama-tools--postprocess-output-result
+                       "shell_command" "4 id_rsa" ctx)))
+            (should (equal out "4 id_rsa"))))
+      (delete-directory dir t))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

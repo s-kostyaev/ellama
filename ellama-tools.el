@@ -81,6 +81,7 @@
 (defvar ellama--current-session-uid)
 (defvar ellama--active-session-states)
 (defvar auto-revert-mode)
+(defvar ellama-tools--processes)
 
 (defvar ellama-tools-available nil
   "Alist containing all registered tools.")
@@ -969,8 +970,8 @@ NAME is fallback label used when FUNC has no symbol name."
 (defun ellama-tools--dlp-make-scan-context
     (direction tool-name &optional arg-name tool-metadata)
   "Build DLP scan context for DIRECTION, TOOL-NAME and ARG-NAME.
-TOOL-METADATA may include `:tool-origin', `:server-id', `:tool-identity'
-and `:recoverable-input' values."
+TOOL-METADATA may include `:tool-origin', `:server-id', `:tool-identity',
+`:recoverable-input', `:pem-open-before', and `:source-files' values."
   (let ((context
          (ellama-tools-dlp--make-scan-context
           :direction direction
@@ -981,7 +982,11 @@ and `:recoverable-input' values."
           :tool-origin (plist-get tool-metadata :tool-origin)
           :server-id (plist-get tool-metadata :server-id)
           :tool-identity (plist-get tool-metadata :tool-identity)
-          :recoverable-input (plist-get tool-metadata :recoverable-input))))
+          :recoverable-input (plist-get tool-metadata :recoverable-input)
+          :pem-open-before (and (eq direction 'output)
+                                (plist-get tool-metadata :pem-open-before))
+          :source-files (and (eq direction 'output)
+                             (plist-get tool-metadata :source-files)))))
     (when (and (eq direction 'input)
                (or (plist-get tool-metadata :file-editor)
                    (plist-get tool-metadata :readonly-subagent)))
@@ -1064,17 +1069,193 @@ and `:recoverable-input' values."
     (_
      nil)))
 
+(defconst ellama-tools--dlp-pem-open-before-property
+  'ellama-tools-dlp-pem-open-before
+  "Text property marking output that starts inside an open PEM private key.")
+
+(defun ellama-tools--dlp-eligible-source-file (candidate)
+  "Return expanded regular file path for CANDIDATE when eligible for DLP lookup."
+  (when (and (stringp candidate)
+             (> (length candidate) 0)
+             (not (string-match-p "[$`*?\n\r\0]" candidate)))
+    (condition-case nil
+        (let ((expanded (expand-file-name candidate)))
+          (when (and (file-regular-p expanded)
+                     (file-readable-p expanded)
+                     (not (ellama-tools--tool-check-file-access expanded 'read))
+                     (not (ellama-tools--dlp-safe-read-file-p expanded)))
+            (let* ((attrs (file-attributes (file-truename expanded)))
+                   (size (and attrs (file-attribute-size attrs))))
+              (when (and (integerp size)
+                         (> size 0)
+                         (<= size ellama-tools-dlp--source-file-max-bytes))
+                expanded))))
+      (error nil))))
+
+(defun ellama-tools--dlp-output-source-files (candidates)
+  "Return deduplicated list of eligible DLP source files from CANDIDATES."
+  (let ((seen (make-hash-table :test 'equal))
+        (result nil)
+        (limit ellama-tools-dlp--source-file-max-files))
+    (dolist (cand candidates)
+      (when (< (length result) limit)
+        (when-let* ((path (ellama-tools--dlp-eligible-source-file cand))
+                    (key (or (ignore-errors (file-truename path)) path)))
+          (unless (gethash key seen)
+            (puthash key t seen)
+            (push path result)))))
+    (nreverse result)))
+
+(defun ellama-tools--shell-command-source-files (command)
+  "Extract eligible local input file paths referenced in shell COMMAND.
+Return nil when COMMAND is invalid or exceeds the DLP scan limit."
+  (when (and (stringp command)
+             (> (length command) 0)
+             (<= (string-bytes command) ellama-tools-dlp-max-scan-size))
+    (let ((len (length command))
+          (i 0)
+          (expect-cmd t)
+          (after-input-redir nil)
+          (candidates nil))
+      (while (< i len)
+        (let ((ch (aref command i)))
+          (cond
+           ((memq ch '(?\s ?\t ?\r))
+            (setq i (1+ i)))
+           ((memq ch '(?\; ?| ?& ?\( ?\) ?\n))
+            (setq expect-cmd t
+                  after-input-redir nil
+                  i (1+ i)))
+           ((eq ch ?<)
+            (setq after-input-redir t
+                  i (1+ i))
+            (when (and (< i len) (eq (aref command i) ?<))
+              ;; Ignore heredoc delimiter (`<<EOF`).
+              (setq after-input-redir nil
+                    i (1+ i))))
+           ((eq ch ?>)
+            (setq after-input-redir nil
+                  i (1+ i))
+            (when (and (< i len) (eq (aref command i) ?>))
+              (setq i (1+ i))))
+           (t
+            (let ((start i)
+                  (buf nil)
+                  (in-single nil)
+                  (in-double nil))
+              (while (and (< i len)
+                          (or in-single in-double
+                              (not (memq (aref command i)
+                                         '(?\s ?\t ?\r ?\n ?\; ?| ?& ?\( ?\) ?< ?>)))))
+                (let ((c (aref command i)))
+                  (cond
+                   (in-single
+                    (if (eq c ?')
+                        (setq in-single nil)
+                      (push c buf))
+                    (setq i (1+ i)))
+                   (in-double
+                    (cond
+                     ((and (eq c ?\\) (< (1+ i) len))
+                      (push (aref command (1+ i)) buf)
+                      (setq i (+ i 2)))
+                     ((eq c ?\")
+                      (setq in-double nil
+                            i (1+ i)))
+                     (t
+                      (push c buf)
+                      (setq i (1+ i)))))
+                   ((eq c ?')
+                    (setq in-single t
+                          i (1+ i)))
+                   ((eq c ?\")
+                    (setq in-double t
+                          i (1+ i)))
+                   ((and (eq c ?\\) (< (1+ i) len))
+                    (push (aref command (1+ i)) buf)
+                    (setq i (+ i 2)))
+                   (t
+                    (push c buf)
+                    (setq i (1+ i))))))
+              (let ((token (concat (nreverse buf))))
+                (cond
+                 (after-input-redir
+                  (setq after-input-redir nil)
+                  (push token candidates))
+                 (expect-cmd
+                  ;; Skip leading VAR=val assignments, stay in command position.
+                  (unless (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*=" token)
+                    (setq expect-cmd nil)))
+                 ((string-match "\\`\\(?:if\\|--file\\)=\\(.+\\)\\'" token)
+                  (push (match-string 1 token) candidates))
+                 ((not (string-prefix-p "-" token))
+                  (push token candidates))))
+              (when (= i start)
+                (setq i (1+ i))))))))
+      (ellama-tools--dlp-output-source-files (nreverse candidates)))))
+
+(defun ellama-tools--file-unclosed-pem-before-line-p (file from)
+  "Return non-nil when FILE has an unclosed PEM private key before line FROM."
+  (when (and (stringp file)
+             (numberp from)
+             (> (truncate from) 1)
+             (fboundp 'ellama-tools-dlp--unclosed-pem-prefix-p))
+    (condition-case nil
+        (let ((expanded (ellama-tools--resolve-read-file-name file)))
+          (when (and (file-regular-p expanded)
+                     (file-readable-p expanded)
+                     (not (ellama-tools--tool-check-file-access expanded 'read))
+                     (not (ellama-tools--dlp-safe-read-file-p expanded)))
+            (with-temp-buffer
+              (insert-file-contents expanded)
+              (goto-char (point-min))
+              (forward-line (1- (truncate from)))
+              (let* ((end (point))
+                     (start (max (point-min) (- end 32768))))
+                (ellama-tools-dlp--unclosed-pem-prefix-p
+                 (buffer-substring-no-properties start end))))))
+      (error nil))))
+
 (defun ellama-tools--tool-output-context (tool-plist call-args)
   "Build output context plist from TOOL-PLIST and CALL-ARGS."
   (let* ((tool-name (plist-get tool-plist :name))
          (async (plist-get tool-plist :async))
          (values (ellama-tools--tool-call-values async call-args))
          (source-info (ellama-tools--tool-output-source-info
-                       tool-name values)))
+                       tool-name values))
+         (skip-dlp (and (eq (plist-get source-info :kind) 'file)
+                        (ellama-tools--dlp-safe-read-file-p
+                         (plist-get source-info :path))))
+         (source-files
+          (unless skip-dlp
+            (pcase tool-name
+              ("lines_range"
+               (when-let* ((f (car values)))
+                 (ellama-tools--dlp-output-source-files
+                  (list (ellama-tools--resolve-read-file-name f)))))
+              ("grep_in_file"
+               (when-let* ((f (nth 1 values)))
+                 (ellama-tools--dlp-output-source-files
+                  (list (ellama-tools--resolve-read-file-name f)))))
+              ("shell_command"
+               (ellama-tools--shell-command-source-files (car values)))
+              ("shell_process"
+               (when (and (equal (car values) "read")
+                          (stringp (nth 1 values)))
+                 (when-let* ((entry (gethash (nth 1 values)
+                                             ellama-tools--processes)))
+                   (ellama-tools--shell-command-source-files
+                    (plist-get entry :command)))))
+              (_ nil))))
+         (pem-open-before
+          (and (not skip-dlp)
+               (equal tool-name "lines_range")
+               (ellama-tools--file-unclosed-pem-before-line-p
+                (car values) (nth 1 values)))))
     (list :source-info source-info
-          :skip-dlp-output (and (eq (plist-get source-info :kind) 'file)
-                                (ellama-tools--dlp-safe-read-file-p
-                                 (plist-get source-info :path))))))
+          :skip-dlp-output skip-dlp
+          :source-files source-files
+          :pem-open-before pem-open-before)))
 
 (defun ellama-tools--parse-json-string-value (text)
   "Return decoded JSON string from TEXT, or nil when decode fails."
@@ -1285,13 +1466,30 @@ OUTPUT-CONTEXT may include source metadata under `:source-info'."
            tool-name truncation source-info saved-path))))))
 
 (defun ellama-tools--dlp-handle-output-string
-    (tool-name text &optional tool-metadata)
+    (tool-name text &optional tool-metadata output-context)
   "Scan output TEXT for TOOL-NAME and return filtered result.
-TOOL-METADATA may provide identity fields for scan context."
-  (let* ((scan (ellama-tools-dlp--scan-text
+TOOL-METADATA may provide identity fields for scan context.
+OUTPUT-CONTEXT may provide `:pem-open-before' and `:source-files'."
+  (let* ((pem-open
+          (or (plist-get output-context :pem-open-before)
+              (and (stringp text)
+                   (> (length text) 0)
+                   (get-text-property 0 ellama-tools--dlp-pem-open-before-property
+                                      text))))
+         (source-files (plist-get output-context :source-files))
+         (effective-metadata
+          (if (or pem-open source-files)
+              (let ((meta (copy-sequence tool-metadata)))
+                (when pem-open
+                  (setq meta (plist-put meta :pem-open-before t)))
+                (when source-files
+                  (setq meta (plist-put meta :source-files source-files)))
+                meta)
+            tool-metadata))
+         (scan (ellama-tools-dlp--scan-text
                 text
                 (ellama-tools--dlp-make-scan-context
-                 'output tool-name nil tool-metadata)))
+                 'output tool-name nil effective-metadata)))
          (verdict (plist-get scan :verdict))
          (findings (plist-get scan :findings))
          (action (plist-get verdict :action)))
@@ -1332,19 +1530,186 @@ TOOL-METADATA may provide identity fields for scan context."
   "Return non-nil when OUTPUT-CONTEXT should disable output DLP."
   (plist-get output-context :skip-dlp-output))
 
+(defun ellama-tools--oversized-output-scan-window
+    (text max-lines max-line-length lookahead-bytes lookahead-lines)
+  "Extract a bounded scan window with lookahead from oversized TEXT.
+Keep up to MAX-LINES lines (each capped to MAX-LINE-LENGTH + LOOKAHEAD-BYTES)
+plus up to LOOKAHEAD-LINES / LOOKAHEAD-BYTES trailing lookahead lines so
+secrets crossing line-budget boundaries are visible to DLP.
+Return plist with `:window' and `:total-lines'."
+  (let* ((len (length text))
+         (pos 0)
+         (line-idx 0)
+         (max-kept-chars (+ max-line-length lookahead-bytes))
+         (extra-bytes 0)
+         (extra-lines 0)
+         (window-lines nil)
+         (total-lines 0))
+    (while (< pos len)
+      (let* ((nl (string-search "\n" text pos))
+             (line-end (or nl len))
+             (line-len (- line-end pos)))
+        (setq total-lines (1+ total-lines))
+        (cond
+         ((< line-idx max-lines)
+          (let ((slice-end (if (> line-len max-kept-chars)
+                               (+ pos max-kept-chars)
+                             line-end)))
+            (push (substring text pos slice-end) window-lines)))
+         ((and (< extra-lines lookahead-lines)
+               (< extra-bytes lookahead-bytes))
+          (let* ((remaining-bytes (- lookahead-bytes extra-bytes))
+                 (raw-line (substring text pos (min line-end (+ pos remaining-bytes))))
+                 (bounded (ellama-tools-dlp--string-prefix-bytes
+                           raw-line remaining-bytes)))
+            (when (> (length bounded) 0)
+              (push bounded window-lines)
+              (setq extra-bytes (+ extra-bytes (string-bytes bounded) 1)
+                    extra-lines (1+ extra-lines))))))
+        (setq line-idx (1+ line-idx)
+              pos (if nl (1+ nl) len))))
+    (list :window (string-join (nreverse window-lines) "\n")
+          :total-lines total-lines)))
+
+(defun ellama-tools--postprocess-oversized-output-with-budget
+    (tool-name text output-context tool-metadata)
+  "Filter oversized output TEXT for TOOL-NAME using budget window plus lookahead.
+Return filtered notice string, or nil to fall back to core DLP truncation when
+the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
+  (let* ((max-lines (max 0 ellama-tools-output-line-budget-max-lines))
+         (max-line-length
+          (max 1 ellama-tools-output-line-budget-max-line-length))
+         (lookahead-bytes ellama-tools-dlp--truncation-guard-margin)
+         (lookahead-lines 64)
+         (pem-open (and (> (length text) 0)
+                        (get-text-property 0 ellama-tools--dlp-pem-open-before-property
+                                           text)))
+         (text* (or (ellama-tools--parse-json-string-value text) text))
+         (win-info (ellama-tools--oversized-output-scan-window
+                    text* max-lines max-line-length
+                    lookahead-bytes lookahead-lines))
+         (scan-window (plist-get win-info :window))
+         (total-lines (plist-get win-info :total-lines)))
+    (when (<= (string-bytes scan-window) ellama-tools-dlp-max-scan-size)
+      (let* ((effective-ctx
+              (if pem-open
+                  (plist-put (copy-sequence output-context) :pem-open-before t)
+                output-context))
+             (source-info (plist-get effective-ctx :source-info))
+             (scan (ellama-tools-dlp--scan-text
+                    scan-window
+                    (ellama-tools--dlp-make-scan-context
+                     'output tool-name nil
+                     (let ((meta (copy-sequence tool-metadata)))
+                       (when (plist-get effective-ctx :pem-open-before)
+                         (setq meta (plist-put meta :pem-open-before t)))
+                       (when (plist-get effective-ctx :source-files)
+                         (setq meta (plist-put meta :source-files
+                                               (plist-get effective-ctx :source-files))))
+                       meta))))
+             (verdict (plist-get scan :verdict))
+             (findings (plist-get scan :findings))
+             (action (plist-get verdict :action))
+             (blocked-msg nil)
+             (filtered-window nil))
+        (pcase action
+          ('allow
+           (setq filtered-window scan-window))
+          ('block
+           (setq blocked-msg
+                 (or (plist-get verdict :message)
+                     (format "DLP blocked output for tool %s" tool-name))))
+          ('redact
+           (if-let* ((redacted (plist-get verdict :redacted-text)))
+               (setq filtered-window redacted)
+             (setq blocked-msg
+                   (or (plist-get verdict :message)
+                       (format "DLP blocked output for tool %s" tool-name)))))
+          ((or 'warn 'warn-strong)
+           (pcase ellama-tools-dlp-output-warn-behavior
+             ('allow
+              (setq filtered-window scan-window))
+             ('redact
+              (if-let* ((redacted (ellama-tools--dlp-try-redact-from-scan
+                                   scan scan-window)))
+                  (setq filtered-window redacted)
+                (setq blocked-msg
+                      (or (plist-get verdict :message)
+                          (format "DLP blocked output for tool %s" tool-name)))))
+             ('block
+              (setq blocked-msg
+                    (or (plist-get verdict :message)
+                        (format "DLP blocked output for tool %s" tool-name))))
+             (_
+              (pcase (ellama-tools--dlp-output-warn-choice
+                      tool-name (plist-get verdict :message)
+                      scan-window findings)
+                ('allow
+                 (setq filtered-window scan-window))
+                ('redact
+                 (if-let* ((redacted (ellama-tools--dlp-try-redact-from-scan
+                                      scan scan-window)))
+                     (setq filtered-window redacted)
+                   (setq blocked-msg
+                         (or (plist-get verdict :message)
+                             (format "DLP blocked output for tool %s" tool-name)))))
+                (_
+                 (setq blocked-msg
+                       (format "DLP warning denied output for tool %s"
+                               tool-name)))))))
+          (_
+           (setq filtered-window scan-window)))
+        (if blocked-msg
+            blocked-msg
+          (let* ((truncation (ellama-tools--line-budget-truncate
+                              filtered-window max-lines max-line-length))
+                 (kept (min max-lines total-lines))
+                 (dropped (max 0 (- total-lines kept)))
+                 (adjusted
+                  (list :text (plist-get truncation :text)
+                        :truncated t
+                        :total-lines total-lines
+                        :dropped-lines dropped
+                        :long-lines (plist-get truncation :long-lines))))
+            (when (fboundp 'ellama-tools-dlp--record-incident)
+              (ellama-tools-dlp--record-incident
+               (list :type 'output-budget-truncation
+                     :timestamp (format-time-string "%FT%T%z")
+                     :tool-name tool-name
+                     :action 'truncate
+                     :line-count total-lines
+                     :dropped-lines dropped
+                     :long-lines (plist-get adjusted :long-lines)
+                     :saved-path nil)))
+            (concat
+             (ellama-tools--output-truncation-notice
+              tool-name adjusted source-info nil)
+             "\n[DLP: unscanned remainder omitted; raw overflow file was not saved because output exceeded max scan size.]")))))))
+
 (defun ellama-tools--postprocess-output-string
     (tool-name text &optional output-context tool-metadata)
   "Apply output guard and DLP filtering for TOOL-NAME TEXT.
 Use OUTPUT-CONTEXT to control budget notices and overflow metadata.
 TOOL-METADATA may provide tool identity details for DLP scans."
-  (let ((dlp-filtered (if (and ellama-tools-dlp-enabled
-                               (not (ellama-tools--skip-output-dlp-p
-                                     output-context)))
-                          (ellama-tools--dlp-handle-output-string
-                           tool-name text tool-metadata)
-                        text)))
-    (ellama-tools--apply-output-line-budget
-     tool-name dlp-filtered output-context)))
+  (if (and ellama-tools-dlp-enabled
+           (not (ellama-tools--skip-output-dlp-p output-context))
+           ellama-tools-output-line-budget-enabled
+           (stringp text)
+           (> (string-bytes text) ellama-tools-dlp-max-scan-size))
+      (or (ellama-tools--postprocess-oversized-output-with-budget
+           tool-name text output-context tool-metadata)
+          (let ((dlp-filtered (ellama-tools--dlp-handle-output-string
+                               tool-name text tool-metadata output-context)))
+            (ellama-tools--apply-output-line-budget
+             tool-name dlp-filtered output-context)))
+    (let ((dlp-filtered (if (and ellama-tools-dlp-enabled
+                                 (not (ellama-tools--skip-output-dlp-p
+                                       output-context)))
+                            (ellama-tools--dlp-handle-output-string
+                             tool-name text tool-metadata output-context)
+                          text)))
+      (ellama-tools--apply-output-line-budget
+       tool-name dlp-filtered output-context))))
 
 (defun ellama-tools--make-output-section
     (kind text &optional scan-output output-context)
@@ -1387,15 +1752,12 @@ TOOL-METADATA may provide tool identity details for DLP scans."
          (scan-output (plist-get section :scan-output))
          (output-context (plist-get section :output-context))
          (section-tool-name (format "%s/%s" tool-name kind))
-         (dlp-filtered
-          (if (and scan-output
-                   ellama-tools-dlp-enabled
-                   (not (ellama-tools--skip-output-dlp-p output-context)))
-              (ellama-tools--dlp-handle-output-string
-               section-tool-name text tool-metadata)
-            text)))
-    (ellama-tools--apply-output-line-budget
-     section-tool-name dlp-filtered output-context)))
+         (effective-context
+          (if scan-output
+              output-context
+            (plist-put (copy-sequence output-context) :skip-dlp-output t))))
+    (ellama-tools--postprocess-output-string
+     section-tool-name text effective-context tool-metadata)))
 
 (defun ellama-tools--postprocess-output-sections
     (tool-name sections &optional tool-metadata)
@@ -3321,16 +3683,20 @@ Return one of symbols `allow', `redact' or `block'."
 
 (defun ellama-tools--dlp-try-redact-from-scan (scan text)
   "Return redacted string for warn SCAN on TEXT, or nil when unsafe.
-Fail closed (return nil) when SCAN was truncated so unscanned tail bytes
-are never leaked; apply finding spans against `:prepared-text' when present
-so CRLF, zero-width, and NFKC inputs redact cleanly without blocking."
+When SCAN was truncated, safely redact and drop a trailing guard margin
+plus the unscanned tail (or return nil when the scanned prefix is too short).
+Apply finding spans against `:prepared-text' when present so CRLF,
+zero-width, and NFKC inputs redact cleanly without blocking."
   (let* ((ctx (plist-get scan :context))
          (truncated (and (plistp ctx) (plist-get ctx :truncated)))
          (findings (plist-get scan :findings))
          (target-text (or (plist-get scan :prepared-text) text)))
-    (when (and (not truncated) findings (stringp target-text))
+    (when (and findings (stringp target-text))
       (condition-case nil
-          (ellama-tools-dlp--apply-redaction target-text findings)
+          (if truncated
+              (ellama-tools-dlp--safe-truncated-redaction
+               target-text ctx findings)
+            (ellama-tools-dlp--apply-redaction target-text findings))
         (error nil)))))
 
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
@@ -6702,22 +7068,48 @@ lines of the selected output."
                                         (point-min))))
                         (point-min)))
                (end (point-max))
+               (before-start
+                (when (> start (point-min))
+                  (buffer-substring-no-properties
+                   (max (point-min) (- start 32768)) start)))
                (raw (buffer-substring-no-properties start end)))
           (when since-last
             (plist-put entry :read-pos end))
           (let* ((norm (ellama-tools--normalize-process-output raw))
-                 (trimmed (string-trim-right norm "\n")))
-            (if (and (integerp tail-lines)
-                     (> tail-lines 0)
-                     (not (string-empty-p trimmed)))
-                (let* ((lines (split-string trimmed "\n"))
-                       (count (length lines)))
-                  (if (> count tail-lines)
-                      (mapconcat #'identity
-                                 (nthcdr (- count tail-lines) lines)
-                                 "\n")
+                 (trimmed (string-trim-right norm "\n"))
+                 (dropped-prefix nil)
+                 (result
+                  (if (and (integerp tail-lines)
+                           (> tail-lines 0)
+                           (not (string-empty-p trimmed)))
+                      (let* ((lines (split-string trimmed "\n"))
+                             (count (length lines)))
+                        (if (> count tail-lines)
+                            (progn
+                              (setq dropped-prefix
+                                    (mapconcat #'identity
+                                               (cl-subseq lines 0
+                                                          (- count tail-lines))
+                                               "\n"))
+                              (mapconcat #'identity
+                                         (nthcdr (- count tail-lines) lines)
+                                         "\n"))
+                          trimmed))
                     trimmed))
-              trimmed)))))))
+                 (prefix-context
+                  (cond
+                   ((and before-start dropped-prefix)
+                    (concat before-start "\n" dropped-prefix))
+                   (dropped-prefix dropped-prefix)
+                   (t before-start))))
+            (when (and (> (length result) 0)
+                       prefix-context
+                       (fboundp 'ellama-tools-dlp--unclosed-pem-prefix-p)
+                       (ellama-tools-dlp--unclosed-pem-prefix-p prefix-context))
+              (setq result (copy-sequence result))
+              (put-text-property 0 1 ellama-tools--dlp-pem-open-before-property
+                                 t result))
+            result))))))
 
 (defun ellama-tools--process-peek-output (entry &optional since-last)
   "Return normalized output from ENTRY without advancing the read cursor.
@@ -6766,10 +7158,18 @@ Optional HINT appends an actionable guidance line."
             (t ""))))
          (body (if (string-empty-p safe-output)
                    (concat header "\n(no new output)")
-                 (concat header "\n" safe-output))))
-    (if (and (stringp hint) (not (string-empty-p hint)))
-        (concat body "\n" hint)
-      body)))
+                 (concat header "\n" safe-output)))
+         (formatted (if (and (stringp hint) (not (string-empty-p hint)))
+                        (concat body "\n" hint)
+                      body)))
+    (when (and (stringp output)
+               (> (length output) 0)
+               (get-text-property 0 ellama-tools--dlp-pem-open-before-property
+                                  output)
+               (> (length formatted) 0))
+      (put-text-property 0 1 ellama-tools--dlp-pem-open-before-property
+                         t formatted))
+    formatted))
 
 (defun ellama-tools--process-check-waiters (entry)
   "Check and wake any pending waiters on managed process ENTRY."

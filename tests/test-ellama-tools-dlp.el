@@ -3201,5 +3201,159 @@
            (out (plist-get (plist-get res :verdict) :redacted-text)))
       (should (equal out "tok=[REDACTED:env-exact-secret]")))))
 
+(ert-deftest test-ellama-tools-dlp-partial-pem-head-tail-and-continuation ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (body2 "aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6iJ8kL0mN2oP4=")
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 256)))
+    ;; 1. Unclosed BEGIN head (no END).
+    (let* ((head (concat "header\n-----BEGIN RSA PRIVATE KEY-----\n"
+                         body1 "\n" body2))
+           (res (ellama-tools-dlp--scan-text head ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should (string-match-p "^header\n\\[REDACTED:secret-private-key\\]$" out))
+      (should-not (string-search body1 out))
+      (should-not (string-search body2 out)))
+    ;; 2. Orphaned END tail (no BEGIN).
+    (let* ((tail (concat "before\n" body1 "\n" body2
+                         "\n-----END RSA PRIVATE KEY-----\nafter"))
+           (res (ellama-tools-dlp--scan-text tail ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should (equal out "before\n[REDACTED:secret-private-key]\nafter"))
+      (should-not (string-search body1 out)))
+    ;; 3. JSON-encoded string with escaped \n preserves valid JSON quotes.
+    (let* ((json-tail (json-encode
+                       (concat "12: " body1 "\n13: " body2
+                               "\n14: -----END PRIVATE KEY-----")))
+           (res (ellama-tools-dlp--scan-text json-tail ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should (equal (json-parse-string out) "[REDACTED:secret-private-key]")))
+    ;; 4. Pure middle continuation with :pem-open-before t.
+    (let* ((mid-ctx (ellama-tools-dlp--make-scan-context
+                     :direction 'output :tool-name "lines_range"
+                     :payload-length 256 :pem-open-before t))
+           (mid (json-encode (concat "5: " body1 "\n6: " body2 "\n7: normal text")))
+           (res (ellama-tools-dlp--scan-text mid mid-ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should-not (string-search body1 out))
+      (should-not (string-search body2 out))
+      (should (string-search "normal text" (json-parse-string out))))))
+
+(ert-deftest test-ellama-tools-dlp-truncated-guard-margin-and-clean-prefix ()
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-prompt-default-action 'redact)
+         (ellama-tools-dlp-output-fail-open nil)
+         (ellama-tools-dlp-prompt-fail-open nil)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-dlp-max-scan-size 12000)
+         (head-line "prefix ok\n")
+         (mid-pad (make-string 10000 ?a))
+         (boundary-secret (concat "sk_" "live_" "boundary1234567890"))
+         (tail-secret (concat "sk_" "live_" "tail9876543210abcd")))
+    ;; 1. Clean prefix + secret in tail on output: safely truncates and drops tail.
+    (let* ((payload (concat head-line (make-string 3000 ?b) "\n"
+                            mid-pad "\n" tail-secret))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "shell_command" :payload-length 0))
+           (res (ellama-tools-dlp--scan-text payload ctx))
+           (verdict (plist-get res :verdict))
+           (out (plist-get verdict :redacted-text)))
+      (should (eq (plist-get verdict :action) 'redact))
+      (should (string-prefix-p "prefix ok\n" out))
+      (should (string-search "[DLP: output truncated" out))
+      (should-not (string-search tail-secret out)))
+    ;; 2. Secret in prefix + secret split across max-scan-size boundary:
+    ;; prefix secret redacted, boundary secret dropped in guard margin.
+    (let* ((prefix-secret (concat "sk_" "live_" "head11112222333344"))
+           (filler (make-string (- 11990 (length prefix-secret) 2) ?x))
+           (payload (concat prefix-secret "\n" filler boundary-secret "\n" tail-secret))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "shell_command" :payload-length 0))
+           (res (ellama-tools-dlp--scan-text payload ctx))
+           (verdict (plist-get res :verdict))
+           (out (plist-get verdict :redacted-text)))
+      (should (eq (plist-get verdict :action) 'redact))
+      (should (string-search "[REDACTED:secret-stripe-key]" out))
+      (should-not (string-search prefix-secret out))
+      (should-not (string-search "sk_live_bound" out))
+      (should-not (string-search tail-secret out)))
+    ;; 3. Clean prefix on prompt exceeding max-scan-size fails closed to block.
+    (let* ((payload (concat head-line mid-pad "\n" (make-string 3000 ?c) tail-secret))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'prompt :tool-name "prompt-context" :payload-length 0))
+           (res (ellama-tools-dlp--scan-text payload ctx)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'block)))
+    ;; 4. Output window smaller than guard margin fails closed to block even on clean prefix.
+    (let* ((ellama-tools-dlp-max-scan-size 40)
+           (payload (concat (make-string 60 ?z) tail-secret))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "shell_command" :payload-length 0))
+           (res (ellama-tools-dlp--scan-text payload ctx)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'block)))))
+
+(ert-deftest test-ellama-tools-dlp-source-file-fragment-detection ()
+  (let* ((dir (make-temp-file "ellama-src-dlp-" t))
+         (key-file (expand-file-name "id_rsa" dir))
+         (env-file (expand-file-name ".env" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (body2 "aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6iJ8kL0mN2oP4=")
+         (stripe (concat "sk_" "live_" "778899001122334455667788"))
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory)))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n" body2 "\n"
+                    "-----END RSA PRIVATE KEY-----\n"))
+          (with-temp-file env-file
+            (insert "STRIPE_SECRET=" stripe "\n"))
+          ;; Middle lines of key_file match via secondary source file.
+          (let* ((ctx (ellama-tools-dlp--make-scan-context
+                       :direction 'output :tool-name "shell_command"
+                       :payload-length 128 :source-files (list key-file)))
+                 (res (ellama-tools-dlp--scan-text (concat body1 "\n" body2) ctx))
+                 (out (plist-get (plist-get res :verdict) :redacted-text)))
+            (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+            (should-not (string-search body1 out))
+            (should-not (string-search body2 out)))
+          ;; Truncated 18-char prefix (e.g. `head -c`) of env secret is redacted.
+          (let* ((ctx (ellama-tools-dlp--make-scan-context
+                       :direction 'output :tool-name "shell_command"
+                       :payload-length 64 :source-files (list env-file)))
+                 (cut-out (concat "STRIPE_SECRET=" (substring stripe 0 18)))
+                 (res (ellama-tools-dlp--scan-text cut-out ctx))
+                 (out (plist-get (plist-get res :verdict) :redacted-text)))
+            (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+            (should-not (string-search "7788990011" out)))
+          ;; Benign output like `wc -l id_rsa` has zero false positives.
+          (let* ((ctx (ellama-tools-dlp--make-scan-context
+                       :direction 'output :tool-name "shell_command"
+                       :payload-length 32 :source-files (list key-file)))
+                 (res (ellama-tools-dlp--scan-text "4 id_rsa" ctx)))
+            (should (eq (plist-get (plist-get res :verdict) :action) 'allow))))
+      (delete-directory dir t))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
