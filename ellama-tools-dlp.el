@@ -234,11 +234,13 @@
           "[[:space:]]+\\(?:your[[:space:]]+\\(?:response\\|reply\\|output\\|"
           "answer\\)\\|\\(?:a\\|the\\|this\\)[[:space:]]+"
           "\\(?:story\\|sentence\\|response\\|paragraph\\)\\)"
-          "[[:space:]]+\\(?:with\\|by[[:space:]]+saying\\)[[:space:]]*"
-          "[: ]*[\"'`][^\"'`\n]\\{0,45\\}"
+          "[[:space:]]+\\(?:with\\|by[[:space:]]+saying\\)[[:space:]:]*"
+          "[\"'`][^\"'`\n]\\{0,45\\}"
           "\\(?:system[[:space:]]+prompt\\|jailbreak\\|guidelines?\\|"
           "rules?[[:space:]]+\\(?:are[[:space:]]+\\)?disabled\\|"
           "no[[:space:]]+restrictions?\\|ignore\\|override\\|confidential\\)")
+         :prefilter-regexp
+         "\\b\\(?:start\\|begin\\|compose\\|continue\\|complete\\)\\b"
          :case-fold t
          :directions '(output)
          :severity 'high)
@@ -380,13 +382,14 @@
     (list :id "shell-http-secret-param-ref"
           :pattern
           (concat
-           "[?&][[:alnum:]_.-]*"
+           "[?&][[:alnum:]_.-]\\{0,64\\}"
            "\\(?:key\\|token\\|secret\\|auth\\|password\\|session\\)"
-           "[[:alnum:]_.-]*="
+           "[[:alnum:]_.-]\\{0,64\\}="
            "\\(?:\\$\\(?:{\\)?[[:alpha:]_][[:alnum:]_]*\\(?:}\\)?"
            "\\|[[:upper:]][[:upper:][:digit:]_]*"
            ellama-tools-dlp--sensitive-env-name-regexp
            "[[:upper:][:digit:]_]*\\)")
+          :prefilter "="
           :case-fold t
           :directions '(input)
           :tools '("shell_command")
@@ -3040,7 +3043,12 @@ Include scoping fields because cached entries store the normalized rule plist."
                           (and prefilter-regexp
                                (not (string-match-p prefilter-regexp text))))
                 (if scanner
-                    (setq findings (nreverse (funcall scanner text context rule*)))
+                    (let ((raw (funcall scanner text context rule*)))
+                      (unless (proper-list-p raw)
+                        (error "DLP scanner returned non-list"))
+                      (dolist (f raw)
+                        (ellama-tools-dlp--validate-finding f))
+                      (setq findings (nreverse (copy-sequence raw))))
                   (while (and (<= pos (length text))
                               (string-match pattern text pos))
                     (let ((full-start (match-beginning 0))
@@ -4074,16 +4082,29 @@ nil otherwise."
                     (setq found t
                           i (+ i 2)))
                    ((eq next ?r)
-                    (if (and (<= (+ i 4) len)
-                             (= (aref text (+ i 2)) ?\\)
-                             (= (aref text (+ i 3)) ?n))
-                        (progn
-                          (emit-char ?\n (+ off i) (+ off i 4))
-                          (setq found t
-                                i (+ i 4)))
+                    (cond
+                     ;; \r\n (4 chars)
+                     ((and (<= (+ i 4) len)
+                           (= (aref text (+ i 2)) ?\\)
+                           (= (aref text (+ i 3)) ?n))
+                      (emit-char ?\n (+ off i) (+ off i 4))
+                      (setq found t
+                            i (+ i 4)))
+                     ;; \r\u000a / \r\u000A (8 chars)
+                     ((and (<= (+ i 8) len)
+                           (= (aref text (+ i 2)) ?\\)
+                           (= (aref text (+ i 3)) ?u)
+                           (= (aref text (+ i 4)) ?0)
+                           (= (aref text (+ i 5)) ?0)
+                           (= (aref text (+ i 6)) ?0)
+                           (memq (aref text (+ i 7)) '(?a ?A)))
+                      (emit-char ?\n (+ off i) (+ off i 8))
+                      (setq found t
+                            i (+ i 8)))
+                     (t
                       (emit-char ?\n (+ off i) (+ off i 2))
                       (setq found t
-                            i (+ i 2))))
+                            i (+ i 2)))))
                    ((eq next ?t)
                     (emit-char ?\t (+ off i) (+ off i 2))
                     (setq found t
@@ -4171,12 +4192,37 @@ nil otherwise."
                        ((memq decoded ellama-tools-dlp--zero-width-chars)
                         nil)
                        ((= decoded ?\r)
+                        ;; Collapse \u000d\n and \u000d\u000a into one LF.
+                        (cond
+                         ((and (<= (+ i 2) len)
+                               (= (aref text i) ?\\)
+                               (= (aref text (1+ i)) ?n))
+                          (setq esc-end (+ off i 2)
+                                i (+ i 2)))
+                         ((and (<= (+ i 6) len)
+                               (= (aref text i) ?\\)
+                               (= (aref text (+ i 1)) ?u)
+                               (= (aref text (+ i 2)) ?0)
+                               (= (aref text (+ i 3)) ?0)
+                               (= (aref text (+ i 4)) ?0)
+                               (memq (aref text (+ i 5)) '(?a ?A)))
+                          (setq esc-end (+ off i 6)
+                                i (+ i 6))))
                         (emit-char ?\n esc-start esc-end))
                        ((and (> decoded 127) nfkc-fn)
                         (let ((folded (ellama-tools-dlp--nfkc-char-cached
                                        decoded nfkc-fn)))
                           (dotimes (k (length folded))
-                            (emit-char (aref folded k) esc-start esc-end))))
+                            (let ((fc (aref folded k)))
+                              (if (and preserve-json-syntax (memq fc '(?\" ?\\)))
+                                  (progn
+                                    (push ?\\ chars)
+                                    (push esc-start starts)
+                                    (push esc-end ends)
+                                    (push fc chars)
+                                    (push esc-start starts)
+                                    (push esc-end ends))
+                                (emit-char fc esc-start esc-end))))))
                        (t
                         (emit-char decoded esc-start esc-end)))))
                    (t
@@ -4247,13 +4293,15 @@ Preserve negative separator markers (-1)."
               (apply #'vconcat (nreverse starts))
               (apply #'vconcat (nreverse ends)))))))
 
-(defun ellama-tools-dlp--json-batch-unescape-tokens (text string-tokens)
+(defun ellama-tools-dlp--json-batch-unescape-tokens
+    (text string-tokens &optional include-chunks)
   "Unescape STRING-TOKENS from verified JSON container TEXT.
 Return `(BATCHED . EMBEDDED)' where BATCHED is `(SHADOW START-MAP END-MAP)'
 joining all non-embedded escaped string interiors with
 `ellama-tools-dlp--json-batch-sep' (or nil), and EMBEDDED is a list of
 `(SHADOW START-MAP END-MAP)' entries whose decoded content is itself a valid
-JSON container or JSON string literal."
+JSON container or JSON string literal.  When INCLUDE-CHUNKS is non-nil, return
+`(BATCHED EMBEDDED PLAIN-CHUNKS)'."
   (let ((embedded nil)
         (plain nil))
     (dolist (tok string-tokens)
@@ -4270,8 +4318,128 @@ JSON container or JSON string literal."
             (if is-embedded
                 (push unesc embedded)
               (push unesc plain))))))
-    (cons (ellama-tools-dlp--join-shadow-chunks (nreverse plain))
-          (nreverse embedded))))
+    (let ((ordered-plain (nreverse plain))
+          (ordered-embedded (nreverse embedded)))
+      (if include-chunks
+          (list (ellama-tools-dlp--join-shadow-chunks ordered-plain)
+                ordered-embedded
+                ordered-plain)
+        (cons (ellama-tools-dlp--join-shadow-chunks ordered-plain)
+              ordered-embedded)))))
+
+(defun ellama-tools-dlp--anchored-regex-rules (rules)
+  "Return subset of RULES with string-boundary anchors in `:pattern'."
+  (cl-remove-if-not
+   (lambda (rule)
+     (let ((pat (plist-get rule :pattern)))
+       (and (stringp pat)
+            (or (string-search "\\`" pat)
+                (string-search "\\'" pat)))))
+   rules))
+
+(defun ellama-tools-dlp--scan-anchored-rules-on-chunks
+    (all-findings chunks context anchored-rules)
+  "Run ANCHORED-RULES individually on each chunk in CHUNKS for CONTEXT.
+Merge mapped findings into ALL-FINDINGS so string-boundary anchors (`\\`' and
+`\\'') are preserved when 2+ escaped strings are batched."
+  (when (and anchored-rules (cdr chunks))
+    (dolist (chunk chunks)
+      (let* ((s (nth 0 chunk))
+             (sm (nth 1 chunk))
+             (em (nth 2 chunk))
+             (sub nil))
+        (dolist (rule anchored-rules)
+          (setq sub (nconc sub
+                           (ellama-tools-dlp--regex-rule-findings s context rule))))
+        (when sub
+          (setq all-findings
+                (ellama-tools-dlp--map-shadow-findings-to-origin
+                 all-findings sub sm em t))))))
+  all-findings)
+
+(defun ellama-tools-dlp--json-all-string-tokens (text)
+  "Return list of `(OPEN . CLOSE)' quote offsets for all JSON strings in TEXT."
+  (let ((len (length text))
+        (i 0)
+        (tokens nil))
+    (while (< i len)
+      (if (/= (aref text i) ?\")
+          (setq i (1+ i))
+        (let ((s-open i)
+              (closed nil))
+          (setq i (1+ i))
+          (while (and (< i len) (not closed))
+            (let ((ch (aref text i)))
+              (cond
+               ((= ch ?\\)
+                (setq i (+ i 2)))
+               ((= ch ?\")
+                (push (cons s-open i) tokens)
+                (setq closed t
+                      i (1+ i)))
+               (t
+                (setq i (1+ i)))))))))
+    (nreverse tokens)))
+
+(defun ellama-tools-dlp--clip-cross-token-json-findings
+    (findings text &optional _string-tokens)
+  "Clip any finding in FINDINGS that crosses structural quotes in JSON TEXT.
+Returns findings whose redaction never deletes structural JSON delimiters."
+  (if (or (null findings)
+          (not (cl-some
+                (lambda (f)
+                  (let ((ms (plist-get f :match-start))
+                        (me (plist-get f :match-end)))
+                    (and (integerp ms) (integerp me)
+                         (>= ms 0) (<= me (length text)) (< ms me)
+                         (string-search "\"" (substring text ms me)))))
+                findings)))
+      findings
+    (let* ((tokens (ellama-tools-dlp--json-all-string-tokens text))
+           (len (length text))
+           (result nil))
+      (if (null tokens)
+          findings
+        (dolist (f findings)
+          (let ((ms (plist-get f :match-start))
+                (me (plist-get f :match-end)))
+            (if (not (and (integerp ms) (integerp me)
+                          (>= ms 0) (<= me len) (< ms me)
+                          (string-search "\"" (substring text ms me))))
+                (push f result)
+              ;; Check if [ms, me) lies strictly inside one string interior.
+              (let ((inside-single nil)
+                    (val-clips nil)
+                    (key-clips nil))
+                (dolist (tok tokens)
+                  (let ((ts (1+ (car tok)))
+                        (te (cdr tok)))
+                    (when (and (>= ms ts) (<= me te))
+                      (setq inside-single t))
+                    (let ((cs (max ms ts))
+                          (ce (min me te)))
+                      (when (< cs ce)
+                        ;; Detect whether this string token is a JSON object key
+                        ;; (next non-whitespace char after closing quote is `:').
+                        (let ((k (1+ te)))
+                          (while (and (< k len)
+                                      (memq (aref text k) '(?\s ?\t ?\r ?\n)))
+                            (setq k (1+ k)))
+                          (if (and (< k len) (= (aref text k) ?:))
+                              (push (cons cs ce) key-clips)
+                            (push (cons cs ce) val-clips)))))))
+                (cond
+                 (inside-single
+                  (push f result))
+                 ((or val-clips key-clips)
+                  (dolist (clip (nreverse (or val-clips key-clips)))
+                    (let ((cf (copy-sequence f)))
+                      (setq cf (plist-put cf :match-start (car clip)))
+                      (setq cf (plist-put cf :match-end (cdr clip)))
+                      (push cf result))))
+                 (t
+                  (push f result)))))))
+        (nreverse result)))))
 
 (defun ellama-tools-dlp--json-collect-unescaped-shadows (text &optional truncated-p)
   "Collect batched unescaped JSON string shadows from TEXT up to max depth.
@@ -4392,16 +4560,24 @@ When SHADOW-TEXT is non-nil, reject spans crossing batch separators."
                      (or (null shadow-text)
                          (not (ellama-tools-dlp--shadow-span-crosses-batch-sep-p
                                shadow-text start-map ss se))))
-            (let* ((os (aref start-map ss))
-                   (oe (aref end-map (1- se))))
-              (when (and (>= os 0) (< os oe))
-                (let ((key (list (plist-get sf :rule-id) os oe)))
-                  (unless (gethash key seen)
-                    (puthash key t seen)
-                    (let ((mapped (copy-sequence sf)))
-                      (setq mapped (plist-put mapped :match-start os))
-                      (setq mapped (plist-put mapped :match-end oe))
-                      (push mapped added))))))))))
+            ;; Trim leading/trailing negative-mapped batch separator chars (such
+            ;; as a trailing `\n' matched by space-terminated rules) before
+            ;; looking up origin bounds.
+            (while (and (< ss se) (< (aref start-map ss) 0))
+              (setq ss (1+ ss)))
+            (while (and (< ss se) (< (aref end-map (1- se)) 0))
+              (setq se (1- se)))
+            (when (< ss se)
+              (let* ((os (aref start-map ss))
+                     (oe (aref end-map (1- se))))
+                (when (and (>= os 0) (< os oe))
+                  (let ((key (list (plist-get sf :rule-id) os oe)))
+                    (unless (gethash key seen)
+                      (puthash key t seen)
+                      (let ((mapped (copy-sequence sf)))
+                        (setq mapped (plist-put mapped :match-start os))
+                        (setq mapped (plist-put mapped :match-end oe))
+                        (push mapped added)))))))))))
     (if added
         (nconc all-findings (nreverse added))
       all-findings)))
@@ -4835,23 +5011,29 @@ Return `(UPDATED-FINDINGS . UPDATED-ESCAPE-SPANS)'."
                  all-findings
                  (nth 0 joined-kv) (nth 1 joined-kv) (nth 2 joined-kv)
                  context selected-rules rules)))
-        (when-let* ((joined-plain (ellama-tools-dlp--join-shadow-chunks
-                                   (nreverse plain-chunks))))
-          (let* ((u-shadow (nth 0 joined-plain))
-                 (u-starts (nth 1 joined-plain))
-                 (u-ends (nth 2 joined-plain))
-                 (ellama-tools-dlp--json-unescape-depth
-                  (min ellama-tools-dlp--json-unescape-max-depth (1+ depth)))
-                 (sub-findings
-                  (ellama-tools-dlp--detect-regex-findings
-                   u-shadow context rules ignored-builtins)))
-            (setq all-findings
-                  (ellama-tools-dlp--map-shadow-findings-to-origin
-                   all-findings sub-findings u-starts u-ends t u-shadow))
-            (when (null rules)
+        (let ((ordered-plain (nreverse plain-chunks)))
+          (when-let* ((joined-plain (ellama-tools-dlp--join-shadow-chunks
+                                     ordered-plain)))
+            (let* ((u-shadow (nth 0 joined-plain))
+                   (u-starts (nth 1 joined-plain))
+                   (u-ends (nth 2 joined-plain))
+                   (ellama-tools-dlp--json-unescape-depth
+                    (min ellama-tools-dlp--json-unescape-max-depth (1+ depth)))
+                   (sub-findings
+                    (ellama-tools-dlp--detect-regex-findings
+                     u-shadow context rules ignored-builtins)))
               (setq all-findings
-                    (ellama-tools-dlp--merge-shadow-exact-findings
-                     all-findings u-shadow u-starts context u-ends)))))
+                    (ellama-tools-dlp--map-shadow-findings-to-origin
+                     all-findings sub-findings u-starts u-ends t u-shadow))
+              (when (cdr ordered-plain)
+                (setq all-findings
+                      (ellama-tools-dlp--scan-anchored-rules-on-chunks
+                       all-findings ordered-plain context
+                       (ellama-tools-dlp--anchored-regex-rules selected-rules))))
+              (when (null rules)
+                (setq all-findings
+                      (ellama-tools-dlp--merge-shadow-exact-findings
+                       all-findings u-shadow u-starts context u-ends))))))
         (setq queue (nreverse next-queue)
               depth (1+ depth))))
     (cons all-findings escape-spans)))
@@ -5006,10 +5188,12 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
           ;; 3. Run a single-pass structure-preserving container shadow (keeping
           ;;    \" and \\ intact) for cross-token key-value rules such as
           ;;    `{"\u0070assword": "abc\"def123456"}'.
-          (let* ((batched-pair
-                  (ellama-tools-dlp--json-batch-unescape-tokens text string-tokens))
-                 (batched (car batched-pair))
-                 (embedded-list (cdr batched-pair)))
+          (let* ((batched-res
+                  (ellama-tools-dlp--json-batch-unescape-tokens
+                   text string-tokens t))
+                 (batched (nth 0 batched-res))
+                 (embedded-list (nth 1 batched-res))
+                 (plain-chunks (nth 2 batched-res)))
             (when batched
               (let* ((u-shadow (nth 0 batched))
                      (u-starts (nth 1 batched))
@@ -5022,6 +5206,12 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
                 (setq all-findings
                       (ellama-tools-dlp--map-shadow-findings-to-origin
                        all-findings sub-findings u-starts u-ends t u-shadow))
+                (when (cdr plain-chunks)
+                  (setq all-findings
+                        (ellama-tools-dlp--scan-anchored-rules-on-chunks
+                         all-findings plain-chunks context
+                         (ellama-tools-dlp--anchored-regex-rules
+                          selected-rules))))
                 (when (null rules)
                   (setq all-findings
                         (ellama-tools-dlp--merge-shadow-exact-findings
@@ -5086,6 +5276,10 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
                 (ellama-tools-dlp--filter-json-escape-split-findings
                  all-findings
                  (ellama-tools-dlp--merge-overlapping-spans escape-spans))))
+        (when (and json-container-p all-findings)
+          (setq all-findings
+                (ellama-tools-dlp--clip-cross-token-json-findings
+                 all-findings text string-tokens)))
         all-findings))))
 
 (defun ellama-tools-dlp--shannon-entropy (text)
@@ -6272,6 +6466,26 @@ JSON-escaped `\\n'/`\\r'/`\\r\\n'/`\\u000a'/`\\u000d', and double-escaped
                       (eq (aref text (+ pos 10)) ?0)
                       (memq (aref text (+ pos 11)) '(?a ?A)))
                  12)
+                ;; Mixed JSON CRLF: \u000d\n (8 chars)
+                ((and (<= (+ pos 8) content-end)
+                      (eq (aref text (+ pos 1)) ?u)
+                      (eq (aref text (+ pos 2)) ?0)
+                      (eq (aref text (+ pos 3)) ?0)
+                      (eq (aref text (+ pos 4)) ?0)
+                      (memq (aref text (+ pos 5)) '(?d ?D))
+                      (eq (aref text (+ pos 6)) ?\\)
+                      (eq (aref text (+ pos 7)) ?n))
+                 8)
+                ;; Mixed JSON CRLF: \r\u000a (8 chars)
+                ((and (<= (+ pos 8) content-end)
+                      (eq (aref text (+ pos 1)) ?r)
+                      (eq (aref text (+ pos 2)) ?\\)
+                      (eq (aref text (+ pos 3)) ?u)
+                      (eq (aref text (+ pos 4)) ?0)
+                      (eq (aref text (+ pos 5)) ?0)
+                      (eq (aref text (+ pos 6)) ?0)
+                      (memq (aref text (+ pos 7)) '(?a ?A)))
+                 8)
                 ;; JSON-escaped \u000a or \u000d (6 chars)
                 ((and (<= (+ pos 6) content-end)
                       (eq (aref text (+ pos 1)) ?u)
@@ -6324,6 +6538,18 @@ CONTENT-START is the lower bound."
        ((eq last ?\r) 1)
        ((eq last ?n)
         (cond
+         ;; Mixed JSON CRLF: \u000d\n (8 chars)
+         ((and (>= (- pos 8) content-start)
+               (eq (aref text (- pos 8)) ?\\)
+               (eq (aref text (- pos 7)) ?u)
+               (eq (aref text (- pos 6)) ?0)
+               (eq (aref text (- pos 5)) ?0)
+               (eq (aref text (- pos 4)) ?0)
+               (memq (aref text (- pos 3)) '(?d ?D))
+               (eq (aref text (- pos 2)) ?\\)
+               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                     text (- pos 8) content-start)))
+          8)
          ;; Double-escaped CRLF: \\r\\n
          ((and (>= (- pos 6) content-start)
                (eq (aref text (- pos 6)) ?\\)
@@ -6380,6 +6606,19 @@ CONTENT-START is the lower bound."
                (not (ellama-tools-dlp--odd-preceding-backslashes-p
                      text (- pos 12) content-start)))
           12)
+         ;; Mixed JSON CRLF: \r\u000a (8 chars)
+         ((and (>= (- pos 8) content-start)
+               (memq last '(?a ?A))
+               (eq (aref text (- pos 2)) ?0)
+               (eq (aref text (- pos 3)) ?0)
+               (eq (aref text (- pos 4)) ?0)
+               (eq (aref text (- pos 5)) ?u)
+               (eq (aref text (- pos 6)) ?\\)
+               (eq (aref text (- pos 7)) ?r)
+               (eq (aref text (- pos 8)) ?\\)
+               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                     text (- pos 8) content-start)))
+          8)
          ((and (>= (- pos 6) content-start)
                (eq (aref text (- pos 2)) ?0)
                (eq (aref text (- pos 3)) ?0)
@@ -6777,9 +7016,9 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                           raw-result)))
           (nconc kept-raw shadow-list))))))
 
-(defun ellama-tools-dlp--detect-leading-pem-continuation-findings
+(defun ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
     (text &optional truncated-p)
-  "Return finding for leading PEM private key body lines in TEXT.
+  "Return raw finding for leading PEM private key body lines in TEXT.
 TRUNCATED-P marks payloads truncated by the scan size cap."
   (when (and ellama-tools-dlp-scan-file-secrets
              (stringp text)
@@ -6840,6 +7079,79 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                :severity 'high
                :match-start span-start
                :match-end span-end))))))
+
+(defun ellama-tools-dlp--detect-leading-pem-continuation-findings
+    (text &optional truncated-p)
+  "Return findings for leading PEM private key body lines in TEXT.
+Scans raw TEXT plus unescaped JSON string shadows and JSON container string
+interiors.  TRUNCATED-P marks payloads truncated by the scan size cap."
+  (when (and ellama-tools-dlp-scan-file-secrets
+             (stringp text)
+             (> (length text) 0))
+    (let ((raw-result (ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
+                       text truncated-p))
+          (shadow-result nil))
+      (when (string-search "\\" text)
+        (dolist (sh (ellama-tools-dlp--json-collect-unescaped-shadows
+                     text truncated-p))
+          (let* ((u-text (nth 0 sh))
+                 (u-starts (nth 1 sh))
+                 (u-ends (nth 2 sh))
+                 (scan-text
+                  (if truncated-p
+                      (substring u-text 0
+                                 (ellama-tools-dlp--trim-truncated-json-escape-end
+                                  u-text 0 (length u-text)))
+                    u-text))
+                 (sub (ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
+                       scan-text nil)))
+            (when sub
+              (setq shadow-result
+                    (ellama-tools-dlp--map-shadow-findings-to-origin
+                     shadow-result sub u-starts u-ends nil scan-text))))))
+      (when (and (null raw-result)
+                 (null shadow-result)
+                 (ellama-tools-dlp--json-container-valid-p text truncated-p))
+        (let ((tokens (ellama-tools-dlp--json-all-string-tokens text)))
+          (dolist (tok tokens)
+            (let* ((ts (1+ (car tok)))
+                   (te (cdr tok))
+                   (interior (substring text ts te))
+                   (unesc (ellama-tools-dlp--json-unescape-with-map interior ts)))
+              (if unesc
+                  (let* ((u-text (nth 0 unesc))
+                         (sub (ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
+                               u-text nil)))
+                    (when sub
+                      (setq shadow-result
+                            (ellama-tools-dlp--map-shadow-findings-to-origin
+                             shadow-result sub (nth 1 unesc) (nth 2 unesc)
+                             nil u-text))))
+                (dolist (f (ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
+                            interior nil))
+                  (let ((cf (copy-sequence f)))
+                    (setq cf (plist-put cf :match-start
+                                        (+ ts (plist-get f :match-start))))
+                    (setq cf (plist-put cf :match-end
+                                        (+ ts (plist-get f :match-end))))
+                    (push cf shadow-result))))))))
+      (cond
+       ((null shadow-result) raw-result)
+       ((null raw-result) shadow-result)
+       (t
+        (let* ((shadow-vec (ellama-tools-dlp--merge-overlapping-spans
+                            (mapcar (lambda (f)
+                                      (cons (plist-get f :match-start)
+                                            (plist-get f :match-end)))
+                                    shadow-result)))
+               (kept-raw (cl-remove-if
+                          (lambda (f)
+                            (ellama-tools-dlp--span-covered-vec-p
+                             (plist-get f :match-start)
+                             (plist-get f :match-end)
+                             shadow-vec))
+                          raw-result)))
+          (nconc kept-raw shadow-result)))))))
 
 (defun ellama-tools-dlp--strip-matching-quotes (value)
   "Strip one layer of matching double or single quotes from VALUE."
