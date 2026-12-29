@@ -4327,14 +4327,18 @@ JSON container or JSON string literal.  When INCLUDE-CHUNKS is non-nil, return
         (cons (ellama-tools-dlp--join-shadow-chunks ordered-plain)
               ordered-embedded)))))
 
-(defun ellama-tools-dlp--anchored-regex-rules (rules)
-  "Return subset of RULES with string-boundary anchors in `:pattern'."
+(defun ellama-tools-dlp--anchored-regex-rules (rules context)
+  "Return applicable subset of RULES with string-boundary anchors in `:pattern'.
+Skip rules whose only end anchor alternates with a newline (already satisfied
+by `ellama-tools-dlp--json-batch-sep') and rules that do not apply to CONTEXT."
   (cl-remove-if-not
    (lambda (rule)
      (let ((pat (plist-get rule :pattern)))
        (and (stringp pat)
             (or (string-search "\\`" pat)
-                (string-search "\\'" pat)))))
+                (and (string-search "\\'" pat)
+                     (not (string-search "\n\\|\\'" pat))))
+            (ellama-tools-dlp--regex-rule-applies-p rule context))))
    rules))
 
 (defun ellama-tools-dlp--scan-anchored-rules-on-chunks
@@ -5029,7 +5033,8 @@ Return `(UPDATED-FINDINGS . UPDATED-ESCAPE-SPANS)'."
                 (setq all-findings
                       (ellama-tools-dlp--scan-anchored-rules-on-chunks
                        all-findings ordered-plain context
-                       (ellama-tools-dlp--anchored-regex-rules selected-rules))))
+                       (ellama-tools-dlp--anchored-regex-rules
+                        selected-rules context))))
               (when (null rules)
                 (setq all-findings
                       (ellama-tools-dlp--merge-shadow-exact-findings
@@ -5211,7 +5216,7 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
                         (ellama-tools-dlp--scan-anchored-rules-on-chunks
                          all-findings plain-chunks context
                          (ellama-tools-dlp--anchored-regex-rules
-                          selected-rules))))
+                          selected-rules context))))
                 (when (null rules)
                   (setq all-findings
                         (ellama-tools-dlp--merge-shadow-exact-findings
