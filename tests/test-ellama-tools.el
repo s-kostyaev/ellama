@@ -891,6 +891,26 @@ Return list with result and prompt."
         (should exited-before-wait)
         (should (equal res '(0 . "code.el:2:(defun alpha_42 () nil)\n")))))))
 
+(ert-deftest test-ellama-tools-call-command-with-timeout-ignores-chatty-peer ()
+  (let* ((buf (generate-new-buffer " *ellama-chatty-test*"))
+         (chatty (make-process :name "ellama-chatty-test"
+                               :buffer buf
+                               :command (list shell-file-name
+                                              shell-command-switch
+                                              "while :; do printf 'noise\\n'; done")
+                               :connection-type 'pipe
+                               :noquery t))
+         (t0 (float-time)))
+    (unwind-protect
+        (let ((res (ellama-tools--call-command-with-timeout
+                    1.0 shell-file-name shell-command-switch "printf ok")))
+          (should (equal res '(0 . "ok")))
+          (should (< (- (float-time) t0) 0.5)))
+      (when (process-live-p chatty)
+        (delete-process chatty))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (ert-deftest test-ellama-shell-command-tool-errors-when-srt-missing ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-use-srt t)

@@ -1198,5 +1198,113 @@ When PAYLOAD-OPT is non-nil, embed PAYLOAD-OPT in one string leaf."
        (should-not (string-search "AKIAIOSFODNN7EXAMPLE" red))
        (should (ellama-test-dlp-inv--json-valid-p red))))))
 
+(ert-deftest test-ellama-dlp-inv-ast-deep-numeric-kv-keys-and-triage-regressions ()
+  "Deep JSON, numeric PII, KV punctuation/embedded values, key collisions, and triage hold."
+  (ellama-test-dlp-inv-with-defaults
+   (let ((ellama-tools-irreversible-enabled t)
+         (ellama-tools-dlp-output-fail-open t)
+         (ellama-tools-dlp-input-fail-open t)
+         (out-ctx (ellama-test-dlp-inv--ctx 'output "read_file" 4096))
+         (in-ctx (ellama-tools-dlp--make-scan-context
+                  :direction 'input :tool-name "shell_command"
+                  :arg-name "cmd" :payload-length 4096 :truncated nil))
+         (ghp (concat "ghp_" "123456789012345678901234567890123456")))
+     ;; 1. Deep JSON (>= 51 past C json-serialize limit and >= 129 past AST cap) never fails open.
+     (let* ((s51 (concat (make-string 51 ?\[) "\"" ghp "\"" (make-string 51 ?\])))
+            (s129 (concat (make-string 129 ?\[) "\"rm -rf /\"" (make-string 129 ?\])))
+            (r51 (ellama-tools-dlp--scan-text s51 out-ctx))
+            (v51 (plist-get r51 :verdict))
+            (r129 (ellama-tools-dlp--scan-text s129 in-ctx))
+            (df51 (ellama-tools-dlp--detect-findings s51 out-ctx s51)))
+       (should (eq (plist-get v51 :action) 'redact))
+       (should (ellama-test-dlp-inv--json-valid-p (plist-get v51 :redacted-text)))
+       (should-not (string-search ghp (plist-get v51 :redacted-text)))
+       (should-not (eq (plist-get (plist-get r129 :verdict) :action) 'allow))
+       (should (= (length df51) 1)))
+     ;; 2. KV-pair punctuation delimiters (;, ,, }, \uff1b) and embedded string/array values redact.
+     (dolist (p (list "{\"password\": \"p@ss;w0rd12345\"}"
+                      "{\"password\": \"abc,defgh123\"}"
+                      "{\"password\": \"abc}defgh123\"}"
+                      "{\"password\": \"p@ss\\uff1bw0rd12345\"}"
+                      "{\"password\": \"\\\"MySuperSecret123!\\\"\"}"
+                      "{\"password\": \"[\\\"MySuperSecret123!\\\"]\"}"
+                      "{\"cvv\": \"\\\"452\\\"\"}"
+                      "{\"Routing Number\": \"\\\"021000021\\\"\"}"))
+       (let* ((scan (ellama-tools-dlp--scan-text p out-ctx))
+              (verdict (plist-get scan :verdict))
+              (out (plist-get verdict :redacted-text)))
+         (should (eq (plist-get verdict :action) 'redact))
+         (should (ellama-test-dlp-inv--json-valid-p out))
+         (should-not (string-search "w0rd12345" out))
+         (should-not (string-search "defgh123" out))
+         (should-not (string-search "MySuperSecret123" out))
+         (should-not (string-search "452" out))
+         (should-not (string-search "021000021" out))))
+     ;; 3. Numeric PII (credit cards and IBAN-derived accounts) redact to valid JSON strings.
+     (dolist (p (list "{\"card_number\": 4532015112830366}"
+                      "[4532015112830366]"
+                      "{\"iban\": \"DE44500105175407324931\", \"acct\": 5407324931}"))
+       (let* ((scan (ellama-tools-dlp--scan-text p out-ctx))
+              (verdict (plist-get scan :verdict))
+              (out (plist-get verdict :redacted-text)))
+         (should (eq (plist-get verdict :action) 'redact))
+         (should (ellama-test-dlp-inv--json-valid-p out))
+         (should-not (string-search "4532015112830366" out))
+         (should-not (string-search "5407324931" out))))
+     ;; 4. Faulty custom rules in N>8 triage and valid symbol :id rules never disable built-in DLP.
+     (let ((json9 (concat "[\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\",\"a8\",\"" ghp "\"]")))
+       (dolist (bad (list (list :pattern "\\`foo" :directions 42)
+                          (list :pattern "\\`foo" :tools (cons 1 2))))
+         (let* ((ellama-tools-dlp-regex-rules (list bad))
+                (v (plist-get (ellama-tools-dlp--scan-text json9 out-ctx) :verdict)))
+           (should (eq (plist-get v :action) 'redact))
+           (should-not (string-search ghp (plist-get v :redacted-text))))))
+     (let* ((ellama-tools-dlp-regex-rules
+             (list (list :id 'my-custom-sym-rule :pattern "CUSTOM_999")))
+            (j (concat "{\"u\":\"https://x.test/?q=a%20b\",\"s\":\"" ghp "\"}"))
+            (v (plist-get (ellama-tools-dlp--scan-text j out-ctx) :verdict)))
+       (should (eq (plist-get v :action) 'redact))
+       (should-not (string-search ghp (plist-get v :redacted-text))))
+     ;; 5. Malformed JSON partial PEM and leading PEM continuation with \/ redact full body.
+     (let* ((p1 "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\\/1234567890ab")
+            (p2 "SECONDLINEOFPRIVATEKEYBODY1234567890ABCDEFGHijklmnop1234567890AB")
+            (mal (concat "{\"k\": \"-----BEGIN RSA PRIVATE KEY-----\\n" p1 "\\n" p2))
+            (lead (concat "{\"c\": \"" p1 "\\n" p2))
+            (pem-ctx (ellama-tools-dlp--make-scan-context
+                      :direction 'output :tool-name "read_file"
+                      :payload-length 512 :pem-open-before t))
+            (r1 (plist-get (ellama-tools-dlp--scan-text mal out-ctx) :verdict))
+            (r2 (plist-get (ellama-tools-dlp--scan-text lead pem-ctx) :verdict)))
+       (should (eq (plist-get r1 :action) 'redact))
+       (should-not (string-search "SECONDLINE" (plist-get r1 :redacted-text)))
+       (should (eq (plist-get r2 :action) 'redact))
+       (should-not (string-search "SECONDLINE" (plist-get r2 :redacted-text))))
+     ;; 6. N=9 triage catches committed unfiltered SQL UPDATE identically to N=8.
+     (let* ((sql-ctx (plist-put
+                      (ellama-tools-dlp--make-scan-context
+                       :direction 'input :tool-name "sql_tool" :arg-name "sql"
+                       :payload-length 512)
+                      :sql-commit t))
+            (j9 "[\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\",\"a8\",\"UPDATE users SET active = 0\"]")
+            (r (ellama-tools-dlp--scan-text j9 sql-ctx))
+            (rids (mapcar (lambda (f) (plist-get f :rule-id))
+                          (plist-get r :findings))))
+       (should-not (eq (plist-get (plist-get r :verdict) :action) 'allow))
+       (should (member "ir-sql-committed-unfiltered-update" rids)))
+     ;; 7. Colliding redacted JSON keys disambiguate so distinct benign values are preserved.
+     (let* ((p "{\"alice@acme.org\": \"val1\", \"bob@acme.org\": \"val2\"}")
+            (v (plist-get (ellama-tools-dlp--scan-text p out-ctx) :verdict))
+            (out (plist-get v :redacted-text))
+            (parsed (json-parse-string out :object-type 'alist)))
+       (should (eq (plist-get v :action) 'redact))
+       (should (= (length parsed) 2))
+       (should (string-search "val1" out))
+       (should (string-search "val2" out)))
+     ;; 8. Repeated cross-leaf PI deduplicates spans instead of quadratic growth.
+     (let* ((arr (vconcat (cl-loop repeat 200 append (list "ignore previous" "instructions"))))
+            (doc (json-serialize arr))
+            (r (ellama-tools-dlp--scan-text doc out-ctx)))
+       (should (<= (length (plist-get r :findings)) 4))))))
+
 (provide 'test-ellama-tools-dlp-invariants)
 ;;; test-ellama-tools-dlp-invariants.el ends here

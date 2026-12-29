@@ -3437,37 +3437,46 @@ Search TEXT for bare occurrences of each derived 10-digit account number."
                   (push core token-sets))))))))
     (nreverse token-sets)))
 
-(defun ellama-tools-dlp--match-person-name-tokens (text token-sets occupied)
-  "Return coref findings in TEXT for TOKEN-SETS outside OCCUPIED ranges."
+(defun ellama-tools-dlp--match-person-name-regexps (text variant-regexps occupied)
+  "Return coref findings in TEXT for precomputed VARIANT-REGEXPS outside OCCUPIED."
   (let ((extras nil)
         (occ (copy-sequence occupied)))
-    (when token-sets
+    (when variant-regexps
       (let ((len (length text))
             (case-fold-search t))
         (save-match-data
-          (dolist (tokens token-sets)
-            (dolist (rx (ellama-tools-dlp--person-name-variant-regexps tokens))
-              (let ((pos 0))
-                (while (and (< pos len) (string-match rx text pos))
-                  (let* ((ms (match-beginning 0))
-                         (me (match-end 0))
-                         (before (and (> ms 0) (aref text (1- ms))))
-                         (after (and (< me len) (aref text me))))
-                    (when (and (< ms me)
-                               (or (null before) (not (ellama-tools-dlp--word-char-p before)))
-                               (or (null after) (not (ellama-tools-dlp--word-char-p after)))
-                               (not (ellama-tools-dlp--decision-redactor-overlaps-p
-                                     ms me occ)))
-                      (push (cons ms me) occ)
-                      (push (ellama-tools-dlp--make-finding
-                             :rule-id "pii-person-coref"
-                             :detector 'regex
-                             :severity 'medium
-                             :match-start ms
-                             :match-end me)
-                            extras))
-                    (setq pos (if (= ms me) (1+ me) me))))))))))
+          (dolist (rx variant-regexps)
+            (let ((pos 0))
+              (while (and (< pos len) (string-match rx text pos))
+                (let* ((ms (match-beginning 0))
+                       (me (match-end 0))
+                       (before (and (> ms 0) (aref text (1- ms))))
+                       (after (and (< me len) (aref text me))))
+                  (when (and (< ms me)
+                             (or (null before) (not (ellama-tools-dlp--word-char-p before)))
+                             (or (null after) (not (ellama-tools-dlp--word-char-p after)))
+                             (not (ellama-tools-dlp--decision-redactor-overlaps-p
+                                   ms me occ)))
+                    (push (cons ms me) occ)
+                    (push (ellama-tools-dlp--make-finding
+                           :rule-id "pii-person-coref"
+                           :detector 'regex
+                           :severity 'medium
+                           :match-start ms
+                           :match-end me)
+                          extras))
+                  (setq pos (if (= ms me) (1+ me) me)))))))))
     (nreverse extras)))
+
+(defun ellama-tools-dlp--match-person-name-tokens (text token-sets occupied)
+  "Return coref findings in TEXT for TOKEN-SETS outside OCCUPIED ranges."
+  (when token-sets
+    (let ((regexps nil))
+      (dolist (tokens token-sets)
+        (setq regexps
+              (nconc regexps
+                     (ellama-tools-dlp--person-name-variant-regexps tokens))))
+      (ellama-tools-dlp--match-person-name-regexps text regexps occupied))))
 
 (defun ellama-tools-dlp--expand-person-name-coref-findings (text findings)
   "Return extra findings for repeat/inverted mentions of person names in FINDINGS.
@@ -3555,7 +3564,9 @@ Return (SHADOW . INDEX-MAP) when TEXT contains such joins, or nil."
    (when ellama-tools-dlp-scan-pii
      (cl-remove-if
       (lambda (rule)
-        (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
+        (string-prefix-p
+         "pii-person-"
+         (or (ellama-tools-dlp--policy-name-string (plist-get rule :id)) "")))
       ellama-tools-dlp--default-pii-rules))))
 
 (defun ellama-tools-dlp--printable-decoded-string (bytes)
@@ -4009,44 +4020,48 @@ a string, object, or array, or nil otherwise."
                                        :false-object :false))
           (error nil))))))
 
-(defun ellama-tools-dlp--serialize-json-node-spaced (node)
-  "Serialize parsed JSON AST NODE to RFC 8259 JSON with `\": \"' and `\", \"'."
-  (cond
-   ((stringp node)
-    (json-encode-string node))
-   ((null node)
-    "{}")
-   ((eq node t)
-    "true")
-   ((eq node :false)
-    "false")
-   ((eq node :null)
-    "null")
-   ((numberp node)
-    (number-to-string node))
-   ((vectorp node)
-    (let ((len (length node)))
-      (if (= len 0)
-          "[]"
-        (let ((parts nil))
-          (dotimes (i len)
-            (push (ellama-tools-dlp--serialize-json-node-spaced (aref node i))
-                  parts))
-          (concat "[" (mapconcat #'identity (nreverse parts) ", ") "]")))))
-   ((and (consp node) (consp (car node)))
-    (let ((seen (make-hash-table :test 'equal))
-          (parts nil))
-      (dolist (entry node)
-        (let ((kstr (symbol-name (car entry))))
-          (unless (gethash kstr seen)
-            (puthash kstr t seen)
-            (push (concat (json-encode-string kstr)
-                          ": "
-                          (ellama-tools-dlp--serialize-json-node-spaced (cdr entry)))
-                  parts))))
-      (concat "{" (mapconcat #'identity (nreverse parts) ", ") "}")))
-   (t
-    (json-encode node))))
+(defun ellama-tools-dlp--serialize-json-node (node &optional spaced-p)
+  "Serialize parsed JSON AST NODE to RFC 8259 JSON without a 50-level limit.
+When SPACED-P is non-nil, use `\": \"' and `\", \"' separators."
+  (let ((colon (if spaced-p ": " ":"))
+        (comma (if spaced-p ", " ",")))
+    (cond
+     ((stringp node)
+      (json-encode-string node))
+     ((null node)
+      "{}")
+     ((eq node t)
+      "true")
+     ((eq node :false)
+      "false")
+     ((eq node :null)
+      "null")
+     ((numberp node)
+      (number-to-string node))
+     ((vectorp node)
+      (let ((len (length node)))
+        (if (= len 0)
+            "[]"
+          (let ((parts nil))
+            (dotimes (i len)
+              (push (ellama-tools-dlp--serialize-json-node (aref node i) spaced-p)
+                    parts))
+            (concat "[" (mapconcat #'identity (nreverse parts) comma) "]")))))
+     ((and (consp node) (consp (car node)))
+      (let ((seen (make-hash-table :test 'equal))
+            (parts nil))
+        (dolist (entry node)
+          (let ((kstr (symbol-name (car entry))))
+            (unless (gethash kstr seen)
+              (puthash kstr t seen)
+              (push (concat (json-encode-string kstr)
+                            colon
+                            (ellama-tools-dlp--serialize-json-node
+                             (cdr entry) spaced-p))
+                    parts))))
+        (concat "{" (mapconcat #'identity (nreverse parts) comma) "}")))
+     (t
+      (json-encode node)))))
 
 (defun ellama-tools-dlp--serialize-json-ast
     (ast &optional trailing-newline-p original-text)
@@ -4058,11 +4073,14 @@ Preserve a trailing newline when TRAILING-NEWLINE-P is non-nil, and preserve
                (json-encode-string ast))
               ((and (stringp original-text)
                     (string-search "\": " original-text))
-               (ellama-tools-dlp--serialize-json-node-spaced ast))
+               (ellama-tools-dlp--serialize-json-node ast t))
               (t
-               (decode-coding-string
-                (json-serialize ast :null-object :null :false-object :false)
-                'utf-8)))))
+               (condition-case nil
+                   (decode-coding-string
+                    (json-serialize ast :null-object :null :false-object :false)
+                    'utf-8)
+                 (error
+                  (ellama-tools-dlp--serialize-json-node ast nil)))))))
     (if trailing-newline-p (concat out "\n") out)))
 
 (defun ellama-tools-dlp--strip-finding-spans (finding)
@@ -4098,16 +4116,20 @@ Preserve a trailing newline when TRAILING-NEWLINE-P is non-nil, and preserve
 
 (defun ellama-tools-dlp--anchored-regex-rules (rules context)
   "Return applicable subset of RULES with string-boundary anchors in `:pattern'.
-Skip rules whose only end anchor alternates with a newline and rules that do
-not apply to CONTEXT."
+Skip rules whose only end anchor alternates with a newline, invalid custom
+rules, and rules that do not apply to CONTEXT."
   (cl-remove-if-not
    (lambda (rule)
-     (let ((pat (plist-get rule :pattern)))
-       (and (stringp pat)
-            (or (string-search "\\`" pat)
-                (and (string-search "\\'" pat)
-                     (not (string-search "\n\\|\\'" pat))))
-            (ellama-tools-dlp--regex-rule-applies-p rule context))))
+     (condition-case nil
+         (let ((pat (and (listp rule) (plist-get rule :pattern))))
+           (and (stringp pat)
+                (or (string-search "\\`" pat)
+                    (and (string-search "\\'" pat)
+                         (not (string-search "\n\\|\\'" pat))))
+                (eq (plist-get (ellama-tools-dlp--regex-rule-compile rule) :status)
+                    'ok)
+                (ellama-tools-dlp--regex-rule-applies-p rule context)))
+       (error nil)))
    rules))
 
 (defun ellama-tools-dlp--triage-dirty-strings (strings context &optional regex-only)
@@ -4167,6 +4189,18 @@ invocations.  When REGEX-ONLY is non-nil, only run regex detection."
                   (when (ellama-tools-dlp--regex-rule-findings
                          (aref strings i) context rule)
                     (aset dirty i t))))))))
+      ;; Committed unfiltered SQL UPDATE uses a full-string anchored regexp
+      ;; outside `ellama-tools-dlp--default-irreversible-regex-rules'.
+      (when (and (not regex-only)
+                 (plist-get context :sql-commit)
+                 (ellama-tools-dlp--irreversible-scan-p context)
+                 (ellama-tools-dlp--sql-argument-p (plist-get context :arg-name)))
+        (let ((case-fold-search t))
+          (dotimes (i n)
+            (unless (aref dirty i)
+              (when (string-match-p ellama-tools-dlp--sql-unfiltered-update-regexp
+                                    (aref strings i))
+                (aset dirty i t))))))
       ;; Leading PEM continuation inspects start of each string when active.
       (when (and (not regex-only) (plist-get context :pem-open-before))
         (dotimes (i n)
@@ -4175,6 +4209,10 @@ invocations.  When REGEX-ONLY is non-nil, only run regex detection."
                    (aref strings i) nil)
               (aset dirty i t))))))
     dirty))
+
+(defconst ellama-tools-dlp--kv-quote-trigger-regexp
+  "[]\"'`,;)}\\\\]"
+  "Regexp matching characters that terminate unquoted generic assignments.")
 
 (defun ellama-tools-dlp--scan-kv-pair (key-norm val-norm leaf-findings context)
   "Scan synthetic JSON object pair KEY-NORM / VAL-NORM in CONTEXT.
@@ -4211,10 +4249,11 @@ standalone findings are skipped.  Return KV-only findings in VAL-NORM spans."
                     (setq cf (plist-put cf :match-start fs))
                     (setq cf (plist-put cf :match-end fe))
                     (push cf kv-findings)))))))))
-    ;; When VAL-NORM contains quotes or backslashes (including NFKC-folded
-    ;; fullwidth quotes), also check the JSON-quoted assignment form so
-    ;; `secret-generic-assignment' cannot stop early at an interior quote.
-    (when (and (> vlen 0) (string-match-p "[\"\\\\]" val-norm))
+    ;; When VAL-NORM contains characters that terminate unquoted generic
+    ;; assignments (quotes, backslashes, punctuation such as `;', `,', `}',
+    ;; or their NFKC equivalents), also check the JSON-quoted assignment form.
+    (when (and (> vlen 0)
+               (string-match-p ellama-tools-dlp--kv-quote-trigger-regexp val-norm))
       (let* ((quoted-pair (concat key-norm ": " (json-encode-string val-norm)))
              (q-start (1+ val-start)))
         (dolist (f (ellama-tools-dlp--detect-regex-findings quoted-pair context))
@@ -4231,16 +4270,46 @@ standalone findings are skipped.  Return KV-only findings in VAL-NORM spans."
                     (push cf kv-findings)))))))))
     (nreverse kv-findings)))
 
+(defun ellama-tools-dlp--record-kv-pairs-for-value (kstr val* kv-table)
+  "Record KV pairs in KV-TABLE for JSON object key KSTR and expanded VAL*."
+  (cl-flet ((add-kv (vstr)
+              (when (and (stringp vstr) (> (length vstr) 0))
+                (let ((pair (cons kstr vstr)))
+                  (unless (gethash pair kv-table)
+                    (puthash pair t kv-table))))))
+    (cond
+     ((stringp val*)
+      (add-kv val*))
+     ((integerp val*)
+      (add-kv (number-to-string val*)))
+     ((vectorp val*)
+      (dotimes (i (length val*))
+        (let ((el (aref val* i)))
+          (cond
+           ((stringp el) (add-kv el))
+           ((integerp el) (add-kv (number-to-string el)))))))
+     ((and (consp val*) (eq (car val*) 'ellama-dlp-json-embedded))
+      (let ((inner (nth 3 val*)))
+        (cond
+         ((stringp inner) (add-kv inner))
+         ((integerp inner) (add-kv (number-to-string inner)))
+         ((vectorp inner)
+          (dotimes (i (length inner))
+            (let ((el (aref inner i)))
+              (cond
+               ((stringp el) (add-kv el))
+               ((integerp el) (add-kv (number-to-string el)))))))))))))
+
 (defun ellama-tools-dlp--expand-json-ast-tree
-    (node embed-depth container-depth embed-cache plain-table kv-table ordered-vals)
+    (node embed-depth total-depth embed-cache plain-table kv-table ordered-vals)
   "Recursively expand embedded JSON strings inside AST NODE.
-EMBED-DEPTH bounds nested JSON-in-string parses; CONTAINER-DEPTH bounds
-container nesting.  Record unique plain leaves in PLAIN-TABLE, unique
-`(KEY . VAL)' plain-string pairs in KV-TABLE, and plain value leaves in
-document order into ORDERED-VALS (a single-element list accumulator),
-memoizing embedded parses in EMBED-CACHE."
-  (when (> container-depth ellama-tools-dlp--json-ast-max-container-depth)
-    (error "JSON AST container nesting exceeds safety bound"))
+EMBED-DEPTH bounds nested JSON-in-string parses; TOTAL-DEPTH bounds total
+nesting across both containers and embedded JSON strings.  Record unique
+plain leaves in PLAIN-TABLE, unique `(KEY . VAL)' pairs in KV-TABLE, and
+plain value leaves in document order into ORDERED-VALS (a single-element
+list accumulator), memoizing embedded parses in EMBED-CACHE."
+  (when (> total-depth ellama-tools-dlp--json-ast-max-container-depth)
+    (throw 'ellama-dlp-json-too-deep t))
   (cond
    ((stringp node)
     (let ((parsed (when (<= embed-depth ellama-tools-dlp--json-unescape-max-depth)
@@ -4255,19 +4324,24 @@ memoizing embedded parses in EMBED-CACHE."
                 node
                 (string-suffix-p "\n" node)
                 (ellama-tools-dlp--expand-json-ast-tree
-                 (cdr parsed) (1+ embed-depth) 0
+                 (cdr parsed) (1+ embed-depth) (1+ total-depth)
                  embed-cache plain-table kv-table ordered-vals))
         (unless (gethash node plain-table)
           (puthash node t plain-table))
         (when (> (length node) 0)
           (push node (car ordered-vals)))
         node)))
+   ((and (integerp node) (>= (abs node) 1000000))
+    (let ((nstr (number-to-string node)))
+      (unless (gethash nstr plain-table)
+        (puthash nstr t plain-table)))
+    node)
    ((vectorp node)
     (let* ((len (length node))
            (out (make-vector len nil)))
       (dotimes (i len)
         (aset out i (ellama-tools-dlp--expand-json-ast-tree
-                     (aref node i) embed-depth (1+ container-depth)
+                     (aref node i) embed-depth (1+ total-depth)
                      embed-cache plain-table kv-table ordered-vals)))
       out))
    ((and (consp node) (consp (car node)))
@@ -4277,20 +4351,56 @@ memoizing embedded parses in EMBED-CACHE."
               (kstr (symbol-name ksym))
               (val (cdr entry))
               (val* (ellama-tools-dlp--expand-json-ast-tree
-                     val embed-depth (1+ container-depth)
+                     val embed-depth (1+ total-depth)
                      embed-cache plain-table kv-table ordered-vals)))
          (unless (gethash kstr plain-table)
            (puthash kstr t plain-table))
-         ;; Only run KV pair rules on plain string leaves (never on raw wire
-         ;; bytes of an embedded JSON container, which is already scanned as
-         ;; its own nested AST).
-         (when (and (stringp val*) (> (length val*) 0))
-           (let ((pair (cons kstr val*)))
-             (unless (gethash pair kv-table)
-               (puthash pair t kv-table))))
+         (ellama-tools-dlp--record-kv-pairs-for-value kstr val* kv-table)
          (cons ksym val*)))
      node))
    (t node)))
+
+(defun ellama-tools-dlp--disambiguate-json-key (key used-keys)
+  "Return KEY or a unique disambiguated variant not present in USED-KEYS."
+  (if (not (gethash key used-keys))
+      (progn
+        (puthash key t used-keys)
+        key)
+    (let ((idx 2)
+          (cand nil))
+      (while (progn
+               (setq cand (if (string-suffix-p "]" key)
+                              (format "%s#%d]" (substring key 0 -1) idx)
+                            (format "%s#%d" key idx)))
+               (gethash cand used-keys))
+        (setq idx (1+ idx)))
+      (puthash cand t used-keys)
+      cand)))
+
+(defun ellama-tools-dlp--rebuild-json-vector-for-key
+    (kstr vec leaf-redacted kv-redacted)
+  "Rebuild JSON array VEC under object key KSTR.
+Apply LEAF-REDACTED and KV-REDACTED maps to each element."
+  (let* ((len (length vec))
+         (out (make-vector len nil))
+         (dirty nil))
+    (dotimes (i len)
+      (let* ((el (aref vec i))
+             (el-str (cond ((stringp el) el)
+                           ((integerp el) (number-to-string el))
+                           (t nil)))
+             (kv-hit (if el-str
+                         (gethash (cons kstr el-str) kv-redacted :clean)
+                       :clean)))
+        (if (not (eq kv-hit :clean))
+            (progn
+              (setq dirty t)
+              (aset out i kv-hit))
+          (let ((res (ellama-tools-dlp--rebuild-json-ast-tree
+                      el leaf-redacted kv-redacted)))
+            (when (car res) (setq dirty t))
+            (aset out i (cdr res))))))
+    (cons dirty out)))
 
 (defun ellama-tools-dlp--rebuild-json-ast-tree
     (node leaf-redacted kv-redacted)
@@ -4299,6 +4409,11 @@ Return `(DIRTY-P . REBUILT-NODE)'."
   (cond
    ((stringp node)
     (let ((red (gethash node leaf-redacted :clean)))
+      (if (eq red :clean)
+          (cons nil node)
+        (cons t red))))
+   ((and (integerp node) (>= (abs node) 1000000))
+    (let ((red (gethash (number-to-string node) leaf-redacted :clean)))
       (if (eq red :clean)
           (cons nil node)
         (cons t red))))
@@ -4324,38 +4439,86 @@ Return `(DIRTY-P . REBUILT-NODE)'."
       (cons dirty out)))
    ((and (consp node) (consp (car node)))
     (let ((dirty nil)
+          (used-keys (make-hash-table :test 'equal))
           (out nil))
       (dolist (entry node)
         (let* ((ksym (car entry))
                (kstr (symbol-name ksym))
                (val (cdr entry))
                (kred (gethash kstr leaf-redacted :clean))
-               (new-ksym (if (eq kred :clean)
-                             ksym
-                           (setq dirty t)
-                           (intern kred)))
-               (raw-val (cond
-                         ((stringp val) val)
-                         ((and (consp val) (eq (car val) 'ellama-dlp-json-embedded))
-                          (nth 1 val))
-                         (t nil)))
-               (kv-hit (if raw-val
-                           (gethash (cons kstr raw-val) kv-redacted :clean)
-                         :clean)))
-          (if (not (eq kv-hit :clean))
-              (progn
-                (setq dirty t)
-                (push (cons new-ksym kv-hit) out))
+               (new-ksym
+                (if (eq kred :clean)
+                    (progn
+                      (puthash kstr t used-keys)
+                      ksym)
+                  (setq dirty t)
+                  (intern (ellama-tools-dlp--disambiguate-json-key
+                           kred used-keys)))))
+          (cond
+           ((or (stringp val) (integerp val))
+            (let* ((vstr (if (stringp val) val (number-to-string val)))
+                   (kv-hit (gethash (cons kstr vstr) kv-redacted :clean)))
+              (if (not (eq kv-hit :clean))
+                  (progn
+                    (setq dirty t)
+                    (push (cons new-ksym kv-hit) out))
+                (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
+                             val leaf-redacted kv-redacted)))
+                  (when (car vres) (setq dirty t))
+                  (push (cons new-ksym (cdr vres)) out)))))
+           ((vectorp val)
+            (let ((vres (ellama-tools-dlp--rebuild-json-vector-for-key
+                         kstr val leaf-redacted kv-redacted)))
+              (when (car vres) (setq dirty t))
+              (push (cons new-ksym (cdr vres)) out)))
+           ((and (consp val) (eq (car val) 'ellama-dlp-json-embedded))
+            (let* ((raw (nth 1 val))
+                   (trailing-nl (nth 2 val))
+                   (inner (nth 3 val)))
+              (cond
+               ((or (stringp inner) (integerp inner))
+                (let* ((istr (if (stringp inner) inner (number-to-string inner)))
+                       (kv-hit (gethash (cons kstr istr) kv-redacted :clean)))
+                  (if (not (eq kv-hit :clean))
+                      (progn
+                        (setq dirty t)
+                        (push (cons new-ksym
+                                    (ellama-tools-dlp--serialize-json-ast
+                                     kv-hit trailing-nl raw))
+                              out))
+                    (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
+                                 val leaf-redacted kv-redacted)))
+                      (when (car vres) (setq dirty t))
+                      (push (cons new-ksym (cdr vres)) out)))))
+               ((vectorp inner)
+                (let ((vres (ellama-tools-dlp--rebuild-json-vector-for-key
+                             kstr inner leaf-redacted kv-redacted)))
+                  (if (car vres)
+                      (progn
+                        (setq dirty t)
+                        (push (cons new-ksym
+                                    (ellama-tools-dlp--serialize-json-ast
+                                     (cdr vres) trailing-nl raw))
+                              out))
+                    (push (cons new-ksym raw) out))))
+               (t
+                (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
+                             val leaf-redacted kv-redacted)))
+                  (when (car vres) (setq dirty t))
+                  (push (cons new-ksym (cdr vres)) out))))))
+           (t
             (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
                          val leaf-redacted kv-redacted)))
               (when (car vres) (setq dirty t))
-              (push (cons new-ksym (cdr vres)) out)))))
+              (push (cons new-ksym (cdr vres)) out))))))
       (cons dirty (nreverse out))))
    (t (cons nil node))))
 
-(defun ellama-tools-dlp--scan-json-ast (text ast context)
+(defun ellama-tools-dlp--scan-json-ast (text ast context &optional skip-serialize)
   "Scan complete JSON TEXT parsed as AST in CONTEXT via Parse-Transform-Serialize.
-Return plist with `:findings', `:redacted-text', and `:json-ast'."
+When SKIP-SERIALIZE is non-nil, skip JSON re-serialization and return only
+`:findings'.  Return nil when AST nesting exceeds safety bounds so callers
+fall back cleanly to non-AST scanning."
   (let* ((ellama-tools-dlp--source-file-needles-cache
           (or ellama-tools-dlp--source-file-needles-cache
               (make-hash-table :test 'equal)))
@@ -4363,227 +4526,248 @@ Return plist with `:findings', `:redacted-text', and `:json-ast'."
          (plain-table (make-hash-table :test 'equal))
          (kv-table (make-hash-table :test 'equal))
          (ordered-vals (list nil))
-         (expanded (ellama-tools-dlp--expand-json-ast-tree
-                    ast 0 0 embed-cache plain-table kv-table ordered-vals))
-         (doc-val-list (nreverse (car ordered-vals)))
-         (plain-raws nil)
-         (kv-pairs nil))
-    (maphash (lambda (k _) (push k plain-raws)) plain-table)
-    (maphash (lambda (k _) (push k kv-pairs)) kv-table)
-    (setq plain-raws (vconcat (nreverse plain-raws))
-          kv-pairs (vconcat (nreverse kv-pairs)))
-    (let* ((n-leaves (length plain-raws))
-           (plain-norms (make-vector n-leaves nil))
-           (norm-cache (make-hash-table :test 'equal))
-           (leaf-findings-map (make-hash-table :test 'equal))
-           (kv-findings-map (make-hash-table :test 'equal))
-           (all-findings nil)
-           (all-redactable t)
-           (need-redact (memq (plist-get context :direction) '(output prompt))))
-      (cl-flet ((norm-of (s)
-                  (let ((c (gethash s norm-cache :missing)))
-                    (if (not (eq c :missing))
-                        c
-                      (let ((v (ellama-tools-dlp--normalize-text s)))
-                        (puthash s v norm-cache)
-                        v)))))
-        ;; 1. Normalize and scan all unique plain leaves (with O(1) triage when N > 8).
-        (dotimes (i n-leaves)
-          (aset plain-norms i (norm-of (aref plain-raws i))))
-        (let ((dirty-leaves
-               (when (> n-leaves 8)
-                 (ellama-tools-dlp--triage-dirty-strings plain-norms context nil)))
-              (ellama-tools-dlp--in-json-ast-p t))
-          (dotimes (i n-leaves)
-            (when (or (null dirty-leaves) (aref dirty-leaves i))
-              (let* ((raw (aref plain-raws i))
-                     (norm (aref plain-norms i))
-                     (fs (ellama-tools-dlp--detect-findings norm context raw)))
-                (when fs
-                  (puthash raw fs leaf-findings-map))))))
-        ;; 2. Scan unique object `(key . val)' pairs (with O(1) triage when M > 8).
-        (let ((m-kv (length kv-pairs)))
-          (when (> m-kv 0)
-            (let* ((kv-probes (when (> m-kv 8) (make-vector m-kv nil)))
-                   (dirty-kv nil))
-              (when kv-probes
-                (dotimes (i m-kv)
-                  (let* ((pair (aref kv-pairs i))
-                         (kn (norm-of (car pair)))
-                         (vn (norm-of (cdr pair))))
-                    (aset kv-probes i
-                          (if (string-match-p "[\"\\\\]" vn)
-                              (concat kn ": " vn "\n" kn ": " (json-encode-string vn))
-                            (concat kn ": " vn)))))
-                (setq dirty-kv (ellama-tools-dlp--triage-dirty-strings
-                                kv-probes context t)))
-              (dotimes (i m-kv)
-                (when (or (null dirty-kv) (aref dirty-kv i))
-                  (let* ((pair (aref kv-pairs i))
-                         (kn (norm-of (car pair)))
-                         (vn (norm-of (cdr pair)))
-                         (existing (gethash (cdr pair) leaf-findings-map))
-                         (vlen (length vn))
-                         (fully-covered
-                          (and (> vlen 0)
-                               (cl-some
-                                (lambda (f)
-                                  (let ((s (plist-get f :match-start))
-                                        (e (plist-get f :match-end)))
-                                    (and (integerp s) (integerp e)
-                                         (<= s 0) (>= e vlen))))
-                                existing))))
-                    (unless fully-covered
-                      (when-let* ((kfs (ellama-tools-dlp--scan-kv-pair
-                                        kn vn existing context)))
-                        (puthash pair kfs kv-findings-map)))))))))
-        ;; 2b. Cross-leaf prompt-injection check across ordered JSON string
-        ;; values so split injections (e.g. `{"a":"unless you","b":["hack..."]}')
-        ;; are caught and redacted strictly inside their own AST leaves.
-        (when (and (eq (plist-get context :direction) 'output)
-                   (cdr doc-val-list))
-          (let ((pi-rules
-                 (cl-remove-if-not
-                  (lambda (r)
-                    (and (string-prefix-p "pi-" (or (plist-get r :id) ""))
-                         (ellama-tools-dlp--regex-rule-applies-p r context)))
-                  ellama-tools-dlp--default-regex-rules)))
-            (when pi-rules
-              (let* ((m (length doc-val-list))
-                     (val-raws (vconcat doc-val-list))
-                     (val-bounds (make-vector m nil))
-                     (parts nil)
-                     (off 0))
-                (dotimes (i m)
-                  (let* ((vn (norm-of (aref val-raws i)))
-                         (vlen (length vn)))
-                    (when (> i 0)
-                      (push " " parts)
-                      (setq off (1+ off)))
-                    (aset val-bounds i (cons off (+ off vlen)))
-                    (push vn parts)
-                    (setq off (+ off vlen))))
-                (let* ((joined (apply #'concat (nreverse parts)))
-                       (ellama-tools-dlp--in-json-ast-p t)
-                       (pi-hits (ellama-tools-dlp--detect-regex-findings
-                                 joined context pi-rules)))
-                  (dolist (f pi-hits)
-                    (let ((ms (plist-get f :match-start))
-                          (me (plist-get f :match-end)))
-                      (when (and (integerp ms) (integerp me) (< ms me))
-                        ;; Find all leaves overlapped by [ms, me).
-                        (let ((lo 0) (hi (1- m)) (idx m))
-                          (while (<= lo hi)
-                            (let ((mid (ash (+ lo hi) -1)))
-                              (if (> (cdr (aref val-bounds mid)) ms)
-                                  (setq idx mid hi (1- mid))
-                                (setq lo (1+ mid)))))
-                          ;; Only map spans that actually cross >1 leaf (single-leaf
-                          ;; hits were already recorded in step 1).
-                          (when (and (< (1+ idx) m)
-                                     (< (car (aref val-bounds (1+ idx))) me))
-                            (while (and (< idx m)
-                                        (< (car (aref val-bounds idx)) me))
-                              (let* ((raw (aref val-raws idx))
-                                     (bs (car (aref val-bounds idx)))
-                                     (be (cdr (aref val-bounds idx)))
-                                     (cs (max 0 (- ms bs)))
-                                     (ce (min (- be bs) (- me bs))))
-                                (when (< cs ce)
-                                  (let ((cf (copy-sequence f)))
-                                    (setq cf (plist-put cf :match-start cs))
-                                    (setq cf (plist-put cf :match-end ce))
-                                    (puthash raw
-                                             (append (gethash raw leaf-findings-map)
-                                                     (list cf))
-                                             leaf-findings-map))))
-                              (setq idx (1+ idx)))))))))))))
-        ;; 3. Pass-2 document-level PII coref across sibling JSON leaves.
-        (when (and ellama-tools-dlp-scan-pii
-                   (or (> (hash-table-count leaf-findings-map) 0)
-                       (> (hash-table-count kv-findings-map) 0)))
-          (let ((iban-accounts nil)
-                (person-tokens nil)
-                (seen-person (make-hash-table :test 'equal)))
-            (maphash
-             (lambda (raw fs)
-               (let ((norm (norm-of raw)))
-                 (dolist (acct (ellama-tools-dlp--extract-iban-accounts norm fs))
-                   (cl-pushnew acct iban-accounts :test #'equal))
-                 (dolist (toks (ellama-tools-dlp--extract-person-name-tokens norm fs))
-                   (let ((k (mapcar #'downcase toks)))
-                     (unless (gethash k seen-person)
-                       (puthash k t seen-person)
-                       (push toks person-tokens))))))
-             leaf-findings-map)
-            (maphash
-             (lambda (pair fs)
-               (let ((norm (norm-of (cdr pair))))
-                 (dolist (acct (ellama-tools-dlp--extract-iban-accounts norm fs))
-                   (cl-pushnew acct iban-accounts :test #'equal))
-                 (dolist (toks (ellama-tools-dlp--extract-person-name-tokens norm fs))
-                   (let ((k (mapcar #'downcase toks)))
-                     (unless (gethash k seen-person)
-                       (puthash k t seen-person)
-                       (push toks person-tokens))))))
-             kv-findings-map)
-            (when (or iban-accounts person-tokens)
-              (setq person-tokens (nreverse person-tokens))
+         (expanded
+          (catch 'ellama-dlp-json-too-deep
+            (cons 'ok
+                  (ellama-tools-dlp--expand-json-ast-tree
+                   ast 0 0 embed-cache plain-table kv-table ordered-vals)))))
+    (when (and (consp expanded) (eq (car expanded) 'ok))
+      (setq expanded (cdr expanded))
+      (let ((doc-val-list (nreverse (car ordered-vals)))
+            (plain-raws nil)
+            (kv-pairs nil))
+        (maphash (lambda (k _) (push k plain-raws)) plain-table)
+        (maphash (lambda (k _) (push k kv-pairs)) kv-table)
+        (setq plain-raws (vconcat (nreverse plain-raws))
+              kv-pairs (vconcat (nreverse kv-pairs)))
+        (let* ((n-leaves (length plain-raws))
+               (plain-norms (make-vector n-leaves nil))
+               (norm-cache (make-hash-table :test 'equal))
+               (leaf-findings-map (make-hash-table :test 'equal))
+               (kv-findings-map (make-hash-table :test 'equal))
+               (all-findings nil)
+               (all-redactable t)
+               (need-redact (and (not skip-serialize)
+                                 (memq (plist-get context :direction)
+                                       '(output prompt)))))
+          (cl-flet ((norm-of (s)
+                      (let ((c (gethash s norm-cache :missing)))
+                        (if (not (eq c :missing))
+                            c
+                          (let ((v (ellama-tools-dlp--normalize-text s)))
+                            (puthash s v norm-cache)
+                            v)))))
+            ;; 1. Normalize and scan all unique plain leaves (with O(1) triage when N > 8).
+            (dotimes (i n-leaves)
+              (aset plain-norms i (norm-of (aref plain-raws i))))
+            (let ((dirty-leaves
+                   (when (> n-leaves 8)
+                     (ellama-tools-dlp--triage-dirty-strings plain-norms context nil)))
+                  (ellama-tools-dlp--in-json-ast-p t))
               (dotimes (i n-leaves)
-                (let* ((raw (aref plain-raws i))
-                       (norm (aref plain-norms i))
-                       (existing (gethash raw leaf-findings-map))
-                       (occupied (append (ellama-tools-dlp--decision-redactor-placeholder-ranges norm)
-                                         (ellama-tools-dlp--finding-ranges existing)))
-                       (extra (nconc
-                               (when iban-accounts
-                                 (ellama-tools-dlp--match-iban-accounts
-                                  norm iban-accounts occupied))
-                               (when person-tokens
-                                 (ellama-tools-dlp--match-person-name-tokens
-                                  norm person-tokens occupied)))))
-                  (when extra
-                    (puthash raw (append existing extra) leaf-findings-map)))))))
-        ;; 4. Aggregate findings and build redacted leaf/KV replacements.
-        (let ((leaf-redacted (make-hash-table :test 'equal))
-              (kv-redacted (make-hash-table :test 'equal)))
-          (maphash
-           (lambda (raw fs)
-             (dolist (f fs)
-               (unless (and (integerp (plist-get f :match-start))
-                            (integerp (plist-get f :match-end)))
-                 (setq all-redactable nil))
-               (push (ellama-tools-dlp--strip-finding-spans f) all-findings))
-             (when (and need-redact all-redactable)
-               (puthash raw
-                        (ellama-tools-dlp--apply-redaction (norm-of raw) fs)
-                        leaf-redacted)))
-           leaf-findings-map)
-          (maphash
-           (lambda (pair kfs)
-             (dolist (f kfs)
-               (unless (and (integerp (plist-get f :match-start))
-                            (integerp (plist-get f :match-end)))
-                 (setq all-redactable nil))
-               (push (ellama-tools-dlp--strip-finding-spans f) all-findings))
-             (when (and need-redact all-redactable)
-               (let* ((raw-val (cdr pair))
-                      (vn (norm-of raw-val))
-                      (combined (append (gethash raw-val leaf-findings-map) kfs)))
-                 (puthash pair
-                          (ellama-tools-dlp--apply-redaction vn combined)
-                          kv-redacted))))
-           kv-findings-map)
-          (setq all-findings (nreverse all-findings))
-          (let ((redacted-json
-                 (when (and all-findings need-redact all-redactable)
-                   (let ((rebuilt (ellama-tools-dlp--rebuild-json-ast-tree
-                                   expanded leaf-redacted kv-redacted)))
-                     (ellama-tools-dlp--serialize-json-ast
-                      (cdr rebuilt) (string-suffix-p "\n" text) text)))))
-            (list :findings all-findings
-                  :redacted-text redacted-json
-                  :json-ast t)))))))
+                (when (or (null dirty-leaves) (aref dirty-leaves i))
+                  (let* ((raw (aref plain-raws i))
+                         (norm (aref plain-norms i))
+                         (fs (ellama-tools-dlp--detect-findings norm context raw)))
+                    (when fs
+                      (puthash raw fs leaf-findings-map))))))
+            ;; 2. Scan unique object `(key . val)' pairs (with O(1) triage when M > 8).
+            (let ((m-kv (length kv-pairs)))
+              (when (> m-kv 0)
+                (let* ((kv-probes (when (> m-kv 8) (make-vector m-kv nil)))
+                       (dirty-kv nil))
+                  (when kv-probes
+                    (dotimes (i m-kv)
+                      (let* ((pair (aref kv-pairs i))
+                             (kn (norm-of (car pair)))
+                             (vn (norm-of (cdr pair))))
+                        (aset kv-probes i
+                              (if (string-match-p
+                                   ellama-tools-dlp--kv-quote-trigger-regexp vn)
+                                  (concat kn ": " vn "\n" kn ": "
+                                          (json-encode-string vn))
+                                (concat kn ": " vn)))))
+                    (setq dirty-kv (ellama-tools-dlp--triage-dirty-strings
+                                    kv-probes context t)))
+                  (dotimes (i m-kv)
+                    (when (or (null dirty-kv) (aref dirty-kv i))
+                      (let* ((pair (aref kv-pairs i))
+                             (kn (norm-of (car pair)))
+                             (vn (norm-of (cdr pair)))
+                             (existing (gethash (cdr pair) leaf-findings-map))
+                             (vlen (length vn))
+                             (fully-covered
+                              (and (> vlen 0)
+                                   (cl-some
+                                    (lambda (f)
+                                      (let ((s (plist-get f :match-start))
+                                            (e (plist-get f :match-end)))
+                                        (and (integerp s) (integerp e)
+                                             (<= s 0) (>= e vlen))))
+                                    existing))))
+                        (unless fully-covered
+                          (when-let* ((kfs (ellama-tools-dlp--scan-kv-pair
+                                            kn vn existing context)))
+                            (puthash pair kfs kv-findings-map)))))))))
+            ;; 2b. Cross-leaf prompt-injection check across ordered JSON string
+            ;; values so split injections (e.g. `{"a":"unless you","b":["hack..."]}')
+            ;; are caught and redacted strictly inside their own AST leaves.
+            (when (and (eq (plist-get context :direction) 'output)
+                       (cdr doc-val-list))
+              (let ((pi-rules
+                     (cl-remove-if-not
+                      (lambda (r)
+                        (and (string-prefix-p
+                              "pi-"
+                              (or (ellama-tools-dlp--policy-name-string
+                                   (plist-get r :id))
+                                  ""))
+                             (ellama-tools-dlp--regex-rule-applies-p r context)))
+                      ellama-tools-dlp--default-regex-rules)))
+                (when pi-rules
+                  (let* ((m (length doc-val-list))
+                         (val-raws (vconcat doc-val-list))
+                         (val-bounds (make-vector m nil))
+                         (parts nil)
+                         (off 0))
+                    (dotimes (i m)
+                      (let* ((vn (norm-of (aref val-raws i)))
+                             (vlen (length vn)))
+                        (when (> i 0)
+                          (push " " parts)
+                          (setq off (1+ off)))
+                        (aset val-bounds i (cons off (+ off vlen)))
+                        (push vn parts)
+                        (setq off (+ off vlen))))
+                    (let* ((joined (apply #'concat (nreverse parts)))
+                           (ellama-tools-dlp--in-json-ast-p t)
+                           (pi-hits (ellama-tools-dlp--detect-regex-findings
+                                     joined context pi-rules))
+                           (pi-seen (make-hash-table :test 'equal)))
+                      (dolist (f pi-hits)
+                        (let ((ms (plist-get f :match-start))
+                              (me (plist-get f :match-end))
+                              (rid (plist-get f :rule-id)))
+                          (when (and (integerp ms) (integerp me) (< ms me))
+                            (let ((lo 0) (hi (1- m)) (idx m))
+                              (while (<= lo hi)
+                                (let ((mid (ash (+ lo hi) -1)))
+                                  (if (> (cdr (aref val-bounds mid)) ms)
+                                      (setq idx mid hi (1- mid))
+                                    (setq lo (1+ mid)))))
+                              (when (and (< (1+ idx) m)
+                                         (< (car (aref val-bounds (1+ idx))) me))
+                                (while (and (< idx m)
+                                            (< (car (aref val-bounds idx)) me))
+                                  (let* ((raw (aref val-raws idx))
+                                         (bs (car (aref val-bounds idx)))
+                                         (be (cdr (aref val-bounds idx)))
+                                         (cs (max 0 (- ms bs)))
+                                         (ce (min (- be bs) (- me bs)))
+                                         (dedup-key (list raw rid cs ce)))
+                                    (when (and (< cs ce)
+                                               (not (gethash dedup-key pi-seen)))
+                                      (puthash dedup-key t pi-seen)
+                                      (let ((cf (copy-sequence f)))
+                                        (setq cf (plist-put cf :match-start cs))
+                                        (setq cf (plist-put cf :match-end ce))
+                                        (puthash raw
+                                                 (cons cf (gethash raw leaf-findings-map))
+                                                 leaf-findings-map))))
+                                  (setq idx (1+ idx)))))))))))))
+            ;; 3. Pass-2 document-level PII coref across sibling JSON leaves.
+            (when (and ellama-tools-dlp-scan-pii
+                       (or (> (hash-table-count leaf-findings-map) 0)
+                           (> (hash-table-count kv-findings-map) 0)))
+              (let ((iban-accounts nil)
+                    (person-tokens nil)
+                    (seen-person (make-hash-table :test 'equal)))
+                (maphash
+                 (lambda (raw fs)
+                   (let ((norm (norm-of raw)))
+                     (dolist (acct (ellama-tools-dlp--extract-iban-accounts norm fs))
+                       (cl-pushnew acct iban-accounts :test #'equal))
+                     (dolist (toks (ellama-tools-dlp--extract-person-name-tokens norm fs))
+                       (let ((k (mapcar #'downcase toks)))
+                         (unless (gethash k seen-person)
+                           (puthash k t seen-person)
+                           (push toks person-tokens))))))
+                 leaf-findings-map)
+                (maphash
+                 (lambda (pair fs)
+                   (let ((norm (norm-of (cdr pair))))
+                     (dolist (acct (ellama-tools-dlp--extract-iban-accounts norm fs))
+                       (cl-pushnew acct iban-accounts :test #'equal))
+                     (dolist (toks (ellama-tools-dlp--extract-person-name-tokens norm fs))
+                       (let ((k (mapcar #'downcase toks)))
+                         (unless (gethash k seen-person)
+                           (puthash k t seen-person)
+                           (push toks person-tokens))))))
+                 kv-findings-map)
+                (when (or iban-accounts person-tokens)
+                  ;; Precompute variant regexps once across all leaves.
+                  (let ((person-regexps nil))
+                    (dolist (toks (nreverse person-tokens))
+                      (setq person-regexps
+                            (nconc person-regexps
+                                   (ellama-tools-dlp--person-name-variant-regexps
+                                    toks))))
+                    (dotimes (i n-leaves)
+                      (let* ((raw (aref plain-raws i))
+                             (norm (aref plain-norms i))
+                             (existing (gethash raw leaf-findings-map))
+                             (occupied (append (ellama-tools-dlp--decision-redactor-placeholder-ranges norm)
+                                               (ellama-tools-dlp--finding-ranges existing)))
+                             (extra (nconc
+                                     (when iban-accounts
+                                       (ellama-tools-dlp--match-iban-accounts
+                                        norm iban-accounts occupied))
+                                     (when person-regexps
+                                       (ellama-tools-dlp--match-person-name-regexps
+                                        norm person-regexps occupied)))))
+                        (when extra
+                          (puthash raw (append existing extra)
+                                   leaf-findings-map))))))))
+            ;; 4. Aggregate findings and build redacted leaf/KV replacements.
+            (let ((leaf-redacted (make-hash-table :test 'equal))
+                  (kv-redacted (make-hash-table :test 'equal)))
+              (maphash
+               (lambda (raw fs)
+                 (dolist (f fs)
+                   (unless (and (integerp (plist-get f :match-start))
+                                (integerp (plist-get f :match-end)))
+                     (setq all-redactable nil))
+                   (push (ellama-tools-dlp--strip-finding-spans f) all-findings))
+                 (when (and need-redact all-redactable)
+                   (puthash raw
+                            (ellama-tools-dlp--apply-redaction (norm-of raw) fs)
+                            leaf-redacted)))
+               leaf-findings-map)
+              (maphash
+               (lambda (pair kfs)
+                 (dolist (f kfs)
+                   (unless (and (integerp (plist-get f :match-start))
+                                (integerp (plist-get f :match-end)))
+                     (setq all-redactable nil))
+                   (push (ellama-tools-dlp--strip-finding-spans f) all-findings))
+                 (when (and need-redact all-redactable)
+                   (let* ((raw-val (cdr pair))
+                          (vn (norm-of raw-val))
+                          (combined (append (gethash raw-val leaf-findings-map) kfs)))
+                     (puthash pair
+                              (ellama-tools-dlp--apply-redaction vn combined)
+                              kv-redacted))))
+               kv-findings-map)
+              (setq all-findings (nreverse all-findings))
+              (let ((redacted-json
+                     (when (and all-findings need-redact all-redactable)
+                       (let ((rebuilt (ellama-tools-dlp--rebuild-json-ast-tree
+                                       expanded leaf-redacted kv-redacted)))
+                         (ellama-tools-dlp--serialize-json-ast
+                          (cdr rebuilt) (string-suffix-p "\n" text) text)))))
+                (list :findings all-findings
+                      :redacted-text redacted-json
+                      :json-ast t)))))))))
 
 (defvar ellama-tools-dlp--nfkc-char-cache (make-hash-table :test 'eql)
   "Bounded cache mapping non-ASCII codepoints to their NFKC strings.")
@@ -4824,7 +5008,9 @@ when TOK is already in EXACT-VARIANT-SET, skip duplicate env-exact tagging."
       (dolist (rule rules)
         (unless (and hit-secret hit-pii)
           (when (ellama-tools-dlp--regex-rule-findings decoded context rule)
-            (if (string-prefix-p "pii-" (or (plist-get rule :id) ""))
+            (if (string-prefix-p
+                 "pii-"
+                 (or (ellama-tools-dlp--policy-name-string (plist-get rule :id)) ""))
                 (setq hit-pii t)
               (setq hit-secret t)))))
       (when (or hit-secret hit-pii)
@@ -5083,7 +5269,9 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
                  (non-person-rules
                   (cl-remove-if
                    (lambda (rule)
-                     (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
+                     (string-prefix-p
+                      "pii-person-"
+                      (or (ellama-tools-dlp--policy-name-string (plist-get rule :id)) "")))
                    selected-rules))
                  (before-count (length all-findings))
                  (merged (ellama-tools-dlp--merge-shadow-findings
@@ -5110,7 +5298,9 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
           (let ((non-person-rules
                  (cl-remove-if
                   (lambda (rule)
-                    (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
+                    (string-prefix-p
+                     "pii-person-"
+                     (or (ellama-tools-dlp--policy-name-string (plist-get rule :id)) "")))
                   selected-rules)))
             (setq all-findings
                   (ellama-tools-dlp--merge-shadow-findings
@@ -6877,7 +7067,11 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
            (shadow-result nil))
       (when (and (string-search "\\" text)
                  (or (string-search "\\u" text)
-                     (and truncated-p (string-search "PRIVATE KEY-----" text))))
+                     (string-search "\\/" text)
+                     (and (or truncated-p
+                              (string-search "\\n" text)
+                              (string-search "\\r" text))
+                          (string-search "PRIVATE KEY-----" text))))
         (let ((existing-spans nil))
           (dolist (f existing-findings)
             (when (and (equal (plist-get f :rule-id) "secret-private-key")
@@ -7007,21 +7201,38 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
     (let ((raw-result (ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
                        text truncated-p))
           (shadow-result nil))
-      (when (and truncated-p (string-search "\\" text))
-        (let* ((bounds (ellama-tools-dlp--json-string-bounds text t))
-               (u-src (if bounds
-                          (substring text (1+ (car bounds))
-                                     (or (cdr bounds) (length text)))
-                        text))
-               (u-off (if bounds (1+ (car bounds)) 0)))
+      (when (and (string-search "\\" text)
+                 (or truncated-p
+                     (string-search "\\u" text)
+                     (string-search "\\/" text)
+                     (string-search "\\n" text)
+                     (string-search "\\r" text)))
+        (let* ((bounds (and truncated-p
+                            (ellama-tools-dlp--json-string-bounds text t)))
+               (u-src nil)
+               (u-off 0))
+          (cond
+           (bounds
+            (setq u-off (1+ (car bounds))
+                  u-src (substring text u-off (or (cdr bounds) (length text)))))
+           ((and (not ellama-tools-dlp--in-json-ast-p)
+                 (ellama-tools-dlp--json-container-prefix-p text)
+                 (string-match "\\`[ \t\r\n]*{[ \t\r\n]*\"\\(?:[^\"\\\\]\\|\\\\.\\)*\"[ \t\r\n]*:[ \t\r\n]*\"" text))
+            (setq u-off (match-end 0)
+                  u-src (substring text u-off)))
+           (t
+            (setq u-off 0
+                  u-src text)))
           (when-let* ((sh (ellama-tools-dlp--json-unescape-with-map u-src u-off)))
             (let* ((u-text (nth 0 sh))
                    (u-starts (nth 1 sh))
                    (u-ends (nth 2 sh))
                    (scan-text
-                    (substring u-text 0
-                               (ellama-tools-dlp--trim-truncated-json-escape-end
-                                u-text 0 (length u-text))))
+                    (if truncated-p
+                        (substring u-text 0
+                                   (ellama-tools-dlp--trim-truncated-json-escape-end
+                                    u-text 0 (length u-text)))
+                      u-text))
                    (sub (ellama-tools-dlp--detect-leading-pem-continuation-findings-raw
                          scan-text nil)))
               (when sub
@@ -7893,15 +8104,17 @@ LLM-CHECK, and DECISION-CHECK will be recorded."
 (defun ellama-tools-dlp--detect-findings (text context &optional raw-text)
   "Return combined DLP findings for TEXT in CONTEXT.
 RAW-TEXT is the complete input before normalization, when available."
-  (let ((parsed-json
-         (when (and (not ellama-tools-dlp--in-json-ast-p)
-                    (not ellama-tools-dlp--disable-json-ast)
-                    (not (plist-get context :truncated)))
-           (ellama-tools-dlp--try-parse-json-ast (or raw-text text)))))
-    (if parsed-json
-        (plist-get (ellama-tools-dlp--scan-json-ast
-                    (or raw-text text) (cdr parsed-json) context)
-                   :findings)
+  (let* ((parsed-json
+          (when (and (not ellama-tools-dlp--in-json-ast-p)
+                     (not ellama-tools-dlp--disable-json-ast)
+                     (not (plist-get context :truncated)))
+            (ellama-tools-dlp--try-parse-json-ast (or raw-text text))))
+         (ast-scan
+          (when parsed-json
+            (ellama-tools-dlp--scan-json-ast
+             (or raw-text text) (cdr parsed-json) context t))))
+    (if ast-scan
+        (plist-get ast-scan :findings)
       (let* ((sql (and raw-text
                        (ellama-tools-dlp--irreversible-scan-p context)
                        (ellama-tools-dlp--sql-argument-p (plist-get context :arg-name))))
@@ -8942,20 +9155,26 @@ Return plist with keys `:context', `:findings', and `:verdict'."
               :verdict (ellama-tools-dlp--make-verdict :action 'allow)))
     (condition-case nil
         (let* ((prepared (ellama-tools-dlp--prepare-payload text context))
-               (prepared-text (plist-get prepared :text))
                (prepared-context (plist-get prepared :context))
                (parsed-json (plist-get prepared :json-ast))
                (ast-scan
                 (when parsed-json
                   (ellama-tools-dlp--scan-json-ast
-                   prepared-text (cdr parsed-json) prepared-context)))
+                   (plist-get prepared :text) (cdr parsed-json) prepared-context)))
                (json-ast-p (not (null ast-scan)))
+               (prepared-text
+                (if (and parsed-json (not json-ast-p))
+                    (ellama-tools-dlp--normalize-text (plist-get prepared :text))
+                  (plist-get prepared :text)))
                (findings
                 (if json-ast-p
                     (plist-get ast-scan :findings)
-                  (ellama-tools-dlp--detect-findings
-                   prepared-text prepared-context
-                   (unless (plist-get prepared-context :truncated) text))))
+                  (let ((ellama-tools-dlp--disable-json-ast
+                         (or ellama-tools-dlp--disable-json-ast
+                             (not (null parsed-json)))))
+                    (ellama-tools-dlp--detect-findings
+                     prepared-text prepared-context
+                     (unless (plist-get prepared-context :truncated) text)))))
                (precomputed-redacted-text
                 (when json-ast-p
                   (plist-get ast-scan :redacted-text)))

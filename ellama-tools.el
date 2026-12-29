@@ -5601,19 +5601,23 @@ Terminate the process and return `timeout' as status after TIMEOUT seconds."
         (unwind-protect
             (progn
               (while (and (not done)
+                          (process-live-p process)
                           (< (float-time) deadline))
                 (accept-process-output
                  process
-                 (max 0.0 (min 0.05 (- deadline (float-time))))))
+                 (max 0.0 (min 0.05 (- deadline (float-time))))
+                 nil t))
               (when (and (not done)
-                         (not (process-live-p process)))
-                (while (and (not done)
-                            (accept-process-output process 0))))
-              (when (not done)
+                         (process-live-p process))
                 (setq timed-out t)
                 (delete-process process))
               (unless timed-out
-                (while (accept-process-output process 0)))
+                ;; Drain any remaining buffered pipe output for this process
+                ;; even if sentinel delivery was deferred by other processes.
+                (while (accept-process-output process 0 nil t))
+                (when (and (not done)
+                           (accept-process-output process 0.01 nil t))
+                  (while (accept-process-output process 0 nil t))))
               (cons (if timed-out
                         'timeout
                       (process-exit-status process))
