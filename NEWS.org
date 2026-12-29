@@ -1,3 +1,34 @@
+* Version 1.44.0
+- Honor ~ellama-tools-confirm-timeout~ across all DLP warn, strong-warn,
+  audit-sink-failure, and outbound prompt warn prompts; fail closed cleanly on
+  minibuffer collisions instead of dropping async callbacks, and map explicit
+  ~C-g~ to ~block~ while timeouts auto-redact.
+- Add ~redact~ option to ~ellama-tools-dlp-output-warn-behavior~ and redact
+  CRLF, zero-width, and NFKC inputs cleanly against ~:prepared-text~ instead of
+  blocking unnecessarily.
+- Harden oversized-payload DLP truncation across all directions: scan oversized
+  tool outputs with a pre-lookahead budget window (clipping redactions strictly
+  to the original budget without saving raw overflow files to ~/tmp~), apply a
+  trailing guard-margin truncation guard (preserving valid JSON strings,
+  including ~\uXXXX~ and UTF-16 surrogate pairs) for Layer-2 output fallbacks,
+  run Stage-2 decision-sieve checks on safe truncated residuals, and enforce
+  fail-closed truncation guards for ~input~ and ~prompt~ scans.
+- Detect split PEM private keys across heads (~BEGIN~ without ~END~), tails
+  (~END~ without ~BEGIN~, including unpadded and 4-char padded final base64
+  lines), and pure middle continuations (via ~:pem-open-before~ context in
+  ~lines_range~ and ~shell_process~), handling raw LF/CRLF and JSON-escaped
+  newlines.
+- Add secondary source-file secret fragment detection for ~shell_command~,
+  ~shell_process~, ~lines_range~, and ~grep_in_file~ outputs with linear-time
+  run-edge and strided anchor matching, strict local regular-file bounds, and
+  JSON-escaped needle support.
+- Harden Stage-1 secret detection with decoded ~env-exact~ / custom regex
+  scanning, adjacent quoted literal deconcatenation, finding deduplication, and
+  a narrowed ~secret-cli-flag~ ~-p~ allowlist with multiline/backtick segment
+  parsing.
+- Stop foreground and background ~shell_command~ processes synchronously and
+  silently on ~kill-emacs-hook~ without firing sentinel or waiter callbacks.
+
 * Version 1.43.1
 - Simplify RFC 2606 email exemption in ~ellama-tools-dlp.el~ to cover all
   pure-ASCII addresses on ~example.com~, ~example.org~, and ~example.net~
