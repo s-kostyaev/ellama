@@ -1,3 +1,29 @@
+* Version 1.44.1
+- Replace JSON wire-level patching in ~ellama-tools-dlp.el~ with AST-based
+  scanning for complete JSON payloads: parse RFC 8259 JSON before text
+  normalization, scan decoded string leaves, object key-value pairs, and 7+
+  digit numeric values (including nested JSON strings up to depth 3 and
+  cross-leaf prompt-injection and PII coreference checks), and re-serialize
+  valid multibyte UTF-8 JSON while preserving formatting and disambiguating
+  colliding redacted keys. Containers nested deeper than 48 levels or
+  truncated/malformed JSON prefixes fall back to plain-text scanning with
+  isolated string-level partial PEM checks.
+- Eliminate quadratic regex backtracking in ~ellama-tools-dlp.el~ across secret,
+  PII, prompt-injection, credential-path, destructive-command, and PEM
+  private-key rules, add fast literal/regexp prefilters and cached NFKC
+  normalization, and isolate malformed custom regex rules and symbol rule IDs so
+  invalid rules cannot break scanning.
+- Fix subprocess output loss and false timeouts in
+  ~ellama-tools--call-command-with-timeout~ by using a pipe connection, passing
+  ~JUST-THIS-ONE~ to ~accept-process-output~ so noisy background processes
+  cannot starve sentinel delivery, and draining buffered output after process
+  exit. Reuse precomputed JSON AST redactions on ~warn~-to-~redact~ paths in
+  ~ellama-tools.el~.
+- Add Layer-1 invariant tests in ~tests/test-ellama-tools-dlp-invariants.el~
+  covering all built-in DLP rules, seeded nested JSON AST fuzzing, NFKC
+  delimiter collisions, structural ReDoS lint, rule-schema fault injection, and
+  large-container batch triage parity.
+
 * Version 1.44.0
 - Honor ~ellama-tools-confirm-timeout~ across all DLP warn, strong-warn,
   audit-sink-failure, and outbound prompt warn prompts; fail closed cleanly on
