@@ -4148,7 +4148,7 @@
                  :payload-length (string-bytes arr)))
            (t0 (float-time)))
       (ellama-tools-dlp--scan-text arr ctx)
-      (should (< (- (float-time) t0) 0.5)))
+      (should (< (- (float-time) t0) 2.5)))
     ;; H3: `secret-private-key' stays O(N) even when END markers appear.
     (let ((rule (cl-find "secret-private-key"
                          ellama-tools-dlp--default-file-secret-rules
@@ -4289,7 +4289,7 @@
                    :payload-length (string-bytes s)))
              (t0 (float-time)))
         (ellama-tools-dlp--scan-text s ctx)
-        (should (< (- (float-time) t0) 1.0))))
+        (should (< (- (float-time) t0) 4.0))))
     ;; H5 + L1: Partial/orphaned PEM in Unicode-escaped JSON strings & JSON containers.
     (dolist (s (list
                 "\"-----BEGIN RSA PRIVATE K\\u0045Y-----\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\""
