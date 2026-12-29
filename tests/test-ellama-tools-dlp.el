@@ -3780,20 +3780,125 @@
          (ctx (ellama-tools-dlp--make-scan-context
                :direction 'output
                :tool-name "shell_command"
-               :payload-length 8192))
+               :payload-length 16384))
          (inputs
           (list (apply #'concat (make-list 2000 "abc."))
                 (concat (apply #'concat (make-list 2000 "abc.")) "=1")
                 (apply #'concat (make-list 2000 "123-"))
                 (make-string 8000 ?a)
                 (concat (make-string 8000 ?a) "@")
-                (concat (make-string 8000 ?a) "k_live_"))))
+                (concat (make-string 8000 ?a) "k_live_")
+                (concat "= password" (make-string 16000 ?\s) "x"))))
     (dolist (text inputs)
       (let* ((t0 (float-time))
              (scan (ellama-tools-dlp--scan-text text ctx))
              (dt (- (float-time) t0)))
         (should (eq (plist-get (plist-get scan :verdict) :action) 'allow))
         (should (< dt 0.5))))))
+
+(ert-deftest test-ellama-tools-dlp-review-edge-cases ()
+  "Verify backslash paths, RFC 8259 escapes, prefilters, and shadow passes."
+  (let* ((ellama-tools-allow-all t)
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-output-line-budget-enabled nil)
+         (ellama-tools-dlp-log-targets nil)
+         (ellama-tools-dlp-policy-overrides nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-decision-sieve-enabled nil)
+         (stripe-sk (concat "sk_" "live_" "51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"))
+         (stripe-rk (concat "rk_" "live_" "51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output
+               :tool-name "shell_command"
+               :payload-length 256))
+         (read-tool (cl-find-if (lambda (tl)
+                                  (equal (llm-tool-name tl) "read_file"))
+                                ellama-tools-available)))
+    ;; Plain non-JSON backslash paths (Windows/domain) must still be redacted.
+    (dolist (s (list (concat "C:\\" stripe-rk)
+                     (concat "C:\\n_" stripe-sk)
+                     "CORP\\t.smith@company.de"
+                     "CORP\\tom@company.de"
+                     "C:\\nl91abna0417164300"
+                     "C:\\tr330006100519786457841326"))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should-not (string-search "tom@" out))
+        (should-not (string-search "51AbCd" out))
+        (should-not (string-search "0417164300" out))
+        (should-not (string-search "61005197864" out))))
+    ;; Invalid :prefilter-regexp must be isolated per rule (never fail-open).
+    (let* ((ellama-tools-dlp-output-fail-open t)
+           (ellama-tools-dlp-regex-rules
+            (list (list :id "bad-pf" :pattern "foo" :prefilter-regexp "["
+                        :severity 'high)))
+           (v (plist-get (ellama-tools-dlp--scan-text "AKIAIOSFODNN7EXAMPLE" ctx)
+                         :verdict)))
+      (should (eq (plist-get v :action) 'redact)))
+    ;; Case-fold :prefilter respects :case-fold t.
+    (let* ((ellama-tools-dlp-regex-rules
+            (list (list :id "custom-cf" :pattern "mytoken_[0-9]+"
+                        :prefilter "mytoken_" :case-fold t :severity 'high)))
+           (v (plist-get (ellama-tools-dlp--scan-text "MYTOKEN_12345678" ctx)
+                         :verdict)))
+      (should (eq (plist-get v :action) 'redact)))
+    ;; Long Stripe prefixes (>32 chars) and deep email subdomains (>8 labels).
+    (let ((v1 (plist-get (ellama-tools-dlp--scan-text
+                          (concat "company_production_billing_service_" stripe-sk)
+                          ctx)
+                         :verdict))
+          (v2 (plist-get (ellama-tools-dlp--scan-text
+                          "user@a.b.c.d.e.f.g.h.i.j.example.de" ctx)
+                         :verdict)))
+      (should (eq (plist-get v1 :action) 'redact))
+      (should-not (string-search stripe-sk (plist-get v1 :redacted-text)))
+      (should (eq (plist-get v2 :action) 'redact)))
+    ;; RFC 8259 escapes (\f, \b, \u00XX, surrogate pairs) and secondary passes in read_file.
+    (dolist (raw-json (list "\"page1\\u000aelena@example.de\""
+                            "\"page1\\u0020elena@example.de\""
+                            (concat "\"header\\u0020_" stripe-sk "\"")
+                            "\"\\uD83D\\uDE00AKIAIOSFODNN7EXAMPLE\""
+                            "\"\\uD83D\\uDE00elena@example.de\""))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text raw-json ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (stringp (json-parse-string out)))
+        (should-not (string-search "elena@example.de" out))
+        (should-not (string-search "AKIAIOSFODNN7EXAMPLE" out))
+        (should-not (string-search stripe-sk out))))
+    (dolist (content (list (concat "header\n" (make-string 32 ?a) "NRAL\nfooter\n")
+                           "page1\fAKIAIOSFODNN7EXAMPLE\fpage2\n"
+                           "page1\felena@example.de\fpage2\n"
+                           "page1\bAKIAIOSFODNN7EXAMPLE\bpage2\n"
+                           (concat "ok" "\x1b" "AKIAIOSFODNN7EXAMPLE\n")
+                           (concat "ok" "\x0b" "elena@example.de\n")
+                           "header\nQUtJQUlPU0ZPRE5ON0VYQU1QTEU=\nfooter\n"
+                           "header\n414b4941494f53464f444e4e374558414d504c45\nfooter\n"
+                           "header\nАKIAIOSFODNN7EXAMPLE\nfooter\n"
+                           "header\n%41KIAIOSFODNN7EXAMPLE\nfooter\n"
+                           "header\n\"AKIA\" + \"IOSFODNN7EXAMPLE\"\nfooter\n"
+                           "Herr Max Mustermann\nMax Mustermann\nfooter\n"
+                           "{\"log\":\"header\\nAKIAIOSFODNN7EXAMPLE\\nfooter\"}\n"))
+      (let ((tmp (make-temp-file "dlp-rev-ert-" nil ".txt")))
+        (unwind-protect
+            (let ((default-directory (file-name-directory tmp)))
+              (with-temp-file tmp (insert content))
+              (let* ((res (funcall (llm-tool-function read-tool) tmp))
+                     (decoded (json-parse-string res)))
+                (should (stringp decoded))
+                (should-not (string-search "AKIAIOSFODNN7EXAMPLE" decoded))
+                (should-not (string-search "IOSFODNN7EXAMPLE" decoded))
+                (should-not (string-search "elena@example.de" decoded))
+                (should-not (string-search (concat (make-string 32 ?a) "NRAL") decoded))
+                (should-not (string-search "QUtJQUlPU0ZPRE5ON0VYQU1QTEU=" decoded))
+                (should-not (string-search "414b4941494f53464f444e4e374558414d504c45" decoded))
+                (should-not (string-search "Max Mustermann" decoded))))
+          (ignore-errors (delete-file tmp)))))))
 
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

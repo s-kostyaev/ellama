@@ -434,11 +434,11 @@
       (and (>= ch ?A) (<= ch ?Z))
       (and (>= ch ?a) (<= ch ?z))))
 
-(defun ellama-tools-dlp--starts-inside-json-ws-escape-p (text start)
-  "Return non-nil when START lands inside a JSON whitespace escape in TEXT."
+(defun ellama-tools-dlp--starts-inside-json-escape-p (text start)
+  "Return non-nil when START lands inside a JSON escape sequence in TEXT."
   (and (> start 0)
        (< start (length text))
-       (memq (aref text start) '(?n ?r ?t))
+       (memq (aref text start) '(?n ?r ?t ?b ?f ?\" ?\\ ?/ ?u))
        (let ((bs 0)
              (i (1- start)))
          (while (and (>= i 0) (eq (aref text i) ?\\))
@@ -451,8 +451,7 @@
 EXTRA-CHARS is a list of additional disallowed adjacent characters."
   (let ((before (and (> start 0) (aref text (1- start))))
         (after (and (< end (length text)) (aref text end))))
-    (and (not (ellama-tools-dlp--starts-inside-json-ws-escape-p text start))
-         (or (null before)
+    (and (or (null before)
              (and (not (ellama-tools-dlp--ascii-alnum-char-p before))
                   (not (memq before extra-chars))))
          (or (null after)
@@ -559,8 +558,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
   (let ((before (and (> start 0) (aref text (1- start))))
         (after (and (< end (length text)) (aref text end)))
         (lower (downcase match-text)))
-    (and (not (ellama-tools-dlp--starts-inside-json-ws-escape-p text start))
-         (or (null before)
+    (and (or (null before)
              (and (not (ellama-tools-dlp--ascii-alnum-char-p before))
                   (not (memq before '(?. ?_ ?% ?+ ?- ?/)))))
          (or (null after)
@@ -625,8 +623,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
   "Return non-nil when MATCH-TEXT at START..END in TEXT is an obfuscated email."
   (let ((before (and (> start 0) (aref text (1- start))))
         (after (and (< end (length text)) (aref text end))))
-    (and (not (ellama-tools-dlp--starts-inside-json-ws-escape-p text start))
-         (or (null before)
+    (and (or (null before)
              (and (not (ellama-tools-dlp--ascii-alnum-char-p before))
                   (not (memq before '(?. ?_ ?% ?+ ?- ?/)))))
          (or (null after)
@@ -866,15 +863,26 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
 
 (defun ellama-tools-dlp--stripe-key-valid-p (match-text text start end)
   "Return non-nil when MATCH-TEXT at START..END in TEXT is a live key token."
-  (when (and (ellama-tools-dlp--token-boundary-p text start end '(?_ ?-))
-             (not (string-match-p "\\[REDACTED:" match-text)))
-    (when (string-match "[sr]k_live_\\([A-Za-z0-9_-]+\\)\\'" match-text)
-      (let ((suffix (match-string 1 match-text)))
-        (or (>= (length suffix) 20)
-            (and (>= (length suffix) 3)
-                 (string-match-p "[0-9]" suffix))
-            (and (>= (length suffix) 12)
-                 (string-match-p "_" suffix)))))))
+  (let ((prefix-start start))
+    ;; Allow arbitrarily long vendor prefixes ending in `_' (e.g.
+    ;; `company_prod_sk_live_...') in linear time without regex backtracking.
+    (when (and (> prefix-start 0) (eq (aref text (1- prefix-start)) ?_))
+      (let ((i (1- prefix-start)))
+        (while (and (> i 0)
+                    (let ((c (aref text (1- i))))
+                      (or (ellama-tools-dlp--ascii-alnum-char-p c)
+                          (memq c '(?_ ?-)))))
+          (setq i (1- i)))
+        (setq prefix-start i)))
+    (when (and (ellama-tools-dlp--token-boundary-p text prefix-start end '(?_ ?-))
+               (not (string-match-p "\\[REDACTED:" match-text)))
+      (when (string-match "[sr]k_live_\\([A-Za-z0-9_-]+\\)\\'" match-text)
+        (let ((suffix (match-string 1 match-text)))
+          (or (>= (length suffix) 20)
+              (and (>= (length suffix) 3)
+                   (string-match-p "[0-9]" suffix))
+              (and (>= (length suffix) 12)
+                   (string-match-p "_" suffix))))))))
 
 (defun ellama-tools-dlp--credential-file-path-valid-p (match-text text _start end)
   "Return non-nil when MATCH-TEXT ending at END in TEXT is a credential path."
@@ -967,7 +975,7 @@ explicit secret flags and password-bearing `-p' invocations."
          :case-fold nil
          :severity 'high)
    (list :id "secret-stripe-key"
-         :pattern "\\(?:[A-Za-z0-9_-]\\{1,32\\}_\\)?[sr]k_live_[A-Za-z0-9_-]\\{3,\\}"
+         :pattern "[sr]k_live_[A-Za-z0-9_-]\\{3,\\}"
          :prefilter "k_live_"
          :case-fold nil
          :validator 'ellama-tools-dlp--stripe-key-valid-p
@@ -1081,7 +1089,7 @@ explicit secret flags and password-bearing `-p' invocations."
           "passphrase\\|password\\|passwd\\|passwort\\|kennwort\\|wachtwoord\\|"
           "lösenord\\|contraseña\\|пароль\\)\\|"
           "\\b\\(?:mot[ \t]+de[ \t]+passe\\|secret\\)\\)\\b"
-          "[ \t]*[\"'`]?[ \t]*\\(?:==\\|!=\\|:=\\|[=:]\\|is[ \t]+\\)[ \t]*[\"'`]?"
+          "\\(?:[ \t]*[\"'`]\\)?[ \t]*\\(?:==\\|!=\\|:=\\|[=:]\\|is[ \t]+\\)[ \t]*[\"'`]?"
           "\\([^] \t\r\n\"'`,;)}\\]\\{8,256\\}\\)")
          :prefilter-regexp "[=:]\\|\\bis[ \t]+"
          :case-fold t
@@ -1125,7 +1133,7 @@ explicit secret flags and password-bearing `-p' invocations."
            :pattern
            (concat
             "[A-Za-z0-9._%+-]\\{1,64\\}@"
-            "[A-Za-z0-9-]\\{1,63\\}\\(?:\\.[A-Za-z0-9-]\\{1,63\\}\\)\\{0,8\\}"
+            "[A-Za-z0-9-]\\{1,63\\}\\(?:\\.[A-Za-z0-9-]\\{1,63\\}\\)\\{0,32\\}"
             "\\.[A-Za-z]\\{2,24\\}")
            :prefilter "@"
            :case-fold nil
@@ -1136,7 +1144,7 @@ explicit secret flags and password-bearing `-p' invocations."
            (concat
             "[A-Za-z0-9._%+-]\\{1,64\\}[ \t]*\\(?:\\[at\\]\\|(at)\\)[ \t]*"
             "[A-Za-z0-9-]\\{1,63\\}\\(?:[ \t]*\\(?:\\[dot\\]\\|(dot)\\|\\.\\)[ \t]*"
-            "[A-Za-z0-9-]\\{1,63\\}\\)\\{0,8\\}[ \t]*\\(?:\\[dot\\]\\|(dot)\\)[ \t]*"
+            "[A-Za-z0-9-]\\{1,63\\}\\)\\{0,32\\}[ \t]*\\(?:\\[dot\\]\\|(dot)\\)[ \t]*"
             "[A-Za-z]\\{2,24\\}")
            :prefilter-regexp "\\[at\\]\\|(at)"
            :case-fold t
@@ -2898,6 +2906,8 @@ Include scoping fields because cached entries store the normalized rule plist."
                   (progn
                     ;; Force regex parse now so invalid patterns fail early.
                     (string-match-p (plist-get rule* :pattern) "")
+                    (when-let* ((pf-re (plist-get rule* :prefilter-regexp)))
+                      (string-match-p pf-re ""))
                     (list :status 'ok
                           :rule rule*))
                 (invalid-regexp
@@ -2968,12 +2978,14 @@ Include scoping fields because cached entries store the normalized rule plist."
             (match-group (or (plist-get rule* :match-group) 0))
             (pos 0)
             (findings nil))
-        (unless (or (and prefilter (not (string-search prefilter text)))
-                    (and prefilter-regexp
-                         (not (save-match-data
-                                (string-match-p prefilter-regexp text)))))
-          (condition-case err
-              (save-match-data
+        (condition-case err
+            (save-match-data
+              (unless (or (and prefilter
+                               (not (if case-fold-search
+                                        (string-match-p (regexp-quote prefilter) text)
+                                      (string-search prefilter text))))
+                          (and prefilter-regexp
+                               (not (string-match-p prefilter-regexp text))))
                 (while (and (<= pos (length text))
                             (string-match pattern text pos))
                   (let ((full-start (match-beginning 0))
@@ -3000,13 +3012,13 @@ Include scoping fields because cached entries store the normalized rule plist."
                     ;; Avoid infinite loops on zero-length matches.
                     (setq pos (if (= full-start full-end)
                                   (1+ full-end)
-                                full-end)))))
-            (error
-             (ellama-tools-dlp--log-regex-error
-              context
-              rule*
-              (list :error-type 'regex-runtime-error
-                    :error-message (error-message-string err))))))
+                                full-end))))))
+          (error
+           (ellama-tools-dlp--log-regex-error
+            context
+            rule*
+            (list :error-type 'regex-runtime-error
+                  :error-message (error-message-string err)))))
         (nreverse findings))))))
 
 (defconst ellama-tools-dlp--sql-plan-regexp
@@ -3424,7 +3436,7 @@ Return (SHADOW . INDEX-MAP) when TEXT contains such joins, or nil."
       (while (and (< pos len)
                   (string-match
                    (concat
-                    "\\(?:[A-Za-z0-9_-]\\([ \t]*[\"'`]?[ \t]*\\+[ \t]*[\"'`]?[ \t]*\\)[A-Za-z0-9_-]"
+                    "\\(?:[A-Za-z0-9_-]\\(\\(?:[ \t]*[\"'`]\\)?[ \t]*\\+\\(?:[ \t]*[\"'`]\\)?[ \t]*\\)[A-Za-z0-9_-]"
                     "\\|[^ \t\r\n\"']\\(\"[ \t]*\"\\|'[ \t]*'\\)[^ \t\r\n\"']\\)")
                    text pos))
         (let ((s (or (match-beginning 1) (match-beginning 2)))
@@ -3562,13 +3574,23 @@ or nil otherwise."
               (vconcat (nreverse starts))
               (vconcat (nreverse ends)))))))
 
-(defun ellama-tools-dlp--json-unescape-with-map (text)
-  "Decode JSON string escape sequences in TEXT with start/end index maps.
+(defvar ellama-tools-dlp--json-unescape-depth 0
+  "Current recursion depth inside JSON-unescape shadow scanning.")
+
+(defun ellama-tools-dlp--json-container-like-p (text)
+  "Return non-nil when TEXT begins with a JSON object or array delimiter."
+  (and (stringp text)
+       (string-match-p "\\`[ \t\r\n]*[{\\[]" text)))
+
+(defun ellama-tools-dlp--json-unescape-with-map (text &optional base-offset)
+  "Decode RFC 8259 JSON string escapes in TEXT with start/end index maps.
+BASE-OFFSET (default 0) is added to all entries in the returned start/end maps.
 Return (SHADOW START-MAP END-MAP) when at least one JSON escape (`\\n',
-`\\r', `\\t', `\\\"', `\\/', `\\\\', or printable `\\uXXXX') was decoded,
-or nil otherwise."
+`\\r', `\\t', `\\b', `\\f', `\\\"', `\\/', `\\\\', `\\uXXXX', or UTF-16
+surrogate pair) was decoded, or nil otherwise."
   (when (string-search "\\" text)
     (let* ((len (length text))
+           (off (or base-offset 0))
            (chars nil)
            (starts nil)
            (ends nil)
@@ -3581,38 +3603,50 @@ or nil otherwise."
                 (cond
                  ((eq next ?n)
                   (push ?\n chars)
-                  (push i starts)
-                  (push (+ i 2) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
                   (setq found t
                         i (+ i 2)))
                  ((eq next ?r)
                   (push ?\r chars)
-                  (push i starts)
-                  (push (+ i 2) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
                   (setq found t
                         i (+ i 2)))
                  ((eq next ?t)
                   (push ?\t chars)
-                  (push i starts)
-                  (push (+ i 2) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
+                  (setq found t
+                        i (+ i 2)))
+                 ((eq next ?b)
+                  (push ?\b chars)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
+                  (setq found t
+                        i (+ i 2)))
+                 ((eq next ?f)
+                  (push ?\f chars)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
                   (setq found t
                         i (+ i 2)))
                  ((eq next ?\")
                   (push ?\" chars)
-                  (push i starts)
-                  (push (+ i 2) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
                   (setq found t
                         i (+ i 2)))
                  ((eq next ?/)
                   (push ?/ chars)
-                  (push i starts)
-                  (push (+ i 2) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
                   (setq found t
                         i (+ i 2)))
                  ((eq next ?\\)
                   (push ?\\ chars)
-                  (push i starts)
-                  (push (+ i 2) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 2) ends)
                   (setq found t
                         i (+ i 2)))
                  ((and (eq next ?u)
@@ -3621,31 +3655,82 @@ or nil otherwise."
                                        (substring text (+ i 2) (+ i 6))))
                   (let ((code (string-to-number
                                (substring text (+ i 2) (+ i 6)) 16)))
-                    (if (and (not (and (>= code #xD800) (<= code #xDFFF)))
-                             (or (>= code 32) (memq code '(9 10 13))))
-                        (progn
-                          (push code chars)
-                          (push i starts)
-                          (push (+ i 6) ends)
-                          (setq found t
-                                i (+ i 6)))
-                      (push ch chars)
-                      (push i starts)
-                      (push (1+ i) ends)
-                      (setq i (1+ i)))))
+                    (cond
+                     ;; Valid UTF-16 surrogate pair -> single Unicode scalar.
+                     ((and (>= code #xD800) (<= code #xDBFF)
+                           (<= (+ i 12) len)
+                           (eq (aref text (+ i 6)) ?\\)
+                           (eq (aref text (+ i 7)) ?u)
+                           (string-match-p "\\`[0-9A-Fa-f]\\{4\\}\\'"
+                                           (substring text (+ i 8) (+ i 12)))
+                           (let ((lo (string-to-number
+                                      (substring text (+ i 8) (+ i 12)) 16)))
+                             (when (and (>= lo #xDC00) (<= lo #xDFFF))
+                               (push (+ #x10000
+                                        (ash (- code #xD800) 10)
+                                        (- lo #xDC00))
+                                     chars)
+                               (push (+ off i) starts)
+                               (push (+ off i 12) ends)
+                               (setq found t
+                                     i (+ i 12))
+                               t)))
+                      nil)
+                     ;; Lone surrogate -> replacement character (non-alnum boundary).
+                     ((and (>= code #xD800) (<= code #xDFFF))
+                      (push #xFFFD chars)
+                      (push (+ off i) starts)
+                      (push (+ off i 6) ends)
+                      (setq found t
+                            i (+ i 6)))
+                     (t
+                      (push code chars)
+                      (push (+ off i) starts)
+                      (push (+ off i 6) ends)
+                      (setq found t
+                            i (+ i 6))))))
                  (t
                   (push ch chars)
-                  (push i starts)
-                  (push (1+ i) ends)
+                  (push (+ off i) starts)
+                  (push (+ off i 1) ends)
                   (setq i (1+ i)))))
             (push ch chars)
-            (push i starts)
-            (push (1+ i) ends)
+            (push (+ off i) starts)
+            (push (+ off i 1) ends)
             (setq i (1+ i)))))
       (when found
         (list (concat (vconcat (nreverse chars)))
               (vconcat (nreverse starts))
               (vconcat (nreverse ends)))))))
+
+(defun ellama-tools-dlp--map-shadow-findings-to-origin
+    (all-findings shadow-findings start-map end-map &optional keep-irreversible)
+  "Map SHADOW-FINDINGS via START-MAP and END-MAP onto ALL-FINDINGS.
+Skip irreversible findings unless KEEP-IRREVERSIBLE is non-nil."
+  (let ((seen (make-hash-table :test 'equal))
+        (n (length start-map)))
+    (dolist (f all-findings)
+      (puthash (list (plist-get f :rule-id)
+                     (plist-get f :match-start)
+                     (plist-get f :match-end))
+               t seen))
+    (dolist (sf shadow-findings)
+      (when (or keep-irreversible
+                (not (eq (plist-get sf :risk-class) 'irreversible)))
+        (let ((ss (plist-get sf :match-start))
+              (se (plist-get sf :match-end)))
+          (when (and (integerp ss) (integerp se) (< ss se)
+                     (>= ss 0) (<= se n))
+            (let* ((os (aref start-map ss))
+                   (oe (aref end-map (1- se)))
+                   (key (list (plist-get sf :rule-id) os oe)))
+              (unless (gethash key seen)
+                (puthash key t seen)
+                (let ((mapped (copy-sequence sf)))
+                  (setq mapped (plist-put mapped :match-start os))
+                  (setq mapped (plist-put mapped :match-end oe))
+                  (setq all-findings (nconc all-findings (list mapped))))))))))
+    all-findings))
 
 (defun ellama-tools-dlp--decoded-contains-raw-exact-p (decoded raw-needles)
   "Return non-nil if any string from RAW-NEEDLES is found in DECODED."
@@ -3855,141 +3940,192 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
   (ellama-tools-dlp--validate-scan-context context)
   (unless (stringp text)
     (error "DLP regex detection expects a string payload"))
-  (let ((selected-rules (or rules
-                            (append
-                             ellama-tools-dlp--default-regex-rules
-                             (when ellama-tools-dlp-scan-file-secrets
-                               ellama-tools-dlp--default-file-secret-rules)
-                             (when ellama-tools-dlp-scan-pii
-                               ellama-tools-dlp--default-pii-rules)
-                             (when (ellama-tools-dlp--irreversible-scan-p context)
-                               (if ignored-builtins
-                                   (seq-remove
-                                    (lambda (rule)
-                                      (member (plist-get rule :id)
-                                              ignored-builtins))
-                                    ellama-tools-dlp--default-irreversible-regex-rules)
-                                 ellama-tools-dlp--default-irreversible-regex-rules))
-                             ellama-tools-dlp-regex-rules)))
-        (all-findings nil))
-    (dolist (rule selected-rules)
-      (setq all-findings
-            (nconc all-findings
-                   (ellama-tools-dlp--regex-rule-findings text context rule))))
-    (when-let* ((dekerned (ellama-tools-dlp--dekern-with-map text)))
-      (setq all-findings
-            (ellama-tools-dlp--merge-shadow-findings
-             all-findings (car dekerned) (cdr dekerned) context selected-rules)))
-    (when-let* ((folded (ellama-tools-dlp--fold-confusables-with-map text)))
-      (let* ((ellama-tools-dlp--in-confusable-shadow-p t)
-             (shadow (car folded))
-             (index-map (cdr folded))
-             (non-person-rules
-              (cl-remove-if
-               (lambda (rule)
-                 (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
-               selected-rules))
-             (before-count (length all-findings))
-             (merged (ellama-tools-dlp--merge-shadow-findings
-                      all-findings shadow index-map context non-person-rules))
-             (kept (cl-subseq merged 0 before-count)))
-        ;; Keep an RFC 2606 shadow email match only if the original span
-        ;; actually contained homoglyph confusable characters.
-        (dolist (f (nthcdr before-count merged))
-          (let* ((rid (plist-get f :rule-id))
-                 (os (plist-get f :match-start))
-                 (oe (plist-get f :match-end))
-                 (orig-slice (and (integerp os) (integerp oe)
-                                  (substring text os oe)))
-                 (fold-slice (and (integerp os) (integerp oe)
-                                  (substring shadow os oe))))
-            (unless (and (equal rid "pii-email")
-                         orig-slice
-                         (equal orig-slice fold-slice)
-                         (ellama-tools-dlp--rfc2606-email-p (downcase orig-slice)))
-              (setq kept (nconc kept (list f))))))
-        (setq all-findings kept)))
-    (when-let* ((pct (ellama-tools-dlp--percent-decode-with-map text)))
-      (let ((non-person-rules
-             (cl-remove-if
-              (lambda (rule)
-                (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
-              selected-rules)))
-        (setq all-findings
-              (ellama-tools-dlp--merge-shadow-findings
-               all-findings (nth 0 pct) (nth 1 pct) context non-person-rules
-               (nth 2 pct)))
-        (when (null rules)
-          (setq all-findings
-                (ellama-tools-dlp--merge-shadow-exact-findings
-                 all-findings (nth 0 pct) (nth 1 pct) context (nth 2 pct))))))
-    (when-let* ((unescaped (ellama-tools-dlp--json-unescape-with-map text)))
-      (let* ((u-shadow (nth 0 unescaped))
-             (u-starts (nth 1 unescaped))
-             (u-ends (nth 2 unescaped)))
-        (setq all-findings
-              (ellama-tools-dlp--merge-shadow-findings
-               all-findings u-shadow u-starts context selected-rules u-ends))
-        (when (null rules)
-          (setq all-findings
-                (ellama-tools-dlp--merge-shadow-exact-findings
-                 all-findings u-shadow u-starts context u-ends)))
-        (when-let* ((u-dekerned (ellama-tools-dlp--dekern-with-map u-shadow)))
-          (let* ((d-shadow (car u-dekerned))
-                 (d-map (cdr u-dekerned))
-                 (d-len (length d-map))
-                 (c-starts (make-vector d-len 0))
-                 (c-ends (make-vector d-len 0)))
-            (dotimes (idx d-len)
-              (let ((u-pos (aref d-map idx)))
-                (aset c-starts idx (aref u-starts u-pos))
-                (aset c-ends idx (aref u-ends u-pos))))
+  (let* ((truncated-p (plist-get context :truncated))
+         (json-str-unescaped
+          (when (and (< ellama-tools-dlp--json-unescape-depth 2)
+                     (ellama-tools-dlp--json-string-like-p text truncated-p))
+            (let* ((len (length text))
+                   (has-closing
+                    (and (>= len 2)
+                         (eq (aref text (1- len)) ?\")
+                         (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                               text (1- len) 1))))
+                   (interior (substring text 1 (if has-closing (1- len) len))))
+              (ellama-tools-dlp--json-unescape-with-map interior 1)))))
+    (if json-str-unescaped
+        ;; JSON string literal (e.g. `read_file', `lines_range', `grep_in_file'):
+        ;; run the full deterministic detector pipeline on the unescaped interior
+        ;; so raw passes never split JSON escapes and all secondary passes
+        ;; (Base64/Hex/confusables/deconcat/coref/nested JSON) see clean lines.
+        (let* ((u-shadow (nth 0 json-str-unescaped))
+               (u-starts (nth 1 json-str-unescaped))
+               (u-ends (nth 2 json-str-unescaped))
+               (all-findings nil))
+          (when (and (null rules) (ellama-tools-dlp--irreversible-scan-p context))
+            (let ((ir-rules
+                   (if ignored-builtins
+                       (seq-remove
+                        (lambda (rule)
+                          (member (plist-get rule :id) ignored-builtins))
+                        ellama-tools-dlp--default-irreversible-regex-rules)
+                     ellama-tools-dlp--default-irreversible-regex-rules)))
+              (dolist (rule ir-rules)
+                (setq all-findings
+                      (nconc all-findings
+                             (ellama-tools-dlp--regex-rule-findings
+                              text context rule))))))
+          (let* ((ellama-tools-dlp--json-unescape-depth
+                  (1+ ellama-tools-dlp--json-unescape-depth))
+                 (sub-findings
+                  (ellama-tools-dlp--detect-regex-findings
+                   u-shadow context rules ignored-builtins)))
             (setq all-findings
-                  (ellama-tools-dlp--merge-shadow-findings
-                   all-findings d-shadow c-starts context selected-rules
-                   c-ends))))))
-    (when (and (or ellama-tools-dlp-scan-file-secrets
-                   ellama-tools-dlp-scan-env-exact-secrets
-                   ellama-tools-dlp-regex-rules)
-               (null rules))
-      (when-let* ((deconcat (ellama-tools-dlp--deconcat-with-map text)))
-        (let ((deconcat-rules
-               (append
-                (when ellama-tools-dlp-scan-file-secrets
+                  (ellama-tools-dlp--map-shadow-findings-to-origin
+                   all-findings sub-findings u-starts u-ends)))
+          (when (null rules)
+            (setq all-findings
+                  (ellama-tools-dlp--merge-shadow-exact-findings
+                   all-findings u-shadow u-starts context u-ends)))
+          all-findings)
+      (let ((selected-rules
+             (or rules
+                 (append
+                  ellama-tools-dlp--default-regex-rules
+                  (when ellama-tools-dlp-scan-file-secrets
+                    ellama-tools-dlp--default-file-secret-rules)
+                  (when ellama-tools-dlp-scan-pii
+                    ellama-tools-dlp--default-pii-rules)
+                  (when (ellama-tools-dlp--irreversible-scan-p context)
+                    (if ignored-builtins
+                        (seq-remove
+                         (lambda (rule)
+                           (member (plist-get rule :id)
+                                   ignored-builtins))
+                         ellama-tools-dlp--default-irreversible-regex-rules)
+                      ellama-tools-dlp--default-irreversible-regex-rules))
+                  ellama-tools-dlp-regex-rules)))
+            (json-container-p (ellama-tools-dlp--json-container-like-p text))
+            (all-findings nil))
+        (dolist (rule selected-rules)
+          (setq all-findings
+                (nconc all-findings
+                       (ellama-tools-dlp--regex-rule-findings text context rule))))
+        (when json-container-p
+          ;; Drop raw-pass findings that split a JSON escape inside a JSON object/array;
+          ;; the JSON-unescape pass below captures the clean token after the escape.
+          (setq all-findings
+                (cl-remove-if
+                 (lambda (f)
+                   (let ((s (plist-get f :match-start)))
+                     (and (integerp s)
+                          (ellama-tools-dlp--starts-inside-json-escape-p text s))))
+                 all-findings)))
+        (when-let* ((dekerned (ellama-tools-dlp--dekern-with-map text)))
+          (setq all-findings
+                (ellama-tools-dlp--merge-shadow-findings
+                 all-findings (car dekerned) (cdr dekerned) context selected-rules)))
+        (when-let* ((folded (ellama-tools-dlp--fold-confusables-with-map text)))
+          (let* ((ellama-tools-dlp--in-confusable-shadow-p t)
+                 (shadow (car folded))
+                 (index-map (cdr folded))
+                 (non-person-rules
                   (cl-remove-if
                    (lambda (rule)
-                     (equal (plist-get rule :id) "secret-credential-file-path"))
-                   ellama-tools-dlp--default-file-secret-rules))
-                (cl-remove-if
-                 (lambda (rule)
-                   (eq (plist-get rule :risk-class) 'irreversible))
-                 ellama-tools-dlp-regex-rules))))
-          (when deconcat-rules
+                     (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
+                   selected-rules))
+                 (before-count (length all-findings))
+                 (merged (ellama-tools-dlp--merge-shadow-findings
+                          all-findings shadow index-map context non-person-rules))
+                 (kept (cl-subseq merged 0 before-count)))
+            ;; Keep an RFC 2606 shadow email match only if the original span
+            ;; actually contained homoglyph confusable characters.
+            (dolist (f (nthcdr before-count merged))
+              (let* ((rid (plist-get f :rule-id))
+                     (os (plist-get f :match-start))
+                     (oe (plist-get f :match-end))
+                     (orig-slice (and (integerp os) (integerp oe)
+                                      (substring text os oe)))
+                     (fold-slice (and (integerp os) (integerp oe)
+                                      (substring shadow os oe))))
+                (unless (and (equal rid "pii-email")
+                             orig-slice
+                             (equal orig-slice fold-slice)
+                             (ellama-tools-dlp--rfc2606-email-p (downcase orig-slice)))
+                  (setq kept (nconc kept (list f))))))
+            (setq all-findings kept)))
+        (when-let* ((pct (ellama-tools-dlp--percent-decode-with-map text)))
+          (let ((non-person-rules
+                 (cl-remove-if
+                  (lambda (rule)
+                    (string-prefix-p "pii-person-" (or (plist-get rule :id) "")))
+                  selected-rules)))
             (setq all-findings
                   (ellama-tools-dlp--merge-shadow-findings
-                   all-findings (car deconcat) (cdr deconcat) context
-                   deconcat-rules)))
+                   all-findings (nth 0 pct) (nth 1 pct) context non-person-rules
+                   (nth 2 pct)))
+            (when (null rules)
+              (setq all-findings
+                    (ellama-tools-dlp--merge-shadow-exact-findings
+                     all-findings (nth 0 pct) (nth 1 pct) context (nth 2 pct))))))
+        (when (< ellama-tools-dlp--json-unescape-depth 2)
+          (when-let* ((unescaped (ellama-tools-dlp--json-unescape-with-map text)))
+            (let* ((u-shadow (nth 0 unescaped))
+                   (u-starts (nth 1 unescaped))
+                   (u-ends (nth 2 unescaped))
+                   (ellama-tools-dlp--json-unescape-depth
+                    (1+ ellama-tools-dlp--json-unescape-depth))
+                   (sub-findings
+                    (ellama-tools-dlp--detect-regex-findings
+                     u-shadow context rules ignored-builtins)))
+              (setq all-findings
+                    (ellama-tools-dlp--map-shadow-findings-to-origin
+                     all-findings sub-findings u-starts u-ends))
+              (when (null rules)
+                (setq all-findings
+                      (ellama-tools-dlp--merge-shadow-exact-findings
+                       all-findings u-shadow u-starts context u-ends))))))
+        (when (and (or ellama-tools-dlp-scan-file-secrets
+                       ellama-tools-dlp-scan-env-exact-secrets
+                       ellama-tools-dlp-regex-rules)
+                   (null rules))
+          (when-let* ((deconcat (ellama-tools-dlp--deconcat-with-map text)))
+            (let ((deconcat-rules
+                   (append
+                    (when ellama-tools-dlp-scan-file-secrets
+                      (cl-remove-if
+                       (lambda (rule)
+                         (equal (plist-get rule :id) "secret-credential-file-path"))
+                       ellama-tools-dlp--default-file-secret-rules))
+                    (cl-remove-if
+                     (lambda (rule)
+                       (eq (plist-get rule :risk-class) 'irreversible))
+                     ellama-tools-dlp-regex-rules))))
+              (when deconcat-rules
+                (setq all-findings
+                      (ellama-tools-dlp--merge-shadow-findings
+                       all-findings (car deconcat) (cdr deconcat) context
+                       deconcat-rules)))
+              (setq all-findings
+                    (ellama-tools-dlp--merge-shadow-exact-findings
+                     all-findings (car deconcat) (cdr deconcat) context)))))
+        (when (and (or ellama-tools-dlp-scan-file-secrets
+                       ellama-tools-dlp-scan-pii
+                       ellama-tools-dlp-scan-env-exact-secrets
+                       ellama-tools-dlp-regex-rules)
+                   (null rules))
           (setq all-findings
-                (ellama-tools-dlp--merge-shadow-exact-findings
-                 all-findings (car deconcat) (cdr deconcat) context)))))
-    (when (and (or ellama-tools-dlp-scan-file-secrets
-                   ellama-tools-dlp-scan-pii
-                   ellama-tools-dlp-scan-env-exact-secrets
-                   ellama-tools-dlp-regex-rules)
-               (null rules))
-      (setq all-findings
-            (nconc all-findings
-                   (ellama-tools-dlp--detect-encoded-findings text context))))
-    (when (and ellama-tools-dlp-scan-pii (null rules) all-findings)
-      (setq all-findings
-            (nconc all-findings
-                   (ellama-tools-dlp--expand-iban-account-findings
-                    text all-findings)))
-      (setq all-findings
-            (nconc all-findings
-                   (ellama-tools-dlp--expand-person-name-coref-findings
-                    text all-findings))))
-    all-findings))
+                (nconc all-findings
+                       (ellama-tools-dlp--detect-encoded-findings text context))))
+        (when (and ellama-tools-dlp-scan-pii (null rules) all-findings)
+          (setq all-findings
+                (nconc all-findings
+                       (ellama-tools-dlp--expand-iban-account-findings
+                        text all-findings)))
+          (setq all-findings
+                (nconc all-findings
+                       (ellama-tools-dlp--expand-person-name-coref-findings
+                        text all-findings))))
+        all-findings))))
 
 (defun ellama-tools-dlp--shannon-entropy (text)
   "Return Shannon entropy (bits per char) for TEXT."
