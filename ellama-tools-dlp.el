@@ -3996,8 +3996,10 @@ boundary `b' remains a valid non-splitting offset."
 (defvar ellama-tools-dlp--source-file-needles-cache nil
   "Optional hash table caching source-file secret needles for one scan call.")
 
-(defconst ellama-tools-dlp--json-ast-max-container-depth 128
-  "Maximum JSON container nesting depth walked by the AST scanner.")
+(defconst ellama-tools-dlp--json-ast-max-container-depth 48
+  "Maximum JSON container nesting depth walked by the AST scanner.
+Kept below both C `json-serialize's 50-level cap and uncompiled Emacs 28's
+`max-lisp-eval-depth' default (800); deeper JSON falls back to plain-text DLP.")
 
 (defconst ellama-tools-dlp--json-triage-sep "\n\"\x1e\"\n"
   "Record separator used only for read-only batch triage of large JSON ASTs.")
@@ -4271,34 +4273,23 @@ standalone findings are skipped.  Return KV-only findings in VAL-NORM spans."
     (nreverse kv-findings)))
 
 (defun ellama-tools-dlp--record-kv-pairs-for-value (kstr val* kv-table)
-  "Record KV pairs in KV-TABLE for JSON object key KSTR and expanded VAL*."
-  (cl-flet ((add-kv (vstr)
-              (when (and (stringp vstr) (> (length vstr) 0))
-                (let ((pair (cons kstr vstr)))
-                  (unless (gethash pair kv-table)
-                    (puthash pair t kv-table))))))
-    (cond
-     ((stringp val*)
-      (add-kv val*))
-     ((integerp val*)
-      (add-kv (number-to-string val*)))
-     ((vectorp val*)
-      (dotimes (i (length val*))
-        (let ((el (aref val* i)))
-          (cond
-           ((stringp el) (add-kv el))
-           ((integerp el) (add-kv (number-to-string el)))))))
-     ((and (consp val*) (eq (car val*) 'ellama-dlp-json-embedded))
-      (let ((inner (nth 3 val*)))
-        (cond
-         ((stringp inner) (add-kv inner))
-         ((integerp inner) (add-kv (number-to-string inner)))
-         ((vectorp inner)
-          (dotimes (i (length inner))
-            (let ((el (aref inner i)))
-              (cond
-               ((stringp el) (add-kv el))
-               ((integerp el) (add-kv (number-to-string el)))))))))))))
+  "Recursively record KV pairs in KV-TABLE for key KSTR and expanded VAL*.
+Unwraps arrays and embedded JSON strings/arrays while skipping nested objects
+that carry their own keys."
+  (cond
+   ((and (stringp val*) (> (length val*) 0))
+    (let ((pair (cons kstr val*)))
+      (unless (gethash pair kv-table)
+        (puthash pair t kv-table))))
+   ((integerp val*)
+    (let ((pair (cons kstr (number-to-string val*))))
+      (unless (gethash pair kv-table)
+        (puthash pair t kv-table))))
+   ((vectorp val*)
+    (dotimes (i (length val*))
+      (ellama-tools-dlp--record-kv-pairs-for-value kstr (aref val* i) kv-table)))
+   ((and (consp val*) (eq (car val*) 'ellama-dlp-json-embedded))
+    (ellama-tools-dlp--record-kv-pairs-for-value kstr (nth 3 val*) kv-table))))
 
 (defun ellama-tools-dlp--expand-json-ast-tree
     (node embed-depth total-depth embed-cache plain-table kv-table ordered-vals)
@@ -4377,30 +4368,43 @@ list accumulator), memoizing embedded parses in EMBED-CACHE."
       (puthash cand t used-keys)
       cand)))
 
-(defun ellama-tools-dlp--rebuild-json-vector-for-key
-    (kstr vec leaf-redacted kv-redacted)
-  "Rebuild JSON array VEC under object key KSTR.
-Apply LEAF-REDACTED and KV-REDACTED maps to each element."
-  (let* ((len (length vec))
-         (out (make-vector len nil))
-         (dirty nil))
-    (dotimes (i len)
-      (let* ((el (aref vec i))
-             (el-str (cond ((stringp el) el)
-                           ((integerp el) (number-to-string el))
-                           (t nil)))
-             (kv-hit (if el-str
-                         (gethash (cons kstr el-str) kv-redacted :clean)
-                       :clean)))
-        (if (not (eq kv-hit :clean))
-            (progn
-              (setq dirty t)
-              (aset out i kv-hit))
-          (let ((res (ellama-tools-dlp--rebuild-json-ast-tree
-                      el leaf-redacted kv-redacted)))
-            (when (car res) (setq dirty t))
-            (aset out i (cdr res))))))
-    (cons dirty out)))
+(defun ellama-tools-dlp--rebuild-json-node-for-key
+    (kstr node leaf-redacted kv-redacted)
+  "Rebuild AST NODE under object key KSTR using LEAF-REDACTED and KV-REDACTED.
+Recursively unwraps arrays and embedded JSON strings/arrays while delegating
+nested objects back to `ellama-tools-dlp--rebuild-json-ast-tree'.
+Return `(DIRTY-P . REBUILT-NODE)'."
+  (cond
+   ((or (stringp node) (integerp node))
+    (let* ((vstr (if (stringp node) node (number-to-string node)))
+           (kv-hit (gethash (cons kstr vstr) kv-redacted :clean)))
+      (if (not (eq kv-hit :clean))
+          (cons t kv-hit)
+        (ellama-tools-dlp--rebuild-json-ast-tree
+         node leaf-redacted kv-redacted))))
+   ((vectorp node)
+    (let* ((len (length node))
+           (out (make-vector len nil))
+           (dirty nil))
+      (dotimes (i len)
+        (let ((res (ellama-tools-dlp--rebuild-json-node-for-key
+                    kstr (aref node i) leaf-redacted kv-redacted)))
+          (when (car res) (setq dirty t))
+          (aset out i (cdr res))))
+      (cons dirty out)))
+   ((and (consp node) (eq (car node) 'ellama-dlp-json-embedded))
+    (let* ((raw (nth 1 node))
+           (trailing-nl (nth 2 node))
+           (inner (nth 3 node))
+           (res (ellama-tools-dlp--rebuild-json-node-for-key
+                 kstr inner leaf-redacted kv-redacted)))
+      (if (car res)
+          (cons t (ellama-tools-dlp--serialize-json-ast
+                   (cdr res) trailing-nl raw))
+        (cons nil raw))))
+   (t
+    (ellama-tools-dlp--rebuild-json-ast-tree
+     node leaf-redacted kv-redacted))))
 
 (defun ellama-tools-dlp--rebuild-json-ast-tree
     (node leaf-redacted kv-redacted)
@@ -4441,6 +4445,12 @@ Return `(DIRTY-P . REBUILT-NODE)'."
     (let ((dirty nil)
           (used-keys (make-hash-table :test 'equal))
           (out nil))
+      ;; Pre-seed all clean keys so redacted keys never collide with an
+      ;; existing literal key appearing later in the same object.
+      (dolist (entry node)
+        (let ((kstr (symbol-name (car entry))))
+          (when (eq (gethash kstr leaf-redacted :clean) :clean)
+            (puthash kstr t used-keys))))
       (dolist (entry node)
         (let* ((ksym (car entry))
                (kstr (symbol-name ksym))
@@ -4448,69 +4458,14 @@ Return `(DIRTY-P . REBUILT-NODE)'."
                (kred (gethash kstr leaf-redacted :clean))
                (new-ksym
                 (if (eq kred :clean)
-                    (progn
-                      (puthash kstr t used-keys)
-                      ksym)
+                    ksym
                   (setq dirty t)
                   (intern (ellama-tools-dlp--disambiguate-json-key
-                           kred used-keys)))))
-          (cond
-           ((or (stringp val) (integerp val))
-            (let* ((vstr (if (stringp val) val (number-to-string val)))
-                   (kv-hit (gethash (cons kstr vstr) kv-redacted :clean)))
-              (if (not (eq kv-hit :clean))
-                  (progn
-                    (setq dirty t)
-                    (push (cons new-ksym kv-hit) out))
-                (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
-                             val leaf-redacted kv-redacted)))
-                  (when (car vres) (setq dirty t))
-                  (push (cons new-ksym (cdr vres)) out)))))
-           ((vectorp val)
-            (let ((vres (ellama-tools-dlp--rebuild-json-vector-for-key
-                         kstr val leaf-redacted kv-redacted)))
-              (when (car vres) (setq dirty t))
-              (push (cons new-ksym (cdr vres)) out)))
-           ((and (consp val) (eq (car val) 'ellama-dlp-json-embedded))
-            (let* ((raw (nth 1 val))
-                   (trailing-nl (nth 2 val))
-                   (inner (nth 3 val)))
-              (cond
-               ((or (stringp inner) (integerp inner))
-                (let* ((istr (if (stringp inner) inner (number-to-string inner)))
-                       (kv-hit (gethash (cons kstr istr) kv-redacted :clean)))
-                  (if (not (eq kv-hit :clean))
-                      (progn
-                        (setq dirty t)
-                        (push (cons new-ksym
-                                    (ellama-tools-dlp--serialize-json-ast
-                                     kv-hit trailing-nl raw))
-                              out))
-                    (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
-                                 val leaf-redacted kv-redacted)))
-                      (when (car vres) (setq dirty t))
-                      (push (cons new-ksym (cdr vres)) out)))))
-               ((vectorp inner)
-                (let ((vres (ellama-tools-dlp--rebuild-json-vector-for-key
-                             kstr inner leaf-redacted kv-redacted)))
-                  (if (car vres)
-                      (progn
-                        (setq dirty t)
-                        (push (cons new-ksym
-                                    (ellama-tools-dlp--serialize-json-ast
-                                     (cdr vres) trailing-nl raw))
-                              out))
-                    (push (cons new-ksym raw) out))))
-               (t
-                (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
-                             val leaf-redacted kv-redacted)))
-                  (when (car vres) (setq dirty t))
-                  (push (cons new-ksym (cdr vres)) out))))))
-           (t
-            (let ((vres (ellama-tools-dlp--rebuild-json-ast-tree
-                         val leaf-redacted kv-redacted)))
-              (when (car vres) (setq dirty t))
-              (push (cons new-ksym (cdr vres)) out))))))
+                           kred used-keys))))
+               (vres (ellama-tools-dlp--rebuild-json-node-for-key
+                      kstr val leaf-redacted kv-redacted)))
+          (when (car vres) (setq dirty t))
+          (push (cons new-ksym (cdr vres)) out)))
       (cons dirty (nreverse out))))
    (t (cons nil node))))
 
@@ -4527,10 +4482,12 @@ fall back cleanly to non-AST scanning."
          (kv-table (make-hash-table :test 'equal))
          (ordered-vals (list nil))
          (expanded
-          (catch 'ellama-dlp-json-too-deep
-            (cons 'ok
-                  (ellama-tools-dlp--expand-json-ast-tree
-                   ast 0 0 embed-cache plain-table kv-table ordered-vals)))))
+          (condition-case nil
+              (catch 'ellama-dlp-json-too-deep
+                (cons 'ok
+                      (ellama-tools-dlp--expand-json-ast-tree
+                       ast 0 0 embed-cache plain-table kv-table ordered-vals)))
+            (excessive-lisp-nesting nil))))
     (when (and (consp expanded) (eq (car expanded) 'ok))
       (setq expanded (cdr expanded))
       (let ((doc-val-list (nreverse (car ordered-vals)))
@@ -7084,32 +7041,52 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                                 existing-spans))
                  (bounds (and truncated-p
                               (ellama-tools-dlp--json-string-bounds text t)))
-                 (u-src (if bounds
-                            (substring text (1+ (car bounds))
-                                       (or (cdr bounds) (length text)))
-                          text))
-                 (u-off (if bounds (1+ (car bounds)) 0)))
-            (when-let* ((sh (ellama-tools-dlp--json-unescape-with-map u-src u-off)))
-              (let ((u-text (nth 0 sh))
-                    (u-starts (nth 1 sh))
-                    (u-ends (nth 2 sh)))
-                (when (string-search "PRIVATE KEY-----" u-text)
-                  (let* ((scan-text
-                          (if truncated-p
-                              (substring u-text 0
-                                         (ellama-tools-dlp--trim-truncated-json-escape-end
-                                          u-text 0 (length u-text)))
-                            u-text))
-                         (sub (ellama-tools-dlp--detect-partial-pem-findings-raw
-                               scan-text nil nil)))
-                    (when sub
-                      (dolist (mf (ellama-tools-dlp--map-shadow-findings-to-origin
-                                   nil sub u-starts u-ends nil))
-                        (let ((ms (plist-get mf :match-start))
-                              (me (plist-get mf :match-end)))
-                          (unless (ellama-tools-dlp--span-covered-vec-p
-                                   ms me existing-vec)
-                            (push mf shadow-result))))))))))))
+                 (slices
+                  (cond
+                   (bounds
+                    (list (cons (1+ (car bounds))
+                                (or (cdr bounds) (length text)))))
+                   ((and (not ellama-tools-dlp--in-json-ast-p)
+                         (ellama-tools-dlp--json-container-prefix-p text))
+                    (let ((toks (cdr (ellama-tools-dlp--json-scan-structure text)))
+                          (matched nil))
+                      (dolist (tok toks)
+                        (let ((s (1+ (car tok)))
+                              (e (cdr tok)))
+                          (when (and (< s e)
+                                     (or (string-search "PRIVATE KEY-----"
+                                                        (substring text s e))
+                                         (string-search "\\u"
+                                                        (substring text s e))))
+                            (push (cons s e) matched))))
+                      (or (nreverse matched)
+                          (list (cons 0 (length text))))))
+                   (t
+                    (list (cons 0 (length text)))))))
+            (dolist (sl slices)
+              (let* ((u-off (car sl))
+                     (u-src (substring text u-off (cdr sl))))
+                (when-let* ((sh (ellama-tools-dlp--json-unescape-with-map u-src u-off)))
+                  (let ((u-text (nth 0 sh))
+                        (u-starts (nth 1 sh))
+                        (u-ends (nth 2 sh)))
+                    (when (string-search "PRIVATE KEY-----" u-text)
+                      (let* ((scan-text
+                              (if truncated-p
+                                  (substring u-text 0
+                                             (ellama-tools-dlp--trim-truncated-json-escape-end
+                                              u-text 0 (length u-text)))
+                                u-text))
+                             (sub (ellama-tools-dlp--detect-partial-pem-findings-raw
+                                   scan-text nil nil)))
+                        (when sub
+                          (dolist (mf (ellama-tools-dlp--map-shadow-findings-to-origin
+                                       nil sub u-starts u-ends nil))
+                            (let ((ms (plist-get mf :match-start))
+                                  (me (plist-get mf :match-end)))
+                              (unless (ellama-tools-dlp--span-covered-vec-p
+                                       ms me existing-vec)
+                                (push mf shadow-result))))))))))))))
       (if (null shadow-result)
           raw-result
         (let* ((shadow-list (nreverse shadow-result))
@@ -7217,9 +7194,13 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                   u-src (substring text u-off (or (cdr bounds) (length text)))))
            ((and (not ellama-tools-dlp--in-json-ast-p)
                  (ellama-tools-dlp--json-container-prefix-p text)
-                 (string-match "\\`[ \t\r\n]*{[ \t\r\n]*\"\\(?:[^\"\\\\]\\|\\\\.\\)*\"[ \t\r\n]*:[ \t\r\n]*\"" text))
-            (setq u-off (match-end 0)
-                  u-src (substring text u-off)))
+                 (or (string-match "\\`[ \t\r\n]*{[ \t\r\n]*\"\\(?:[^\"\\\\]\\|\\\\.\\)*\"[ \t\r\n]*:[ \t\r\n]*\"" text)
+                     (string-match "\\`[ \t\r\n]*\\[[ \t\r\n]*\"" text)))
+            (let* ((open (1- (match-end 0)))
+                   (close (ellama-tools-dlp--json-scan-string-end text open t)))
+              (setq u-off (1+ open)
+                    u-src (substring text u-off
+                                     (if (integerp close) close (length text))))))
            (t
             (setq u-off 0
                   u-src text)))
