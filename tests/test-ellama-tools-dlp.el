@@ -3129,6 +3129,9 @@
                    "node app.js -p Sup3rS3cret!Pass"
                    "curl -p Sup3rS3cret!Pass https://example.com"
                    "(custom-tool -p Sup3rS3cret!Pass)"
+                   "echo a\nmkdir -p ./tmp\nmysql -u root -p Sup3rS3cret!Pass"
+                   "mkdir -p `mysql -p Sup3rS3cret!Pass`"
+                   "find . -exec mysql -p Sup3rS3cret!Pass {} +"
                    "mycli --password Sup3rS3cret!Pass"
                    "mycli --password ./Sk7!pq9zXy2"
                    "mycli --api-key Ak9!xYz123456789"
@@ -3184,7 +3187,19 @@
       (should-not (string-match-p "9988776655443322" out))
       (should-not (string-match-p "1122334455667788" out))
       (should-not (string-match-p (regexp-quote custom-b64) out))
-      (should-not (string-match-p "ZYXWVU987654" out)))))
+      (should-not (string-match-p "ZYXWVU987654" out)))
+    ;; Unobfuscated env secret with unrelated %20 and quotes produces no duplicate finding.
+    (let* ((dup-text (concat "url=https://example.com/a%20b \"x\" \"y\" key=" secret))
+           (findings (ellama-tools-dlp--detect-findings dup-text ctx dup-text))
+           (exact-hits (cl-remove-if-not
+                        (lambda (f) (equal (plist-get f :rule-id) "env-exact-secret"))
+                        findings)))
+      (should (= (length exact-hits) 1)))
+    ;; Plain (unwrapped) base64 of env secret keeps [REDACTED:env-exact-secret], not :multiple.
+    (let* ((plain-b64 (base64-encode-string secret t))
+           (res (ellama-tools-dlp--scan-text (concat "tok=" plain-b64) ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (equal out "tok=[REDACTED:env-exact-secret]")))))
 
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

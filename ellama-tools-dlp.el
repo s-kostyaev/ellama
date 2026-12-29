@@ -811,7 +811,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
 (defconst ellama-tools-dlp--cli-non-password-p-commands
   '("mkdir" "rmdir" "cp" "mv" "rm" "ln" "install" "chmod" "chown"
     "ls" "cat" "head" "tail" "tar" "gzip" "grep" "egrep" "fgrep"
-    "rg" "ag" "sed" "awk" "find" "git" "diff" "patch"
+    "rg" "ag" "sed" "awk" "git" "diff" "patch"
     "ps" "pgrep" "pkill" "lsof" "kill" "top" "htop"
     "scp" "sftp" "rsync" "wget" "npm" "npx" "pnpm" "yarn"
     "cargo" "go" "dune" "opam" "emacs" "emacsclient" "cmake")
@@ -876,19 +876,19 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
 (defun ellama-tools-dlp--cli-command-before-pos (text pos)
   "Return `(COMMAND . SUBCOMMAND)' for shell segment in TEXT before POS."
   (let* ((prefix (substring text 0 pos))
-         (seg-start (if (string-match ".*\\(?:&&\\|||\\|\\$(\\|[;|\n(]\\)" prefix)
-                        (match-end 0)
-                      0))
-         (segment (string-trim (substring prefix seg-start)))
-         (tokens (split-string segment "[ \t]+" t)))
-    (while (and tokens
-                (or (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*=" (car tokens))
-                    (member (file-name-nondirectory (car tokens))
-                            '("sudo" "env" "command" "nohup" "time" "exec"))))
-      (setq tokens (cdr tokens)))
-    (when tokens
-      (cons (downcase (file-name-nondirectory (car tokens)))
-            (when (cadr tokens) (downcase (cadr tokens)))))))
+         (seg-start 0))
+    (while (string-match "\\(?:&&\\|||\\|\\$(\\|[;|\n(`]\\)" prefix seg-start)
+      (setq seg-start (match-end 0)))
+    (let* ((segment (string-trim (substring prefix seg-start)))
+           (tokens (split-string segment "[ \t]+" t)))
+      (while (and tokens
+                  (or (string-match-p "\\`[A-Za-z_][A-Za-z0-9_]*=" (car tokens))
+                      (member (file-name-nondirectory (car tokens))
+                              '("sudo" "env" "command" "nohup" "time" "exec"))))
+        (setq tokens (cdr tokens)))
+      (when tokens
+        (cons (downcase (file-name-nondirectory (car tokens)))
+              (when (cadr tokens) (downcase (cadr tokens))))))))
 
 (defun ellama-tools-dlp--cli-flag-secret-valid-p (match-text text start end)
   "Return non-nil when MATCH-TEXT in TEXT between START and END is a secret.
@@ -3517,15 +3517,26 @@ or nil otherwise."
               (vconcat (nreverse starts))
               (vconcat (nreverse ends)))))))
 
-(defun ellama-tools-dlp--encoded-payload-finding (decoded context rules ms me encoding)
+(defun ellama-tools-dlp--decoded-contains-raw-exact-p (decoded raw-needles)
+  "Return non-nil if any string from RAW-NEEDLES is found in DECODED."
+  (cl-some (lambda (needle)
+             (and (stringp needle)
+                  (> (length needle) 0)
+                  (string-match-p (regexp-quote needle) decoded)))
+           raw-needles))
+
+(defun ellama-tools-dlp--encoded-payload-finding
+    (decoded context rules ms me encoding &optional raw-exact-needles tok exact-variant-set)
   "Check DECODED text against RULES and env-exact secrets in CONTEXT.
 MS and ME are the span offsets in the original text; ENCODING is \"base64\",
-\"base32\", or \"hex\"."
+\"base32\", or \"hex\".  RAW-EXACT-NEEDLES lists raw env-secret values;
+when TOK is already in EXACT-VARIANT-SET, skip duplicate env-exact tagging."
   (when decoded
     (let ((hit-secret
-           (and ellama-tools-dlp-scan-env-exact-secrets
-                (not (null (ellama-tools-dlp--detect-exact-secret-findings
-                            decoded context)))))
+           (and raw-exact-needles
+                (not (and tok exact-variant-set (gethash tok exact-variant-set)))
+                (ellama-tools-dlp--decoded-contains-raw-exact-p
+                 decoded raw-exact-needles)))
           (hit-pii nil))
       (dolist (rule rules)
         (unless (and hit-secret hit-pii)
@@ -3544,12 +3555,25 @@ MS and ME are the span offsets in the original text; ENCODING is \"base64\",
 (defun ellama-tools-dlp--detect-encoded-findings (text context)
   "Detect secrets or structured PII hidden in Base64, Base32, or Hex tokens.
 TEXT is the normalized payload and CONTEXT is the DLP scan context."
-  (let ((rules (ellama-tools-dlp--decoded-rules-for-scan))
-        (len (length text))
-        (case-fold-search nil)
-        (seen (make-hash-table :test 'equal))
-        (findings nil))
-    (when (or rules ellama-tools-dlp-scan-env-exact-secrets)
+  (let* ((rules (ellama-tools-dlp--decoded-rules-for-scan))
+         (raw-exact-needles nil)
+         (exact-variant-set nil)
+         (len (length text))
+         (case-fold-search nil)
+         (seen (make-hash-table :test 'equal))
+         (findings nil))
+    (when ellama-tools-dlp-scan-env-exact-secrets
+      (let* ((cache (ellama-tools-dlp--exact-secret-cache-current))
+             (variants (plist-get cache :variants)))
+        (when variants
+          (setq exact-variant-set (make-hash-table :test 'equal))
+          (dolist (v variants)
+            (let ((vtext (plist-get v :text)))
+              (when (and (stringp vtext) (> (length vtext) 0))
+                (puthash vtext t exact-variant-set)
+                (when (eq (plist-get v :kind) 'raw)
+                  (push vtext raw-exact-needles))))))))
+    (when (or rules raw-exact-needles)
       (save-match-data
         ;; 1. Standalone Base64 / Base64URL tokens.
         (let ((pos 0))
@@ -3577,7 +3601,8 @@ TEXT is the normalized payload and CONTEXT is the DLP scan context."
                   (let* ((raw (ellama-tools-dlp--base64url-decode tok))
                          (decoded (ellama-tools-dlp--printable-decoded-string raw))
                          (hit (ellama-tools-dlp--encoded-payload-finding
-                               decoded context rules ms me "base64")))
+                               decoded context rules ms me "base64"
+                               raw-exact-needles tok exact-variant-set)))
                     (when (and hit (not (gethash (cons ms me) seen)))
                       (puthash (cons ms me) t seen)
                       (push hit findings))))))))
@@ -3604,7 +3629,8 @@ TEXT is the normalized payload and CONTEXT is the DLP scan context."
                   (let* ((raw (ellama-tools-dlp--base32-decode tok))
                          (decoded (ellama-tools-dlp--printable-decoded-string raw))
                          (hit (ellama-tools-dlp--encoded-payload-finding
-                               decoded context rules ms me "base32")))
+                               decoded context rules ms me "base32"
+                               raw-exact-needles tok exact-variant-set)))
                     (when hit
                       (puthash (cons ms me) t seen)
                       (push hit findings))))))))
@@ -3624,7 +3650,8 @@ TEXT is the normalized payload and CONTEXT is the DLP scan context."
                 (let* ((raw (ellama-tools-dlp--hex-decode tok))
                        (decoded (ellama-tools-dlp--printable-decoded-string raw))
                        (hit (ellama-tools-dlp--encoded-payload-finding
-                             decoded context rules ms me "hex")))
+                             decoded context rules ms me "hex"
+                             raw-exact-needles tok exact-variant-set)))
                   (when hit
                     (puthash (cons ms me) t seen)
                     (push hit findings)))))))))
@@ -5111,7 +5138,16 @@ RAW-TEXT is the complete input before normalization, when available."
       (error
        (ellama-tools-dlp--log-exact-secret-error
         context 'detect-runtime-error)))
-    (ellama-tools-dlp--sort-findings findings)))
+    (let ((seen (make-hash-table :test 'equal))
+          (deduped nil))
+      (dolist (f findings)
+        (let ((key (list (plist-get f :rule-id)
+                         (plist-get f :match-start)
+                         (plist-get f :match-end))))
+          (unless (gethash key seen)
+            (puthash key t seen)
+            (push f deduped))))
+      (ellama-tools-dlp--sort-findings (nreverse deduped)))))
 
 (defun ellama-tools-dlp--irreversible-decision-check (context argument-details)
   "Check the tool call in CONTEXT for irreversible effects.
@@ -6173,6 +6209,7 @@ Return plist with keys `:context', `:findings', and `:verdict'."
             (setq verdict (ellama-tools-dlp--audit-scan-verdict
                            verdict effective-findings))
             (list :context prepared-context
+                  :prepared-text prepared-text
                   :findings findings
                   :verdict verdict)))
       (error

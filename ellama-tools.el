@@ -709,33 +709,33 @@ Key is a function name symbol.  Value is a boolean t.")
       (insert "\n"))))
 
 (defun ellama-tools--read-char-choice
-    (prompt choices &optional timeout default-char)
+    (prompt choices &optional timeout default-char quit-char)
   "Read a character from CHOICES showing PROMPT.
 When TIMEOUT is a positive number, automatically return DEFAULT-CHAR
-after TIMEOUT seconds without blocking indefinitely."
-  (let ((timed-out nil))
+after TIMEOUT seconds without blocking indefinitely.
+Optional QUIT-CHAR overrides the character returned on `quit'."
+  (let ((timed-out nil)
+        (fallback (or default-char ?n))
+        (on-quit (or quit-char default-char ?n)))
     (if (and (numberp timeout) (> timeout 0))
         (let* ((full-prompt
                 (format "%s [default %c in %gs]: "
                         (string-trim-right prompt "[: ]+")
-                        (or default-char ?n)
+                        fallback
                         timeout))
                (ans
                 (condition-case nil
                     (with-timeout (timeout
                                    (setq timed-out t)
-                                   (or default-char ?n))
+                                   fallback)
                       (read-char-choice full-prompt choices))
-                  (quit
-                   (or default-char ?n))
-                  (error
-                   (setq timed-out t)
-                   (or default-char ?n)))))
+                  (quit on-quit)
+                  (error fallback))))
           (cons ans timed-out))
       (cons (condition-case nil
                 (read-char-choice prompt choices)
-              (quit (or default-char ?n))
-              (error (or default-char ?n)))
+              (quit on-quit)
+              (error fallback))
             nil))))
 
 (defun ellama-tools--mandatory-effective-timeout (&optional timeout)
@@ -3307,7 +3307,8 @@ Return one of symbols `allow', `redact' or `block'."
                         tool-name)
                        '(?a ?r ?b ?y ?n ?v)
                        ellama-tools-confirm-timeout
-                       ?r))
+                       ?r
+                       ?b))
             ((or ?a ?y)
              (throw 'done 'allow))
             (?r
@@ -3318,19 +3319,25 @@ Return one of symbols `allow', `redact' or `block'."
             (_
              (throw 'done 'block))))))))
 
+(defun ellama-tools--dlp-try-redact-from-scan (scan text)
+  "Return redacted string for warn SCAN on TEXT, or nil when unsafe.
+Fail closed (return nil) when SCAN was truncated so unscanned tail bytes
+are never leaked; apply finding spans against `:prepared-text' when present
+so CRLF, zero-width, and NFKC inputs redact cleanly without blocking."
+  (let* ((ctx (plist-get scan :context))
+         (truncated (and (plistp ctx) (plist-get ctx :truncated)))
+         (findings (plist-get scan :findings))
+         (target-text (or (plist-get scan :prepared-text) text)))
+    (when (and (not truncated) findings (stringp target-text))
+      (condition-case nil
+          (ellama-tools-dlp--apply-redaction target-text findings)
+        (error nil)))))
+
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
   "Return best-effort redaction for warn SCAN on TEXT from TOOL-NAME."
-  (let ((verdict (plist-get scan :verdict))
-        (findings (plist-get scan :findings))
-        (target-text (or (plist-get scan :prepared-text) text)))
-    (condition-case nil
-        (if findings
-            (ellama-tools-dlp--apply-redaction target-text findings)
-          (or (plist-get verdict :message)
-              (format "DLP blocked output for tool %s" tool-name)))
-      (error
-       (or (plist-get verdict :message)
-           (format "DLP blocked output for tool %s" tool-name))))))
+  (or (ellama-tools--dlp-try-redact-from-scan scan text)
+      (plist-get (plist-get scan :verdict) :message)
+      (format "DLP blocked output for tool %s" tool-name)))
 
 (defun ellama-tools--dlp-wrap-output-callback
     (tool-name callback &optional output-context tool-metadata)
@@ -6957,22 +6964,33 @@ Escalates to `SIGTERM' and `SIGKILL' if the process stays alive."
    ellama-tools--processes))
 
 (defun ellama-tools--stop-process-entry-immediately (entry)
-  "Stop process ENTRY synchronously without scheduling escalation timers."
+  "Stop process ENTRY synchronously without firing sentinels or timers."
   (ellama-tools--cancel-process-stop-timers entry)
+  (when (plistp entry)
+    (dolist (waiter (plist-get entry :waiters))
+      (when (plistp waiter)
+        (plist-put waiter :done t)
+        (when-let* ((timer (plist-get waiter :timer)))
+          (ignore-errors (cancel-timer timer)))))
+    (plist-put entry :waiters nil))
   (let ((proc (plist-get entry :process)))
     (when (and (processp proc) (process-live-p proc))
+      (ignore-errors (set-process-sentinel proc nil))
+      (ignore-errors (set-process-filter proc nil))
       (ignore-errors (ellama-tools--process-signal-group proc 'SIGTERM))
       (when (process-live-p proc)
         (ignore-errors (delete-process proc))))))
 
 (defun ellama-tools--cleanup-all-processes-on-exit ()
   "Stop all active and managed processes synchronously on Emacs exit."
-  (dolist (entry ellama-tools--active-shell-commands)
-    (ellama-tools--stop-process-entry-immediately entry))
-  (maphash
-   (lambda (_id entry)
-     (ellama-tools--stop-process-entry-immediately entry))
-   ellama-tools--processes))
+  (let ((fg-entries (copy-sequence ellama-tools--active-shell-commands))
+        (bg-entries nil))
+    (maphash (lambda (_id entry) (push entry bg-entries))
+             ellama-tools--processes)
+    (dolist (entry fg-entries)
+      (ellama-tools--stop-process-entry-immediately entry))
+    (dolist (entry bg-entries)
+      (ellama-tools--stop-process-entry-immediately entry))))
 
 (add-hook 'kill-emacs-hook #'ellama-tools--cleanup-all-processes-on-exit)
 
@@ -8766,13 +8784,11 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                        (pcase ellama-tools-dlp-output-warn-behavior
                          ('allow raw-text)
                          ('redact
-                          (if findings
-                              (ellama-tools--dlp-redact-output-from-scan
-                               scan raw-text "task_from_template")
-                            (error "%s"
-                                   (ellama-tools--task-template-error
-                                    (or (plist-get verdict :message)
-                                        "DLP blocked task template content")))))
+                          (or (ellama-tools--dlp-try-redact-from-scan scan raw-text)
+                              (error "%s"
+                                     (ellama-tools--task-template-error
+                                      (or (plist-get verdict :message)
+                                          "DLP blocked task template content")))))
                          ('block
                           (error "%s"
                                  (ellama-tools--task-template-error
@@ -8786,13 +8802,11 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                                   findings)
                             ('allow raw-text)
                             ('redact
-                             (if findings
-                                 (ellama-tools--dlp-redact-output-from-scan
-                                  scan raw-text "task_from_template")
-                               (error "%s"
-                                      (ellama-tools--task-template-error
-                                       (or (plist-get verdict :message)
-                                           "DLP blocked task template content")))))
+                             (or (ellama-tools--dlp-try-redact-from-scan scan raw-text)
+                                 (error "%s"
+                                        (ellama-tools--task-template-error
+                                         (or (plist-get verdict :message)
+                                             "DLP blocked task template content")))))
                             (_
                              (error "%s"
                                     (ellama-tools--task-template-error
