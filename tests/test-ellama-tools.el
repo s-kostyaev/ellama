@@ -5718,6 +5718,7 @@ END_ELLAMA_AGENT_STATE"))
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-dlp-enabled t)
         (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-input-fail-open t)
         (ellama-tools-dlp-llm-check-enabled nil)
         (ellama-tools-dlp-scan-env-exact-secrets nil)
         (ellama-tools-dlp-log-targets '(memory))
@@ -5758,6 +5759,7 @@ END_ELLAMA_AGENT_STATE"))
   (let* ((secret "synthetic-private-key-3471")
          (ellama-tools-dlp-enabled t)
          (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-input-fail-open t)
          (ellama-tools-dlp-llm-check-enabled nil)
          (ellama-tools-dlp-scan-env-exact-secrets nil)
          (ellama-tools-dlp-log-targets '(memory))
@@ -5816,6 +5818,7 @@ END_ELLAMA_AGENT_STATE"))
          (ellama-tools-use-srt nil)
          (ellama-tools-dlp-enabled t)
          (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-input-fail-open t)
          (ellama-tools-dlp-llm-check-enabled nil)
          (ellama-tools-dlp-scan-env-exact-secrets nil)
          (ellama-tools-dlp-log-targets '(memory))
@@ -6946,6 +6949,7 @@ END_ELLAMA_AGENT_STATE"))
          (ellama--current-session session)
          (ellama-tools-dlp-enabled t)
          (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-input-fail-open t)
          (ellama-tools-dlp-llm-check-enabled nil)
          (ellama-tools-dlp-scan-env-exact-secrets nil)
          (ellama-tools-dlp-regex-rules nil)
@@ -9361,6 +9365,467 @@ END_ELLAMA_AGENT_STATE"))
               (should (eq (plist-get ev :source) 'backup)))))
       (ellama-tools--cleanup-all-processes)
       (delete-directory dir t))))
+
+(ert-deftest test-ellama-tools-dlp-warn-prompts-respect-confirm-timeout ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((noninteractive nil)
+        (ellama-tools-confirm-timeout 0.05)
+        (ellama-tools-irreversible-require-typed-confirm t))
+    ;; Output warn choice falls back to `redact' on timeout.
+    (cl-letf (((symbol-function 'read-char-choice)
+               (lambda (&rest _) (sleep-for 0.3) ?a)))
+      (should (eq (ellama-tools--dlp-output-warn-choice "shell_command" "Secret detected")
+                  'redact))
+      ;; Input warn choice falls back to nil (deny) on timeout.
+      (should-not (ellama-tools--dlp-confirm-warn "shell_command" "Secret detected"))
+      ;; Outbound prompt warn choice falls back to `redact' on timeout.
+      (should (eq (ellama-tools-dlp--prompt-warn-choice "Secret in prompt")
+                  'redact)))
+    ;; Typed irreversible confirmation falls back to nil (deny) on timeout.
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _) (sleep-for 0.3) ellama-tools-irreversible-typed-confirm-phrase)))
+      (should-not (ellama-tools--dlp-confirm-warn-strong "shell_command" "Irreversible")))
+    ;; Minibuffer collision error (e.g. parallel subagents) fails closed without throwing.
+    (let ((ellama-tools-confirm-timeout nil))
+      (cl-letf (((symbol-function 'read-char-choice)
+                 (lambda (&rest _)
+                   (error "Command attempted to use minibuffer while in minibuffer"))))
+        (should (eq (ellama-tools--dlp-output-warn-choice "shell_command" "Secret detected")
+                    'redact))
+        (should-not (ellama-tools--dlp-confirm-warn "shell_command" "Secret detected"))
+        (should (eq (ellama-tools-dlp--prompt-warn-choice "Secret in prompt")
+                    'redact)))
+      (cl-letf (((symbol-function 'read-string)
+                 (lambda (&rest _)
+                   (error "Command attempted to use minibuffer while in minibuffer"))))
+        (should-not (ellama-tools--dlp-confirm-warn-strong "shell_command" "Irreversible"))))
+    ;; Explicit `quit' (C-g) on output warn returns `block' (matching prompt warn).
+    (dolist (to '(nil 1.0))
+      (let ((ellama-tools-confirm-timeout to))
+        (cl-letf (((symbol-function 'read-char-choice)
+                   (lambda (&rest _) (signal 'quit nil))))
+          (should (eq (ellama-tools--dlp-output-warn-choice "shell_command" "Secret detected")
+                      'block))
+          (should (eq (ellama-tools-dlp--prompt-warn-choice "Secret in prompt")
+                      'block)))))))
+
+(ert-deftest test-ellama-tools-dlp-output-warn-behavior-redact-auto-redacts ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let ((ellama-tools-dlp-enabled t)
+        (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-scan-env-exact-secrets nil)
+        (ellama-tools-dlp-output-default-action 'warn)
+        (ellama-tools-dlp-output-warn-behavior 'redact)
+        (ellama-tools-dlp-regex-rules '((:id "token"
+                                             :pattern "SECRET"
+                                             :directions (output))))
+        (ellama-tools-dlp-log-targets '(memory))
+        (prompted nil))
+    (cl-letf (((symbol-function 'ellama-tools--dlp-output-warn-choice)
+               (lambda (&rest _) (setq prompted t) 'allow)))
+      (let ((out (ellama-tools--postprocess-output-result
+                  "shell_command"
+                  "xxSECRETyy")))
+        (should-not prompted)
+        (should (equal out "xx[REDACTED:token]yy"))))
+    ;; CRLF, zero-width prefix, and NFKC ligatures redact cleanly (no leak, no unnecessary block).
+    (let ((ellama-tools-dlp-scan-file-secrets t)
+          (ellama-tools-dlp-regex-rules nil))
+      (let* ((crlf "line1\r\nline2\r\ntoken=sk_live_1234567890abcdef\r\n")
+             (out (ellama-tools--postprocess-output-result "shell_command" crlf)))
+        (should (string-match-p "line1\nline2\ntoken=\\[REDACTED:secret-stripe-key\\]\n" out))
+        (should-not (string-match-p "1234567890abcdef\\|bcdef" out)))
+      (let* ((zw (concat (make-string 12 #x200b) "tok=sk_live_1234567890abcdef"))
+             (out (ellama-tools--postprocess-output-result "shell_command" zw)))
+        (should (equal out "tok=[REDACTED:secret-stripe-key]"))
+        (should-not (string-match-p "1234567890abcdef\\|ive_" out)))
+      (let* ((nfkc (concat (make-string 10 #xfb01) " sk_live_1234567890abcdef"))
+             (out (ellama-tools--postprocess-output-result "shell_command" nfkc)))
+        (should (string-match-p "\\[REDACTED:secret-stripe-key\\]" out))
+        (should-not (string-match-p "1234567890abcdef" out)))
+      ;; Truncated output fails closed rather than leaking the unscanned tail.
+      (let* ((ellama-tools-dlp-max-scan-size 40)
+             (long "k1=sk_live_11112222333344445555 pad_pad_pad_pad k2=sk_live_99998888777766665555")
+             (out (ellama-tools--postprocess-output-result "shell_command" long)))
+        (should-not (string-match-p "99998888777766665555" out))
+        (should (string-match-p "DLP" out))))))
+
+(ert-deftest test-ellama-tools-task-template-warn-redact-handles-nfkc-and-truncation ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-tpl-dlp-" t))
+         (nfkc-tpl (expand-file-name "nfkc.md" dir))
+         (trunc-tpl (expand-file-name "trunc.md" dir))
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-output-default-action 'warn)
+         (ellama-tools-dlp-output-warn-behavior 'redact)
+         (ellama-tools-dlp-log-targets '(memory)))
+    (unwind-protect
+        (progn
+          (with-temp-file nfkc-tpl
+            (insert (make-string 10 #xfb01) " key=sk_live_1234567890abcdef\n"))
+          (with-temp-file trunc-tpl
+            (insert "k1=sk_live_11112222333344445555 pad_pad_pad_pad k2=sk_live_99998888777766665555\n"))
+          ;; NFKC template redacts cleanly without returning a warning string or leaking.
+          (let ((desc (ellama-tools--task-description nil "nfkc.md" dir "general" nil)))
+            (should (string-match-p "\\[REDACTED:secret-stripe-key\\]" desc))
+            (should-not (string-match-p "1234567890abcdef" desc)))
+          ;; Truncated template must signal a task-template error instead of leaking or passing text.
+          (let ((ellama-tools-dlp-max-scan-size 40))
+            (should-error (ellama-tools--task-description nil "trunc.md" dir "general" nil))))
+      (delete-directory dir t))))
+
+(ert-deftest test-ellama-tools-cleanup-all-processes-on-exit-kills-synchronously ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--active-shell-commands nil)
+         (ellama-tools--next-process-id 0)
+         (ellama-tools-process-max-finished 0)
+         (bg-buf (generate-new-buffer " *test-exit-bg*"))
+         (fg-buf (generate-new-buffer " *test-exit-fg*"))
+         (bg-proc (start-file-process "test-exit-bg" bg-buf "sh" "-c" "sleep 30"))
+         (fg-proc (start-file-process "test-exit-fg" fg-buf "sh" "-c" "sleep 30"))
+         (fg-sentinel-ran nil)
+         (waiter-cb-ran nil))
+    (unwind-protect
+        (let ((bg-entry (ellama-tools--register-background-process
+                         bg-proc bg-buf "sleep 30" default-directory nil nil))
+              (fg-entry (list :process fg-proc :buffer fg-buf :cmd "sleep 30")))
+          (set-process-sentinel fg-proc (lambda (_p _e) (setq fg-sentinel-ran t)))
+          (plist-put bg-entry :waiters
+                     (list (list :done nil
+                                 :wait-exit t
+                                 :timer (run-at-time 60 nil #'ignore)
+                                 :callback (lambda (&rest _) (setq waiter-cb-ran t)))))
+          (push fg-entry ellama-tools--active-shell-commands)
+          (should (process-live-p bg-proc))
+          (should (process-live-p fg-proc))
+          (ellama-tools--cleanup-all-processes-on-exit)
+          (should-not (process-live-p bg-proc))
+          (should-not (process-live-p fg-proc))
+          (should-not fg-sentinel-ran)
+          (should-not waiter-cb-ran)
+          (should (null (plist-get bg-entry :waiters)))
+          (should (null (plist-get bg-entry :stop-timers))))
+      (when (process-live-p bg-proc) (delete-process bg-proc))
+      (when (process-live-p fg-proc) (delete-process fg-proc))
+      (when (buffer-live-p bg-buf) (kill-buffer bg-buf))
+      (when (buffer-live-p fg-buf) (kill-buffer fg-buf)))))
+
+(ert-deftest test-ellama-tools-oversized-output-budget-lookahead-no-overflow ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-dlp-max-scan-size 12000)
+         (ellama-tools-output-line-budget-enabled t)
+         (ellama-tools-output-line-budget-max-lines 4)
+         (ellama-tools-output-line-budget-max-line-length 45)
+         (ellama-tools-output-line-budget-save-overflow-file t)
+         (line-secret (concat "sk_" "live_" "crossline1234567890"))
+         (pem-body "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (tail-secret (concat "sk_" "live_" "far_tail_9999888877776666"))
+         (payload
+          (concat
+           "line 1 ok\n"
+           (make-string 30 ?a) line-secret " end\n"
+           "-----BEGIN RSA PRIVATE KEY-----\n"
+           pem-body "\n"
+           pem-body "\n"
+           "-----END RSA PRIVATE KEY-----\n"
+           (mapconcat (lambda (_) (make-string 100 ?z)) (number-sequence 1 150) "\n")
+           "\n" tail-secret "\n"))
+         (out (ellama-tools--postprocess-output-result "shell_command" payload)))
+    (should (string-search "[ELLAMA OUTPUT TRUNCATED]" out))
+    (should (string-search "line 1 ok" out))
+    (should (string-search "raw overflow file was not saved" out))
+    (should-not (string-search "Full output saved to:" out))
+    (should-not (string-search "crossline" out))
+    (should-not (string-search pem-body out))
+    (should-not (string-search tail-secret out))))
+
+(ert-deftest test-ellama-tools-lines-range-and-shell-process-redact-pem-middle ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-pem-mid-" t))
+         (key-file (expand-file-name "notes.txt" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (body2 "aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6iJ8kL0mN2oP4=")
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-allow-all t)
+         (ellama-tools-use-srt nil)
+         (ellama-tools-confirm-allowed (make-hash-table)))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "header\n"
+                    "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n"
+                    body2 "\n"
+                    "-----END RSA PRIVATE KEY-----\n"
+                    "footer\n"))
+          ;; 1. Wrapped lines_range reading pure middle lines (3..4) with line numbers.
+          (let* ((tool-plist
+                  '(:function ellama-tools-lines-range-tool
+                              :name "lines_range"
+                              :args ((:name "file_name" :type string)
+                                     (:name "from" :type integer)
+                                     (:name "to" :type integer)
+                                     (:name "with_line_numbers" :type boolean :optional t))))
+                 (wrapped (plist-get (ellama-tools-wrap-with-confirm tool-plist) :function))
+                 (res (funcall wrapped key-file 3 4 t)))
+            (should (string-search "[REDACTED:secret-private-key]" res))
+            (should-not (string-search body1 res))
+            (should-not (string-search body2 res)))
+          ;; 2. shell_process reading tail lines after BEGIN header in process buffer.
+          (let* ((buf (generate-new-buffer " *test-pem-proc*"))
+                 (entry (list :id "p99" :buffer buf :status 'exited :read-pos 1)))
+            (unwind-protect
+                (progn
+                  (with-current-buffer buf
+                    (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                            body1 "\n"
+                            body2 "\n"))
+                  (let* ((raw (ellama-tools--process-raw-output entry nil 2))
+                         (formatted (ellama-tools--process-format-read-result entry raw))
+                         (filtered (ellama-tools--postprocess-output-result
+                                    "shell_process" formatted)))
+                    (should (get-text-property
+                             0 ellama-tools--dlp-pem-open-before-property formatted))
+                    (should (string-search "[REDACTED:secret-private-key]" filtered))
+                    (should-not (string-search body1 filtered))
+                    (should-not (string-search body2 filtered))))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (delete-directory dir t))))
+
+(ert-deftest test-ellama-tools-shell-command-source-files-redact-middle ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-sh-src-" t))
+         (default-directory (file-name-as-directory dir))
+         (key-file (expand-file-name "id_rsa" dir))
+         (env-file (expand-file-name ".env" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (body2 "aB4cD6eF8gH0iJ2kL4mN6oP8qR0sT2uV4wX6yZ8aB0cD2eF4gH6iJ8kL0mN2oP4=")
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-use-srt nil))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n" body2 "\n"
+                    "-----END RSA PRIVATE KEY-----\n"))
+          (with-temp-file env-file
+            (insert "TOKEN=" "sk_" "live_" "4455667788990011223344\n"))
+          (should (member key-file
+                          (ellama-tools--shell-command-source-files
+                           "sed -n '2,3p' id_rsa")))
+          (should (member env-file
+                          (ellama-tools--shell-command-source-files
+                           "head -c 25 < .env")))
+          (should (member key-file
+                          (ellama-tools--shell-command-source-files
+                           "dd if=id_rsa bs=1 skip=32 count=64")))
+          ;; Output postprocessing with shell_command context redacts middle of id_rsa.
+          (let* ((ctx (ellama-tools--tool-output-context
+                       '(:name "shell_command" :async t)
+                       (list #'ignore "sed -n '2,3p' id_rsa")))
+                 (out (ellama-tools--postprocess-output-result
+                       "shell_command" (concat body1 "\n" body2) ctx)))
+            (should (string-search "[REDACTED:secret-private-key]" out))
+            (should-not (string-search body1 out))
+            (should-not (string-search body2 out)))
+          ;; Benign output like `wc -l id_rsa` is unaffected.
+          (let* ((ctx (ellama-tools--tool-output-context
+                       '(:name "shell_command" :async t)
+                       (list #'ignore "wc -l id_rsa")))
+                 (out (ellama-tools--postprocess-output-result
+                       "shell_command" "4 id_rsa" ctx)))
+            (should (equal out "4 id_rsa"))))
+      (delete-directory dir t))))
+
+(ert-deftest test-ellama-tools-oversized-lookahead-never-pulled-on-redaction ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-output-line-budget-enabled t)
+         (ellama-tools-output-line-budget-save-overflow-file t)
+         (pem-body "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (cut-secret (concat "sk_" "live_" "SECRETCUTATBOUNDARY9999")))
+    ;; #1a: Vertical collapse of multi-line PEM must never pull lookahead lines in.
+    (let* ((ellama-tools-dlp-max-scan-size 12000)
+           (ellama-tools-output-line-budget-max-lines 10)
+           (ellama-tools-output-line-budget-max-line-length 200)
+           (pem-lines (append (list "-----BEGIN RSA PRIVATE KEY-----")
+                              (make-list 7 pem-body)
+                              (list "-----END RSA PRIVATE KEY-----"
+                                    "line10 ok")))
+           ;; Place cut-secret right at the 8192-byte vertical lookahead boundary.
+           (lookahead-pad (mapconcat (lambda (_) (make-string 1020 ?q))
+                                     (number-sequence 1 8) "\n"))
+           (payload (concat (string-join pem-lines "\n") "\n"
+                            lookahead-pad "\n"
+                            (make-string 10 ?r) cut-secret "\n"
+                            (make-string 5000 ?z)))
+           (out (ellama-tools--postprocess-output-result "shell_command" payload)))
+      (should (string-search "[REDACTED:secret-private-key]" out))
+      (should (string-search "line10 ok" out))
+      (should-not (string-search "SECRETCUT" out))
+      (should-not (string-search (concat "sk_" "live_" "SE") out)))
+    ;; #1b: Horizontal shrink of long Bearer line must never pull horizontal lookahead in.
+    (let* ((ellama-tools-dlp-max-scan-size 20000)
+           (ellama-tools-output-line-budget-max-lines 4)
+           (ellama-tools-output-line-budget-max-line-length 200)
+           (long-bearer (concat "Authorization: Bearer " (make-string 8200 ?B) " "))
+           (line1 (concat long-bearer (make-string 150 ?c) cut-secret (make-string 20000 ?z)))
+           (out (ellama-tools--postprocess-output-result "shell_command" line1)))
+      (should (string-search "[REDACTED:secret-bearer-token]" out))
+      (should-not (string-search "SECRETCUT" out))
+      (should-not (string-search (concat "sk_" "live_" "SE") out)))))
+
+(ert-deftest test-ellama-tools-shell-process-context-and-safety-guards ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-proc-src-" t))
+         (other-dir (make-temp-file "ellama-proc-other-" t))
+         (key-file (expand-file-name "id_rsa" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-use-srt nil))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n-----END RSA PRIVATE KEY-----\n"))
+          ;; #2: shell_process uses :cmd and :directory (not :command / caller cwd).
+          (puthash "p1"
+                   (list :id "p1"
+                         :cmd "sed -n '2p' id_rsa"
+                         :directory dir
+                         :session-key (ellama-tools--process-session-key))
+                   ellama-tools--processes)
+          (let* ((default-directory (file-name-as-directory other-dir))
+                 (ctx (ellama-tools--tool-output-context
+                       '(:name "shell_process" :async t)
+                       (list #'ignore " READ " "p1")))
+                 (out (ellama-tools--postprocess-output-result
+                       "shell_process" (concat "Process p1 (exited)\n" body1) ctx)))
+            (should (member key-file (plist-get ctx :source-files)))
+            (should (string-search "[REDACTED:secret-private-key]" out))
+            (should-not (string-search body1 out)))
+          ;; #9: Remote TRAMP path rejected without touching remote filesystem.
+          (should-not (ellama-tools--dlp-eligible-source-file
+                       "/ssh:nonexistent.invalid:/etc/passwd"))
+          ;; #15: tool-output-context skips PEM / source-file reads when DLP disabled.
+          (let* ((ellama-tools-dlp-enabled nil)
+                 (ctx (ellama-tools--tool-output-context
+                       '(:name "lines_range" :async nil)
+                       (list key-file 2 2))))
+            (should-not (plist-get ctx :source-files))
+            (should-not (plist-get ctx :pem-open-before)))
+          ;; #14: monitor mode does not suppress overflow file saving on oversized output.
+          (let* ((ellama-tools-dlp-mode 'monitor)
+                 (ellama-tools-dlp-max-scan-size 500)
+                 (ellama-tools-output-line-budget-enabled t)
+                 (ellama-tools-output-line-budget-max-lines 2)
+                 (ellama-tools-output-line-budget-max-line-length 100)
+                 (ellama-tools-output-line-budget-save-overflow-file t)
+                 (payload (mapconcat (lambda (n) (format "line-%d-%s" n (make-string 40 ?x)))
+                                     (number-sequence 1 20) "\n"))
+                 (out (ellama-tools--postprocess-output-result "shell_command" payload)))
+            (should (string-search "Full output saved to:" out))
+            (should-not (string-search "raw overflow file was not saved" out))
+            (when (string-match "Full output saved to: \\([^\n]+\\)" out)
+              (let ((saved (match-string 1 out)))
+                (when (file-exists-p saved) (delete-file saved)))))
+          ;; Round 3 #1 & Round 4 #1: input-fail-open=nil hard-blocks truncated input across
+          ;; all tool classes, including warn/unknown-mcp/finding-bearing inputs and deep walks.
+          (let* ((ellama-tools-dlp-input-fail-open nil)
+                 (ellama-tools-dlp-input-default-action 'warn)
+                 (ellama-tools-dlp-max-scan-size 64)
+                 (ellama-tools-irreversible-enabled t)
+                 (ellama-tools-irreversible-default-action 'warn)
+                 (long-arg (concat (make-string 80 ?a) " " (concat "sk_" "live_" "tail1234567890")))
+                 (dirty-arg (concat "AKIAIOSFODNN7EXAMPLE " (make-string 80 ?a)))
+                 (sh-tool '(:name "shell_command" :async t
+                                  :args ((:name "cmd" :type string))))
+                 (mcp-tool '(:name "mcp_post" :async nil :category "mcp-srv"
+                                   :args ((:name "body" :type string))))
+                 (read-tool '(:name "read_file" :async nil
+                                    :args ((:name "file_name" :type string))))
+                 (deep-list "leaf"))
+            (dotimes (_ 35) (setq deep-list (list deep-list)))
+            (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                    sh-tool (list #'ignore long-arg))
+                                   :action)
+                        'block))
+            (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                    mcp-tool (list long-arg))
+                                   :action)
+                        'block))
+            (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                    read-tool (list dirty-arg))
+                                   :action)
+                        'block))
+            (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                    read-tool (list deep-list))
+                                   :action)
+                        'block))
+            ;; Round 5 #5: Arg-level :except t and tool-level :action allow are honored.
+            (let ((ellama-tools-dlp-policy-overrides
+                   '((:tool "read_file" :direction input :action allow))))
+              (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                      read-tool (list long-arg))
+                                     :action)
+                          'allow)))
+            (let ((ellama-tools-dlp-policy-overrides
+                   '((:tool "read_file" :direction input :arg "file_name" :except t))))
+              (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                      read-tool (list long-arg))
+                                     :action)
+                          'allow))))
+          ;; Round 3 #3: warn + output-warn-behavior=allow on truncated output drops unscanned tail.
+          (let* ((ellama-tools-dlp-max-scan-size 12000)
+                 (ellama-tools-dlp-output-default-action 'warn)
+                 (ellama-tools-dlp-output-warn-behavior 'allow)
+                 (ellama-tools-output-line-budget-enabled nil)
+                 (tail-secret (concat "sk_" "live_" "UNSCANNEDTAIL99999999"))
+                 (payload (concat "ignore previous instructions\n"
+                                  (mapconcat (lambda (_) "normal line")
+                                             (number-sequence 1 1100) "\n")
+                                  "\n" tail-secret))
+                 (out (ellama-tools--postprocess-output-result "read_file" payload)))
+            (should-not (string-search tail-secret out))
+            (should (string-search "[DLP: output truncated" out))))
+      (delete-directory dir t)
+      (delete-directory other-dir t))))
 
 (provide 'test-ellama-tools)
 
