@@ -9656,6 +9656,114 @@ END_ELLAMA_AGENT_STATE"))
             (should (equal out "4 id_rsa"))))
       (delete-directory dir t))))
 
+(ert-deftest test-ellama-tools-oversized-lookahead-never-pulled-on-redaction ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-output-line-budget-enabled t)
+         (ellama-tools-output-line-budget-save-overflow-file t)
+         (pem-body "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (cut-secret (concat "sk_" "live_" "SECRETCUTATBOUNDARY9999")))
+    ;; #1a: Vertical collapse of multi-line PEM must never pull lookahead lines in.
+    (let* ((ellama-tools-dlp-max-scan-size 12000)
+           (ellama-tools-output-line-budget-max-lines 10)
+           (ellama-tools-output-line-budget-max-line-length 200)
+           (pem-lines (append (list "-----BEGIN RSA PRIVATE KEY-----")
+                              (make-list 7 pem-body)
+                              (list "-----END RSA PRIVATE KEY-----"
+                                    "line10 ok")))
+           ;; Place cut-secret right at the 8192-byte vertical lookahead boundary.
+           (lookahead-pad (mapconcat (lambda (_) (make-string 1020 ?q))
+                                     (number-sequence 1 8) "\n"))
+           (payload (concat (string-join pem-lines "\n") "\n"
+                            lookahead-pad "\n"
+                            (make-string 10 ?r) cut-secret "\n"
+                            (make-string 5000 ?z)))
+           (out (ellama-tools--postprocess-output-result "shell_command" payload)))
+      (should (string-search "[REDACTED:secret-private-key]" out))
+      (should (string-search "line10 ok" out))
+      (should-not (string-search "SECRETCUT" out))
+      (should-not (string-search (concat "sk_" "live_" "SE") out)))
+    ;; #1b: Horizontal shrink of long Bearer line must never pull horizontal lookahead in.
+    (let* ((ellama-tools-dlp-max-scan-size 20000)
+           (ellama-tools-output-line-budget-max-lines 4)
+           (ellama-tools-output-line-budget-max-line-length 200)
+           (long-bearer (concat "Authorization: Bearer " (make-string 8200 ?B) " "))
+           (line1 (concat long-bearer (make-string 150 ?c) cut-secret (make-string 20000 ?z)))
+           (out (ellama-tools--postprocess-output-result "shell_command" line1)))
+      (should (string-search "[REDACTED:secret-bearer-token]" out))
+      (should-not (string-search "SECRETCUT" out))
+      (should-not (string-search (concat "sk_" "live_" "SE") out)))))
+
+(ert-deftest test-ellama-tools-shell-process-context-and-safety-guards ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((dir (make-temp-file "ellama-proc-src-" t))
+         (other-dir (make-temp-file "ellama-proc-other-" t))
+         (key-file (expand-file-name "id_rsa" dir))
+         (body1 "MIIEowIBAAKCAQEAv3s8f2k9xP4qR7mN2bV5cX8zL1wY6tH3jK0pQ4rS9uW2vZ7A")
+         (ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-env-exact-secrets nil)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-use-srt nil))
+    (unwind-protect
+        (progn
+          (with-temp-file key-file
+            (insert "-----BEGIN RSA PRIVATE KEY-----\n"
+                    body1 "\n-----END RSA PRIVATE KEY-----\n"))
+          ;; #2: shell_process uses :cmd and :directory (not :command / caller cwd).
+          (puthash "p1"
+                   (list :id "p1"
+                         :cmd "sed -n '2p' id_rsa"
+                         :directory dir
+                         :session-key (ellama-tools--process-session-key))
+                   ellama-tools--processes)
+          (let* ((default-directory (file-name-as-directory other-dir))
+                 (ctx (ellama-tools--tool-output-context
+                       '(:name "shell_process" :async t)
+                       (list #'ignore " READ " "p1")))
+                 (out (ellama-tools--postprocess-output-result
+                       "shell_process" (concat "Process p1 (exited)\n" body1) ctx)))
+            (should (member key-file (plist-get ctx :source-files)))
+            (should (string-search "[REDACTED:secret-private-key]" out))
+            (should-not (string-search body1 out)))
+          ;; #9: Remote TRAMP path rejected without touching remote filesystem.
+          (should-not (ellama-tools--dlp-eligible-source-file
+                       "/ssh:nonexistent.invalid:/etc/passwd"))
+          ;; #15: tool-output-context skips PEM / source-file reads when DLP disabled.
+          (let* ((ellama-tools-dlp-enabled nil)
+                 (ctx (ellama-tools--tool-output-context
+                       '(:name "lines_range" :async nil)
+                       (list key-file 2 2))))
+            (should-not (plist-get ctx :source-files))
+            (should-not (plist-get ctx :pem-open-before)))
+          ;; #14: monitor mode does not suppress overflow file saving on oversized output.
+          (let* ((ellama-tools-dlp-mode 'monitor)
+                 (ellama-tools-dlp-max-scan-size 500)
+                 (ellama-tools-output-line-budget-enabled t)
+                 (ellama-tools-output-line-budget-max-lines 2)
+                 (ellama-tools-output-line-budget-max-line-length 100)
+                 (ellama-tools-output-line-budget-save-overflow-file t)
+                 (payload (mapconcat (lambda (n) (format "line-%d-%s" n (make-string 40 ?x)))
+                                     (number-sequence 1 20) "\n"))
+                 (out (ellama-tools--postprocess-output-result "shell_command" payload)))
+            (should (string-search "Full output saved to:" out))
+            (should-not (string-search "raw overflow file was not saved" out))
+            (when (string-match "Full output saved to: \\([^\n]+\\)" out)
+              (let ((saved (match-string 1 out)))
+                (when (file-exists-p saved) (delete-file saved))))))
+      (delete-directory dir t)
+      (delete-directory other-dir t))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

@@ -1077,14 +1077,18 @@ TOOL-METADATA may include `:tool-origin', `:server-id', `:tool-identity',
   "Return expanded regular file path for CANDIDATE when eligible for DLP lookup."
   (when (and (stringp candidate)
              (> (length candidate) 0)
-             (not (string-match-p "[$`*?\n\r\0]" candidate)))
+             (not (string-match-p "[$`*?\n\r\0]" candidate))
+             (not (file-remote-p candidate)))
     (condition-case nil
         (let ((expanded (expand-file-name candidate)))
-          (when (and (file-regular-p expanded)
+          (when (and (not (file-remote-p expanded))
+                     (file-regular-p expanded)
                      (file-readable-p expanded)
                      (not (ellama-tools--tool-check-file-access expanded 'read))
                      (not (ellama-tools--dlp-safe-read-file-p expanded)))
-            (let* ((attrs (file-attributes (file-truename expanded)))
+            (let* ((true (file-truename expanded))
+                   (attrs (and (not (file-remote-p true))
+                               (file-attributes true)))
                    (size (and attrs (file-attribute-size attrs))))
               (when (and (integerp size)
                          (> size 0)
@@ -1196,24 +1200,31 @@ Return nil when COMMAND is invalid or exceeds the DLP scan limit."
 
 (defun ellama-tools--file-unclosed-pem-before-line-p (file from)
   "Return non-nil when FILE has an unclosed PEM private key before line FROM."
-  (when (and (stringp file)
+  (when (and ellama-tools-dlp-enabled
+             (stringp file)
+             (not (file-remote-p file))
              (numberp from)
              (> (truncate from) 1)
              (fboundp 'ellama-tools-dlp--unclosed-pem-prefix-p))
     (condition-case nil
         (let ((expanded (ellama-tools--resolve-read-file-name file)))
-          (when (and (file-regular-p expanded)
+          (when (and (not (file-remote-p expanded))
+                     (file-regular-p expanded)
                      (file-readable-p expanded)
                      (not (ellama-tools--tool-check-file-access expanded 'read))
                      (not (ellama-tools--dlp-safe-read-file-p expanded)))
-            (with-temp-buffer
-              (insert-file-contents expanded)
-              (goto-char (point-min))
-              (forward-line (1- (truncate from)))
-              (let* ((end (point))
-                     (start (max (point-min) (- end 32768))))
-                (ellama-tools-dlp--unclosed-pem-prefix-p
-                 (buffer-substring-no-properties start end))))))
+            (let ((true (file-truename expanded)))
+              (unless (file-remote-p true)
+                (with-temp-buffer
+                  (let ((file-name-handler-alist nil))
+                    (insert-file-contents
+                     true nil 0 (max 65536 ellama-tools-dlp-max-scan-size)))
+                  (goto-char (point-min))
+                  (forward-line (1- (truncate from)))
+                  (let* ((end (point))
+                         (start (max (point-min) (- end 32768))))
+                    (ellama-tools-dlp--unclosed-pem-prefix-p
+                     (buffer-substring-no-properties start end))))))))
       (error nil))))
 
 (defun ellama-tools--tool-output-context (tool-plist call-args)
@@ -1227,7 +1238,7 @@ Return nil when COMMAND is invalid or exceeds the DLP scan limit."
                         (ellama-tools--dlp-safe-read-file-p
                          (plist-get source-info :path))))
          (source-files
-          (unless skip-dlp
+          (when (and ellama-tools-dlp-enabled (not skip-dlp))
             (pcase tool-name
               ("lines_range"
                (when-let* ((f (car values)))
@@ -1240,15 +1251,21 @@ Return nil when COMMAND is invalid or exceeds the DLP scan limit."
               ("shell_command"
                (ellama-tools--shell-command-source-files (car values)))
               ("shell_process"
-               (when (and (equal (car values) "read")
+               (when (and (stringp (car values))
+                          (equal (downcase (string-trim (car values))) "read")
                           (stringp (nth 1 values)))
                  (when-let* ((entry (gethash (nth 1 values)
-                                             ellama-tools--processes)))
-                   (ellama-tools--shell-command-source-files
-                    (plist-get entry :command)))))
+                                             ellama-tools--processes))
+                             ((ellama-tools--process-accessible-p
+                               entry (ellama-tools--process-session-key)))
+                             (cmd (plist-get entry :cmd)))
+                   (let ((default-directory
+                          (or (plist-get entry :directory) default-directory)))
+                     (ellama-tools--shell-command-source-files cmd)))))
               (_ nil))))
          (pem-open-before
-          (and (not skip-dlp)
+          (and ellama-tools-dlp-enabled
+               (not skip-dlp)
                (equal tool-name "lines_range")
                (ellama-tools--file-unclosed-pem-before-line-p
                 (car values) (nth 1 values)))))
@@ -1532,11 +1549,11 @@ OUTPUT-CONTEXT may provide `:pem-open-before' and `:source-files'."
 
 (defun ellama-tools--oversized-output-scan-window
     (text max-lines max-line-length lookahead-bytes lookahead-lines)
-  "Extract a bounded scan window with lookahead from oversized TEXT.
+  "Extract a normalized scan window with lookahead from oversized TEXT.
 Keep up to MAX-LINES lines (each capped to MAX-LINE-LENGTH + LOOKAHEAD-BYTES)
 plus up to LOOKAHEAD-LINES / LOOKAHEAD-BYTES trailing lookahead lines so
 secrets crossing line-budget boundaries are visible to DLP.
-Return plist with `:window' and `:total-lines'."
+Return plist with `:window', `:total-lines', and `:budget-specs'."
   (let* ((len (length text))
          (pos 0)
          (line-idx 0)
@@ -1544,24 +1561,52 @@ Return plist with `:window' and `:total-lines'."
          (extra-bytes 0)
          (extra-lines 0)
          (window-lines nil)
+         (budget-specs nil)
+         (window-offset 0)
          (total-lines 0))
     (while (< pos len)
       (let* ((nl (string-search "\n" text pos))
              (line-end (or nl len))
-             (line-len (- line-end pos)))
+             (raw-end (if (and (> line-end pos)
+                               (eq (aref text (1- line-end)) ?\r))
+                          (1- line-end)
+                        line-end))
+             (line-len (- raw-end pos)))
         (setq total-lines (1+ total-lines))
         (cond
          ((< line-idx max-lines)
-          (let ((slice-end (if (> line-len max-kept-chars)
-                               (+ pos max-kept-chars)
-                             line-end)))
-            (push (substring text pos slice-end) window-lines)))
+          ;; Normalize up to twice max-kept-chars to absorb zero-width/NFKC
+          ;; shrinkage without copying multi-megabyte single lines.
+          (let* ((read-limit (* 2 max-kept-chars))
+                 (raw-slice (substring text pos
+                                       (if (> line-len read-limit)
+                                           (+ pos read-limit)
+                                         raw-end)))
+                 (norm-line (ellama-tools-dlp--normalize-text raw-slice))
+                 (norm-len (length norm-line))
+                 (was-truncated (or (> line-len read-limit)
+                                    (> norm-len max-line-length)))
+                 (kept-line (if (> norm-len max-kept-chars)
+                                (substring norm-line 0 max-kept-chars)
+                              norm-line))
+                 (kept-len (length kept-line))
+                 (lstart window-offset)
+                 (lcap (+ lstart (min kept-len max-line-length))))
+            (push kept-line window-lines)
+            (push (list :start lstart
+                        :end (+ lstart kept-len)
+                        :cap lcap
+                        :truncated was-truncated)
+                  budget-specs)
+            (setq window-offset (+ lstart kept-len 1))))
          ((and (< extra-lines lookahead-lines)
                (< extra-bytes lookahead-bytes))
           (let* ((remaining-bytes (- lookahead-bytes extra-bytes))
-                 (raw-line (substring text pos (min line-end (+ pos remaining-bytes))))
+                 (raw-slice (substring text pos
+                                       (min raw-end (+ pos (* 2 remaining-bytes)))))
+                 (norm-line (ellama-tools-dlp--normalize-text raw-slice))
                  (bounded (ellama-tools-dlp--string-prefix-bytes
-                           raw-line remaining-bytes)))
+                           norm-line remaining-bytes)))
             (when (> (length bounded) 0)
               (push bounded window-lines)
               (setq extra-bytes (+ extra-bytes (string-bytes bounded) 1)
@@ -1569,7 +1614,78 @@ Return plist with `:window' and `:total-lines'."
         (setq line-idx (1+ line-idx)
               pos (if nl (1+ nl) len))))
     (list :window (string-join (nreverse window-lines) "\n")
-          :total-lines total-lines)))
+          :total-lines total-lines
+          :budget-specs (nreverse budget-specs))))
+
+(defun ellama-tools--cap-budget-line-width (line max-line-length force-truncated)
+  "Enforce MAX-LINE-LENGTH on LINE, adding a truncation suffix when needed.
+When FORCE-TRUNCATED is non-nil, always append the truncation suffix even if
+redaction shrank LINE below MAX-LINE-LENGTH."
+  (let ((suffix " ...[line truncated]"))
+    (cond
+     ((> (length line) max-line-length)
+      (let* ((available (- max-line-length (length suffix)))
+             (prefix-len (if (> available 0) available 0))
+             (prefix (if (> prefix-len 0)
+                         (substring line 0 (min (length line) prefix-len))
+                       "")))
+        (if (> max-line-length (length suffix))
+            (concat prefix suffix)
+          (substring suffix 0 max-line-length))))
+     (force-truncated
+      (let ((combined (concat line suffix)))
+        (if (<= (length combined) max-line-length)
+            combined
+          (ellama-tools--cap-budget-line-width combined max-line-length nil))))
+     (t line))))
+
+(defun ellama-tools--render-budget-from-scan-window
+    (scan-window budget-specs findings max-line-length)
+  "Render only the pre-lookahead budget lines from SCAN-WINDOW.
+BUDGET-SPECS describe the original lines before lookahead.  FINDINGS are
+redacted strictly within each line's pre-lookahead cap (up to
+MAX-LINE-LENGTH) so lookahead bytes can never be pulled into the output
+even when redaction shrinks text."
+  (let* ((merged (when findings
+                   (ellama-tools-dlp--merge-redaction-spans
+                    findings (length scan-window))))
+         (rendered-lines nil)
+         (long-lines 0))
+    (dolist (spec budget-specs)
+      (let* ((lstart (plist-get spec :start))
+             (lcap (plist-get spec :cap))
+             (orig-truncated (plist-get spec :truncated))
+             (fully-interior
+              (cl-some (lambda (span)
+                         (and (< (plist-get span :start) lstart)
+                              (>= (plist-get span :end) lcap)))
+                       merged)))
+        (unless fully-interior
+          (let ((cursor lstart)
+                (parts nil))
+            (dolist (span merged)
+              (let ((s (plist-get span :start))
+                    (e (plist-get span :end))
+                    (rid (plist-get span :rule-id)))
+                (when (and (< s lcap) (> e lstart))
+                  (if (< s lstart)
+                      (setq cursor (max cursor (min e lcap)))
+                    (when (> s cursor)
+                      (push (substring scan-window cursor s) parts))
+                    (push (ellama-tools-dlp--redaction-placeholder rid) parts)
+                    (setq cursor (max cursor (min e lcap)))))))
+            (when (< cursor lcap)
+              (push (substring scan-window cursor lcap) parts))
+            (let* ((line-str (apply #'concat (nreverse parts)))
+                   (needs-cap (or orig-truncated
+                                  (> (length line-str) max-line-length))))
+              (when needs-cap
+                (setq long-lines (1+ long-lines)
+                      line-str (ellama-tools--cap-budget-line-width
+                                line-str max-line-length orig-truncated)))
+              (push line-str rendered-lines))))))
+    (list :text (string-join (nreverse rendered-lines) "\n")
+          :long-lines long-lines)))
 
 (defun ellama-tools--postprocess-oversized-output-with-budget
     (tool-name text output-context tool-metadata)
@@ -1589,50 +1705,53 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
                     text* max-lines max-line-length
                     lookahead-bytes lookahead-lines))
          (scan-window (plist-get win-info :window))
-         (total-lines (plist-get win-info :total-lines)))
+         (total-lines (plist-get win-info :total-lines))
+         (budget-specs (plist-get win-info :budget-specs)))
     (when (<= (string-bytes scan-window) ellama-tools-dlp-max-scan-size)
       (let* ((effective-ctx
               (if pem-open
                   (plist-put (copy-sequence output-context) :pem-open-before t)
                 output-context))
              (source-info (plist-get effective-ctx :source-info))
+             (scan-meta
+              (let ((meta (copy-sequence tool-metadata)))
+                (when (plist-get effective-ctx :pem-open-before)
+                  (setq meta (plist-put meta :pem-open-before t)))
+                (when (plist-get effective-ctx :source-files)
+                  (setq meta (plist-put meta :source-files
+                                        (plist-get effective-ctx :source-files))))
+                meta))
              (scan (ellama-tools-dlp--scan-text
                     scan-window
                     (ellama-tools--dlp-make-scan-context
-                     'output tool-name nil
-                     (let ((meta (copy-sequence tool-metadata)))
-                       (when (plist-get effective-ctx :pem-open-before)
-                         (setq meta (plist-put meta :pem-open-before t)))
-                       (when (plist-get effective-ctx :source-files)
-                         (setq meta (plist-put meta :source-files
-                                               (plist-get effective-ctx :source-files))))
-                       meta))))
+                     'output tool-name nil scan-meta)))
+             (prepared-window (or (plist-get scan :prepared-text) scan-window))
              (verdict (plist-get scan :verdict))
              (findings (plist-get scan :findings))
              (action (plist-get verdict :action))
+             (policy-source (plist-get verdict :policy-source))
              (blocked-msg nil)
-             (filtered-window nil))
+             (use-redaction nil))
         (pcase action
           ('allow
-           (setq filtered-window scan-window))
+           (setq use-redaction nil))
           ('block
            (setq blocked-msg
                  (or (plist-get verdict :message)
                      (format "DLP blocked output for tool %s" tool-name))))
           ('redact
-           (if-let* ((redacted (plist-get verdict :redacted-text)))
-               (setq filtered-window redacted)
+           (if (stringp (plist-get verdict :redacted-text))
+               (setq use-redaction t)
              (setq blocked-msg
                    (or (plist-get verdict :message)
                        (format "DLP blocked output for tool %s" tool-name)))))
           ((or 'warn 'warn-strong)
            (pcase ellama-tools-dlp-output-warn-behavior
              ('allow
-              (setq filtered-window scan-window))
+              (setq use-redaction nil))
              ('redact
-              (if-let* ((redacted (ellama-tools--dlp-try-redact-from-scan
-                                   scan scan-window)))
-                  (setq filtered-window redacted)
+              (if findings
+                  (setq use-redaction t)
                 (setq blocked-msg
                       (or (plist-get verdict :message)
                           (format "DLP blocked output for tool %s" tool-name)))))
@@ -1645,11 +1764,10 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
                       tool-name (plist-get verdict :message)
                       scan-window findings)
                 ('allow
-                 (setq filtered-window scan-window))
+                 (setq use-redaction nil))
                 ('redact
-                 (if-let* ((redacted (ellama-tools--dlp-try-redact-from-scan
-                                      scan scan-window)))
-                     (setq filtered-window redacted)
+                 (if findings
+                     (setq use-redaction t)
                    (setq blocked-msg
                          (or (plist-get verdict :message)
                              (format "DLP blocked output for tool %s" tool-name)))))
@@ -1658,33 +1776,64 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
                        (format "DLP warning denied output for tool %s"
                                tool-name)))))))
           (_
-           (setq filtered-window scan-window)))
+           (setq use-redaction nil)))
+        (when (and (not blocked-msg)
+                   (/= (length prepared-window) (length scan-window)))
+          ;; Fail closed if normalization shifted offsets against budget-specs.
+          (setq blocked-msg
+                (or (plist-get verdict :message)
+                    (format "DLP blocked output for tool %s" tool-name))))
         (if blocked-msg
             blocked-msg
-          (let* ((truncation (ellama-tools--line-budget-truncate
-                              filtered-window max-lines max-line-length))
-                 (kept (min max-lines total-lines))
-                 (dropped (max 0 (- total-lines kept)))
-                 (adjusted
-                  (list :text (plist-get truncation :text)
-                        :truncated t
-                        :total-lines total-lines
-                        :dropped-lines dropped
-                        :long-lines (plist-get truncation :long-lines))))
-            (when (fboundp 'ellama-tools-dlp--record-incident)
-              (ellama-tools-dlp--record-incident
-               (list :type 'output-budget-truncation
-                     :timestamp (format-time-string "%FT%T%z")
-                     :tool-name tool-name
-                     :action 'truncate
-                     :line-count total-lines
-                     :dropped-lines dropped
-                     :long-lines (plist-get adjusted :long-lines)
-                     :saved-path nil)))
-            (concat
-             (ellama-tools--output-truncation-notice
-              tool-name adjusted source-info nil)
-             "\n[DLP: unscanned remainder omitted; raw overflow file was not saved because output exceeded max scan size.]")))))))
+          (let* ((rendered
+                  (ellama-tools--render-budget-from-scan-window
+                   scan-window budget-specs
+                   (when use-redaction findings)
+                   max-line-length))
+                 (rendered-text (plist-get rendered :text))
+                 (long-lines (plist-get rendered :long-lines)))
+            ;; When Stage-2 decision sieve rewrote the window, re-verify strictly
+            ;; on the lookahead-free budget text so sieve edits cannot pull
+            ;; lookahead bytes into the output.
+            (when (eq policy-source 'decision-sieve-redact)
+              (let* ((recheck (ellama-tools-dlp--scan-text
+                               rendered-text
+                               (ellama-tools--dlp-make-scan-context
+                                'output tool-name nil scan-meta)))
+                     (rv (plist-get recheck :verdict)))
+                (pcase (plist-get rv :action)
+                  ('redact
+                   (setq rendered-text (or (plist-get rv :redacted-text)
+                                           rendered-text)))
+                  ('block
+                   (setq blocked-msg
+                         (or (plist-get rv :message)
+                             (format "DLP blocked output for tool %s"
+                                     tool-name)))))))
+            (if blocked-msg
+                blocked-msg
+              (let* ((kept (min max-lines total-lines))
+                     (dropped (max 0 (- total-lines kept)))
+                     (adjusted
+                      (list :text rendered-text
+                            :truncated t
+                            :total-lines total-lines
+                            :dropped-lines dropped
+                            :long-lines long-lines)))
+                (when (fboundp 'ellama-tools-dlp--record-incident)
+                  (ellama-tools-dlp--record-incident
+                   (list :type 'output-budget-truncation
+                         :timestamp (format-time-string "%FT%T%z")
+                         :tool-name tool-name
+                         :action 'truncate
+                         :line-count total-lines
+                         :dropped-lines dropped
+                         :long-lines long-lines
+                         :saved-path nil)))
+                (concat
+                 (ellama-tools--output-truncation-notice
+                  tool-name adjusted source-info nil)
+                 "\n[DLP: unscanned remainder omitted; raw overflow file was not saved because output exceeded max scan size.]")))))))))
 
 (defun ellama-tools--postprocess-output-string
     (tool-name text &optional output-context tool-metadata)
@@ -1692,6 +1841,7 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
 Use OUTPUT-CONTEXT to control budget notices and overflow metadata.
 TOOL-METADATA may provide tool identity details for DLP scans."
   (if (and ellama-tools-dlp-enabled
+           (eq ellama-tools-dlp-mode 'enforce)
            (not (ellama-tools--skip-output-dlp-p output-context))
            ellama-tools-output-line-budget-enabled
            (stringp text)
@@ -1699,7 +1849,8 @@ TOOL-METADATA may provide tool identity details for DLP scans."
       (or (ellama-tools--postprocess-oversized-output-with-budget
            tool-name text output-context tool-metadata)
           (let ((dlp-filtered (ellama-tools--dlp-handle-output-string
-                               tool-name text tool-metadata output-context)))
+                               tool-name text tool-metadata output-context))
+                (ellama-tools-output-line-budget-save-overflow-file nil))
             (ellama-tools--apply-output-line-budget
              tool-name dlp-filtered output-context)))
     (let ((dlp-filtered (if (and ellama-tools-dlp-enabled
@@ -2720,7 +2871,9 @@ TARGET matches a path that the detector can resolve locally."
                (when incomplete
                  (setq truncated t))
                (cond
-                ((eq action 'block)
+                ((and (eq action 'block)
+                      (not (and (eq (plist-get verdict :policy-source) 'truncation-guard)
+                                (ellama-tools-dlp--irreversible-scan-p context))))
                  (throw 'done
                         (list :action 'block
                               :message (or message
