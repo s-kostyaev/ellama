@@ -4068,5 +4068,150 @@
         (should-not (string-search "SuperSecret123" out))
         (should-not (string-search "tail" out))))))
 
+(ert-deftest test-ellama-tools-dlp-review-round3-edge-cases ()
+  "Regression tests for Round 3 adversarial review findings."
+  (let ((ellama-tools-dlp-enabled t)
+        (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-scan-file-secrets t)
+        (ellama-tools-dlp-scan-pii t)
+        (ellama-tools-dlp-output-default-action 'redact)
+        (ellama-tools-dlp-log-targets nil)
+        (ellama-tools-dlp-policy-overrides nil)
+        (ellama-tools-dlp-llm-check-enabled nil)
+        (ellama-tools-dlp-decision-sieve-enabled nil))
+    ;; C1: Compact JSON with trailing \\ or \\\\ preserves closing quote and comma.
+    (dolist (s (list "{\"password\":\"SuperSecret123\\\\\",\"other\":\"val\"}"
+                     "{\"password\":\"SuperSecret123\\\\\\\\\",\"other\":\"val\"}"
+                     "[\"password=\\\"SuperSecret123\\\\\",\"other\"]"))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (condition-case nil (progn (ignore (json-parse-string out)) t)
+                  (error nil)))
+        (should-not (string-search "SuperSecret123" out))))
+    ;; C2: Sibling embedded JSON must not suppress escaped key/value scanning.
+    (dolist (s (list "{\"\\u0070assword\": \"SuperSecret123\", \"body\": \"{\\\"a\\\": \\\"b\\\"}\"}"
+                     "{\"password\": \"abc\\u0041def12345\", \"body\": \"{\\\"x\\\": 1}\"}"
+                     "{\"password\": \"SuperSecret123\\u0041Tail99\", \"body\": \"{\\\"x\\\": 1}\"}"
+                     "{\"password\": \"abc\\/def12345\", \"body\": \"{\\\"x\\\": 1}\"}"))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "SuperSecret123" out))
+        (should-not (string-search "Tail99" out))
+        (should-not (string-search "def12345" out))))
+    ;; C3: Source-file fragment adjacent to JSON \n is redacted with valid JSON.
+    (let ((tmp (make-temp-file "dlp-src-r3-" nil ".env")))
+      (unwind-protect
+          (progn
+            (with-temp-file tmp
+              (insert "API_KEY=nSecretFragment1234567890\n"))
+            (dolist (s (list "\"header\\nSecretFragment1234567890\""
+                             "{\"v\":\"header\\nSecretFragment1234567890\"}"))
+              (let* ((ctx (ellama-tools-dlp--make-scan-context
+                           :direction 'output :tool-name "read_file"
+                           :payload-length (string-bytes s)
+                           :source-files (list tmp)))
+                     (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+                     (out (plist-get v :redacted-text)))
+                (should (eq (plist-get v :action) 'redact))
+                (should (condition-case nil
+                            (progn (ignore (json-parse-string out)) t)
+                          (error nil)))
+                (should-not (string-search "SecretFragment1234567890" out)))))
+        (ignore-errors (delete-file tmp))))
+    ;; H1: Escaped JSON key + escaped quote in password redacts full value.
+    (dolist (s (list "{\"\\u0070assword\": \"abc\\\"def123456\"}"
+                     "{\"\\u0070assword\": \"SuperSecret\\\"TailSecret99\"}"))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "def123456" out))
+        (should-not (string-search "TailSecret99" out))))
+    ;; H2: Many escaped strings in a JSON array scan in linear batched time.
+    (let* ((arr (concat "[" (mapconcat (lambda (_) "\"a\\n\"")
+                                       (make-list 1500 nil) ",")
+                        "]"))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length (string-bytes arr)))
+           (t0 (float-time)))
+      (ellama-tools-dlp--scan-text arr ctx)
+      (should (< (- (float-time) t0) 0.5)))
+    ;; H3: `secret-private-key' stays O(N) even when END markers appear.
+    (let ((rule (cl-find "secret-private-key"
+                         ellama-tools-dlp--default-file-secret-rules
+                         :key (lambda (r) (plist-get r :id))
+                         :test #'equal)))
+      (dolist (s (list
+                  (concat (apply #'concat
+                                 (make-list 1000 "-----BEGIN PRIVATE KEY-----x"))
+                          "-----END X")
+                  (concat (apply #'concat
+                                 (make-list 1000 "-----BEGIN PRIVATE KEY-----x\""))
+                          "-----END PRIVATE KEY-----")))
+        (let* ((ctx (ellama-tools-dlp--make-scan-context
+                     :direction 'output :tool-name "read_file"
+                     :payload-length (string-bytes s)))
+               (t0 (float-time))
+               (fs (ellama-tools-dlp--regex-rule-findings s ctx rule)))
+          (should (null fs))
+          (should (< (- (float-time) t0) 0.2)))))
+    ;; M1 + L1: Dotted-pair rule and `:id nil' return `:status error' cleanly.
+    (should (eq (plist-get (ellama-tools-dlp--regex-rule-compile
+                            (cons :id "dotted"))
+                           :status)
+                'error))
+    (should (eq (plist-get (ellama-tools-dlp--regex-rule-compile
+                            (list :id nil :pattern "abc"))
+                           :status)
+                'error))
+    ;; M2: Complete JSON string with >8KB trailing whitespace stays valid JSON.
+    (let* ((ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length 20000 :truncated t))
+           (s (concat "\"hello\"" (make-string 9000 ?\s)))
+           (r (ellama-tools-dlp--safe-truncated-redaction s ctx nil)))
+      (should (stringp r))
+      (should (stringp (json-parse-string r))))
+    ;; M3: NFKC combining sequences in JSON unicode escapes compose cleanly.
+    (dolist (s (list "{\"contrase\\u006e\\u0303a\": \"SuperSecret123\"}"
+                     "\"contrase\\u006e\\u0303a=SuperSecret123\""
+                     "\"lo\\u0308senord=SuperSecret123\""))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict)))
+        (should (eq (plist-get v :action) 'redact))
+        (should-not (string-search "SuperSecret123" (plist-get v :redacted-text)))))
+    ;; M4: Partial and leading PEM continuation handle \u000a and \r separators.
+    (dolist (s (list
+                "\"-----BEGIN PRIVATE KEY-----\\u000aMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7o4\""
+                "\"-----BEGIN PRIVATE KEY-----\\rMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7o4\""))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict)))
+        (should (eq (plist-get v :action) 'redact))
+        (should-not (string-search "MIIEvg" (plist-get v :redacted-text)))))
+    (let* ((s "\"MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7o4\\u000a-----END PRIVATE KEY-----\"")
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length (string-bytes s) :pem-open-before t))
+           (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict)))
+      (should (eq (plist-get v :action) 'redact))
+      (should-not (string-search "MIIEvg" (plist-get v :redacted-text))))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
