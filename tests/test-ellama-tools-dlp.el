@@ -3900,5 +3900,173 @@
                 (should-not (string-search "Max Mustermann" decoded))))
           (ignore-errors (delete-file tmp)))))))
 
+(ert-deftest test-ellama-tools-dlp-review-round2-edge-cases ()
+  "Regression tests for Round 2 adversarial review findings."
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-irreversible-enabled t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-output-fail-open t)
+         (ellama-tools-dlp-log-targets nil)
+         (ellama-tools-dlp-policy-overrides nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-decision-sieve-enabled nil)
+         (out-ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file" :payload-length 256))
+         (sh-out (ellama-tools-dlp--make-scan-context
+                  :direction 'output :tool-name "shell_command" :payload-length 256))
+         (sql-ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'input :tool-name "run_sql" :arg-name "sql"
+                   :payload-length 256))
+         (sh-in (ellama-tools-dlp--make-scan-context
+                 :direction 'input :tool-name "shell_command" :arg-name "cmd"
+                 :payload-length 256))
+         (stripe-rk (concat "rk" "_live_51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")))
+    ;; C1: Plain text starting with `[` or `{` must not be misclassified as JSON.
+    (dolist (s (list (concat "[LOG] C:\\" stripe-rk)
+                     "[LOG] C:\\nl91abna0417164300"
+                     "[LOG] C:\\be68539007547034"
+                     "[LOG] C:\\fr7630006000011234567890189"
+                     "[LOG] C:\\tr330006100519786457841326"
+                     "[2026] C:\\t@example.de"
+                     (json-encode (concat "[LOG] C:\\" stripe-rk))
+                     (concat "{ path: C:\\" stripe-rk " }")))
+      (let ((v (plist-get (ellama-tools-dlp--scan-text s out-ctx) :verdict)))
+        (should (eq (plist-get v :action) 'redact))
+        (should-not (string-search stripe-rk (plist-get v :redacted-text)))
+        (should-not (string-search "nl91abna0417164300" (plist-get v :redacted-text)))
+        (should-not (string-search "t@example.de" (plist-get v :redacted-text)))))
+    ;; C2: JSON \uXXXX zero-width and fullwidth NFKC characters are normalized.
+    (dolist (s (list "\"AKIA\\u200bIOSFODNN7EXAMPLE\""
+                     "\"elena\\u200b@example.de\""
+                     "\"AKIA\\ufeffIOSFODNN7EXAMPLE\""
+                     "\"\\uff21\\uff2b\\uff29\\uff21IOSFODNN7EXAMPLE\""
+                     "{\"k\": \"AKIA\\u200bIOSFODNN7EXAMPLE\"}"))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text s out-ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (condition-case nil (progn (ignore (json-parse-string out)) t)
+                  (error nil)))
+        (should-not (string-search "IOSFODNN7EXAMPLE" out))
+        (should-not (string-search "@example.de" out))))
+    ;; C3: Irreversible built-in and custom rules trigger inside JSON strings/objects.
+    (should-not
+     (eq (plist-get (plist-get (ellama-tools-dlp--scan-text
+                                "\"SELECT 1;\\nDROP DATABASE prod\"" sql-ctx)
+                               :verdict)
+                    :action)
+         'allow))
+    (should-not
+     (eq (plist-get (plist-get (ellama-tools-dlp--scan-text
+                                "{\"sql\": \"SELECT 1;\\nDROP DATABASE prod\"}" sql-ctx)
+                               :verdict)
+                    :action)
+         'allow))
+    (should-not
+     (eq (plist-get (plist-get (ellama-tools-dlp--scan-text
+                                "\"echo ok\\nrm -rf /\"" sh-in)
+                               :verdict)
+                    :action)
+         'allow))
+    (let ((ellama-tools-dlp-regex-rules
+           (list (list :id "custom-ir" :pattern "NUKE_EVERYTHING"
+                       :risk-class 'irreversible :confidence 'high
+                       :severity 'high))))
+      (should-not
+       (eq (plist-get (plist-get (ellama-tools-dlp--scan-text
+                                  "\"hello\\nNUKE_EVERYTHING\"" sh-in)
+                                 :verdict)
+                      :action)
+           'allow)))
+    ;; H1: Secondary passes, exact env secrets, and custom rules never split JSON escapes.
+    (dolist (s (list "{\"msg\": \"header\\nеlena@example.de\"}"
+                     "{\"m\": \"header\\u0020еlena@example.de\"}"
+                     "{\"msg\": \"header\\n%65lena@example.de\"}"))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text s out-ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "example.de" out))))
+    (let* ((ellama-tools-dlp-scan-env-exact-secrets t)
+           (process-environment
+            (append (list "MY_API_TOKEN=npm_1234567890abcdef"
+                          "MY_OTHER_TOKEN=00aSECRET12345678")
+                    process-environment)))
+      (ellama-tools-dlp--invalidate-exact-secret-cache)
+      (dolist (s (list (json-encode "header\npm_1234567890abcdef")
+                       "{\"m\": \"x\\u000aSECRET12345678\"}"))
+        (let* ((v (plist-get (ellama-tools-dlp--scan-text s out-ctx) :verdict))
+               (out (or (plist-get v :redacted-text) s)))
+          (should (condition-case nil (progn (ignore (json-parse-string out)) t)
+                    (error nil))))))
+    (let ((ellama-tools-dlp-regex-rules
+           (list (list :id "custom-tok" :pattern "0aTOK_[0-9]+" :severity 'high))))
+      (let* ((s "{\"m\": \"x\\u000aTOK_12345678\"}")
+             (v (plist-get (ellama-tools-dlp--scan-text s out-ctx) :verdict))
+             (out (or (plist-get v :redacted-text) s)))
+        (should (hash-table-p (json-parse-string out)))))
+    ;; H2: JSON string literals with leading/trailing whitespace preserve valid JSON.
+    (dolist (s (list "\"header\\nelena@example.de\"\n"
+                     " \"header\\nelena@example.de\""))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text s sh-out) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (stringp (json-parse-string out)))
+        (should-not (string-search "elena@example.de" out))))
+    ;; H3 + L1: Linear-time ReDoS guards on remaining built-in rules.
+    (let ((all (append ellama-tools-dlp--default-regex-rules
+                       ellama-tools-dlp--default-file-secret-rules
+                       ellama-tools-dlp--default-irreversible-regex-rules)))
+      (dolist (case (list
+                     (list "pi-ignore-prior-instructions"
+                           (concat "ignore " (make-string 8000 ?-) "x") out-ctx)
+                     (list "ir-shell-rm-rf"
+                           (concat "rm -" (make-string 8000 ?r) "x") sh-in)
+                     (list "ir-shell-rm-rf-root"
+                           (concat "rm -" (make-string 8000 ?r) " /") sh-in)
+                     (list "secret-credential-file-path"
+                           (make-string 8000 ?=) sh-in)
+                     (list "secret-private-key"
+                           (apply #'concat
+                                  (make-list 300 "-----BEGIN RSA PRIVATE KEY----- "))
+                           out-ctx)))
+        (let* ((rule (cl-find-if (lambda (r) (equal (plist-get r :id) (nth 0 case))) all))
+               (t0 (float-time))
+               (_ (ellama-tools-dlp--regex-rule-findings (nth 1 case) (nth 2 case) rule))
+               (elapsed (- (float-time) t0)))
+          (should (< elapsed 0.5)))))
+    ;; M2: Triple-nested JSON (`read_file` of JSON containing embedded JSON string).
+    (let* ((s1 (json-encode
+                "{\"body\": \"{\\\"k\\\": \\\"header\\\\nAKIAIOSFODNN7EXAMPLE\\\"}\"}"))
+           (s2 (json-encode
+                "{\"body\": \"{\\\"k\\\": \\\"header\\\\nelena@example.de\\\"}\"}"))
+           (v1 (plist-get (ellama-tools-dlp--scan-text s1 out-ctx) :verdict))
+           (v2 (plist-get (ellama-tools-dlp--scan-text s2 out-ctx) :verdict))
+           (inner (gethash "body"
+                           (json-parse-string
+                            (json-parse-string (plist-get v2 :redacted-text))))))
+      (should (eq (plist-get v1 :action) 'redact))
+      (should-not (string-search "AKIAIOSFODNN7EXAMPLE" (plist-get v1 :redacted-text)))
+      (should (eq (plist-get v2 :action) 'redact))
+      (should (hash-table-p (json-parse-string inner)))
+      (should-not (string-search "elena@example.de" inner)))
+    ;; M3: Invalid custom rule prefilter type isolates per rule (never fails open).
+    (let* ((ellama-tools-dlp-regex-rules
+            (list (list :id "bad-pf" :pattern "foo" :prefilter 123 :severity 'high)))
+           (v (plist-get (ellama-tools-dlp--scan-text "AKIAIOSFODNN7EXAMPLE" out-ctx)
+                         :verdict)))
+      (should (eq (plist-get v :action) 'redact)))
+    ;; M4: Escaped quotes inside JSON password values are redacted cleanly.
+    (dolist (s (list "{\"password\": \"My\\\"SuperSecret123\"}"
+                     "{\"password\": \"SuperSecret123\\\"tail\"}"))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text s out-ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "SuperSecret123" out))
+        (should-not (string-search "tail" out))))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
