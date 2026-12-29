@@ -1737,10 +1737,11 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
                   (setq meta (plist-put meta :source-files
                                         (plist-get effective-ctx :source-files))))
                 meta))
-             (scan (ellama-tools-dlp--scan-text
-                    scan-window
-                    (ellama-tools--dlp-make-scan-context
-                     'output tool-name nil scan-meta)))
+             (scan (let ((ellama-tools-dlp--disable-json-ast t))
+                     (ellama-tools-dlp--scan-text
+                      scan-window
+                      (ellama-tools--dlp-make-scan-context
+                       'output tool-name nil scan-meta))))
              (prepared-window (or (plist-get scan :prepared-text) scan-window))
              (verdict (plist-get scan :verdict))
              (findings (plist-get scan :findings))
@@ -3891,19 +3892,24 @@ Return one of symbols `allow', `redact' or `block'."
   "Return redacted string for warn SCAN on TEXT, or nil when unsafe.
 When SCAN was truncated, safely redact and drop a trailing guard margin
 plus the unscanned tail (or return nil when the scanned prefix is too short).
-Apply finding spans against `:prepared-text' when present so CRLF,
-zero-width, and NFKC inputs redact cleanly without blocking."
+Prefer precomputed AST JSON redaction when present; otherwise apply finding
+spans against `:prepared-text' so CRLF, zero-width, and NFKC inputs redact
+cleanly without blocking."
   (let* ((ctx (plist-get scan :context))
          (truncated (and (plistp ctx) (plist-get ctx :truncated)))
+         (json-redacted (plist-get scan :json-redacted-text))
          (findings (plist-get scan :findings))
          (target-text (or (plist-get scan :prepared-text) text)))
-    (when (and findings (stringp target-text))
+    (cond
+     ((and (not truncated) (stringp json-redacted))
+      json-redacted)
+     ((and findings (stringp target-text))
       (condition-case nil
           (if truncated
               (ellama-tools-dlp--safe-truncated-redaction
                target-text ctx findings)
             (ellama-tools-dlp--apply-redaction target-text findings))
-        (error nil)))))
+        (error nil))))))
 
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
   "Return best-effort redaction for warn SCAN on TEXT from TOOL-NAME."
@@ -5578,24 +5584,45 @@ Terminate the process and return `timeout' as status after TIMEOUT seconds."
         (process-environment
          (ellama-tools--process-environment-with-cat-pager)))
     (with-temp-buffer
-      (let* ((process (apply #'start-file-process
-                             "*ellama-command*" (current-buffer)
-                             (car argv) (cdr argv)))
-             (deadline (+ (float-time) timeout))
-             timed-out)
-        (set-process-sentinel process (lambda (_process _event) nil))
-        (while (and (process-live-p process)
-                    (< (float-time) deadline))
-          (accept-process-output
-           process
-           (max 0.0 (min 0.05 (- deadline (float-time))))))
-        (when (process-live-p process)
-          (setq timed-out t)
-          (delete-process process))
-        (cons (if timed-out
-                  'timeout
-                (process-exit-status process))
-              (buffer-string))))))
+      (let* ((done nil)
+             (timed-out nil)
+             (process (make-process
+                       :name "*ellama-command*"
+                       :buffer (current-buffer)
+                       :command argv
+                       :connection-type 'pipe
+                       :noquery t
+                       :file-handler t
+                       :sentinel
+                       (lambda (proc _event)
+                         (when (memq (process-status proc) '(exit signal))
+                           (setq done t)))))
+             (deadline (+ (float-time) timeout)))
+        (unwind-protect
+            (progn
+              (while (and (not done)
+                          (process-live-p process)
+                          (< (float-time) deadline))
+                (accept-process-output
+                 process
+                 (max 0.0 (min 0.05 (- deadline (float-time))))
+                 nil t))
+              (when (and (not done)
+                         (process-live-p process))
+                (setq timed-out t)
+                (delete-process process))
+              (unless timed-out
+                ;; Drain any remaining buffered pipe output for this process
+                ;; even if sentinel delivery was deferred by other processes.
+                (while (accept-process-output process 0 nil t))
+                (when (and (not done)
+                           (accept-process-output process 0.01 nil t))
+                  (while (accept-process-output process 0 nil t))))
+              (cons (if timed-out
+                        'timeout
+                      (process-exit-status process))
+                    (buffer-string)))
+          (delete-process process))))))
 
 (defun ellama-tools--command-failure-output (program status output)
   "Return diagnostic text for PROGRAM failure with STATUS and OUTPUT."

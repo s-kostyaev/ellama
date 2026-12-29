@@ -1,6 +1,6 @@
 # Makefile for ellama project
 
-.PHONY: build test test-detailed test-integration test-srt-integration docker-build-srt-parity test-srt-integration-linux check-compile-warnings checkdocs manual format-elisp install-git-hooks refill-news refill-readme check-elisp check-readme check-news check-custom-variables check-commands check-transient-dup-keys check-copyright gate-dlp eval-dlp-benchmark
+.PHONY: build test test-detailed test-dlp-invariants test-integration test-srt-integration docker-build-srt-parity test-srt-integration-linux check-compile-warnings checkdocs manual format-elisp install-git-hooks refill-news refill-readme check-elisp check-readme check-news check-custom-variables check-commands check-transient-dup-keys check-copyright gate-dlp eval-dlp-benchmark
 
 SRT_PARITY_DOCKER_IMAGE ?= ellama-srt-parity:latest
 SRT_PARITY_DOCKERFILE ?= docker/srt-parity-linux.Dockerfile
@@ -47,6 +47,7 @@ test-detailed:
 		-l tests/test-ellama-context.el \
 		-l tests/test-ellama-tools.el \
 		-l tests/test-ellama-tools-dlp.el \
+		-l tests/test-ellama-tools-dlp-invariants.el \
 		-l tests/test-ellama-skills.el \
 		-l tests/test-ellama-transient.el \
 		-l tests/test-ellama-blueprint.el \
@@ -56,6 +57,18 @@ test-detailed:
 		--eval "(ert-run-tests-batch-and-exit t)"
 
 test: test-detailed
+
+test-dlp-invariants:
+	emacs -Q -batch \
+		--eval "(package-initialize)" \
+		--eval "(require 'cl-lib)" \
+		--eval "(setq load-prefer-newer t)" \
+		--eval "(setq load-path (cl-remove-if (lambda (dir) (string-match-p \"/elpa/org-[^/]+/?$$\" dir)) load-path))" \
+		-L . \
+		-l ellama.el \
+		-l tests/test-ellama-tools-dlp-invariants.el \
+		--eval "(setq ert-batch-backtrace-right-margin 200)" \
+		--eval "(ert-run-tests-batch-and-exit \"^test-ellama-dlp-inv-\")"
 
 test-integration:
 	emacs -Q -batch \
