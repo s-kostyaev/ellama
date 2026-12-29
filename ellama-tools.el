@@ -5578,24 +5578,41 @@ Terminate the process and return `timeout' as status after TIMEOUT seconds."
         (process-environment
          (ellama-tools--process-environment-with-cat-pager)))
     (with-temp-buffer
-      (let* ((process (apply #'start-file-process
-                             "*ellama-command*" (current-buffer)
-                             (car argv) (cdr argv)))
-             (deadline (+ (float-time) timeout))
-             timed-out)
-        (set-process-sentinel process (lambda (_process _event) nil))
-        (while (and (process-live-p process)
-                    (< (float-time) deadline))
-          (accept-process-output
-           process
-           (max 0.0 (min 0.05 (- deadline (float-time))))))
-        (when (process-live-p process)
-          (setq timed-out t)
-          (delete-process process))
-        (cons (if timed-out
-                  'timeout
-                (process-exit-status process))
-              (buffer-string))))))
+      (let* ((done nil)
+             (timed-out nil)
+             (process (make-process
+                       :name "*ellama-command*"
+                       :buffer (current-buffer)
+                       :command argv
+                       :connection-type 'pipe
+                       :noquery t
+                       :file-handler t
+                       :sentinel
+                       (lambda (proc _event)
+                         (when (memq (process-status proc) '(exit signal))
+                           (setq done t)))))
+             (deadline (+ (float-time) timeout)))
+        (unwind-protect
+            (progn
+              (while (and (not done)
+                          (< (float-time) deadline))
+                (accept-process-output
+                 process
+                 (max 0.0 (min 0.05 (- deadline (float-time))))))
+              (when (and (not done)
+                         (not (process-live-p process)))
+                (while (and (not done)
+                            (accept-process-output process 0))))
+              (when (not done)
+                (setq timed-out t)
+                (delete-process process))
+              (unless timed-out
+                (while (accept-process-output process 0)))
+              (cons (if timed-out
+                        'timeout
+                      (process-exit-status process))
+                    (buffer-string)))
+          (delete-process process))))))
 
 (defun ellama-tools--command-failure-output (program status output)
   "Return diagnostic text for PROGRAM failure with STATUS and OUTPUT."

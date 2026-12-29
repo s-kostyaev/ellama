@@ -865,6 +865,32 @@ Return list with result and prompt."
              0.1 shell-file-name shell-command-switch "sleep 1"))
        'timeout)))
 
+(ert-deftest test-ellama-tools-call-command-with-timeout-uses-pipe ()
+  (should
+   (equal (ellama-tools--call-command-with-timeout
+           2 shell-file-name shell-command-switch "test ! -t 1 && printf pipe-ok")
+          '(0 . "pipe-ok"))))
+
+(ert-deftest test-ellama-tools-call-command-with-timeout-drains-fast-exited-process ()
+  (let ((orig-make-process (symbol-function 'make-process))
+        (exited-before-wait nil))
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (let ((proc (apply orig-make-process args))
+                       (until (+ (float-time) 2.0)))
+                   ;; Busy-wait without calling `accept-process-output' so the
+                   ;; subprocess exits and SIGCHLD clears `process-live-p'
+                   ;; before the wait loop begins.
+                   (while (and (process-live-p proc)
+                               (< (float-time) until)))
+                   (setq exited-before-wait (not (process-live-p proc)))
+                   proc))))
+      (let ((res (ellama-tools--call-command-with-timeout
+                  2 shell-file-name shell-command-switch
+                  "printf 'code.el:2:(defun alpha_42 () nil)\\n'")))
+        (should exited-before-wait)
+        (should (equal res '(0 . "code.el:2:(defun alpha_42 () nil)\n")))))))
+
 (ert-deftest test-ellama-shell-command-tool-errors-when-srt-missing ()
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-use-srt t)
