@@ -3417,7 +3417,7 @@
                            "secret-connection-string"
                            "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo==")))
           (let ((colon-needles (ellama-tools-dlp--extract-secret-needle-from-span
-                                "secret-generic-assignment"
+                                "custom-assignment"
                                 "DATABASE_PASSWORD=my_secret_value_123456")))
             (should (equal colon-needles '("my_secret_value_123456")))
             (should-not (ellama-tools-dlp--match-source-needle-spans
@@ -3610,10 +3610,60 @@
           (should (null (ellama-tools-dlp--extract-secret-needle-from-span
                          "custom"
                          "DATABASE_PASSWORD=short1234")))
-          ;; Round 4 #7: RFC 8259 control chars and invalid escapes rejected by --json-string-like-p.
+          ;; Round 4 #7 & Round 5 #7: RFC 8259 control chars and invalid escapes rejected.
           (should-not (ellama-tools-dlp--json-string-like-p "\"hello\tworld\""))
           (should-not (ellama-tools-dlp--json-string-like-p "\"hello\\qworld\""))
-          (should-not (ellama-tools-dlp--json-string-like-p "\"hello\\u12\"")))
+          (should-not (ellama-tools-dlp--json-string-like-p "\"hello\\u12\""))
+          (should-not (ellama-tools-dlp--json-string-like-p "\"hello\\u12\"" t))
+          ;; Round 5 #1: 4-char padded (`QQ==`, `aB3=`) and `+`-prefixed (`+A1b`) PEM tails.
+          (let ((ctx (ellama-tools-dlp--make-scan-context
+                      :direction 'output :tool-name "read_file" :payload-length 256)))
+            (dolist (tail '("QQ==" "aB3=" "+A1b"))
+              (let* ((txt (concat body1 "\n" body1 "\n" tail
+                                  "\n-----END RSA PRIVATE KEY-----\n"))
+                     (out (plist-get (plist-get (ellama-tools-dlp--scan-text txt ctx) :verdict)
+                                     :redacted-text)))
+                (should-not (string-search body1 out))
+                (should-not (string-search tail out)))))
+          ;; Round 5 #2 & #3: Repeated-run alignment captures full slices without DoS.
+          (should (equal (ellama-tools-dlp--match-source-needle-spans
+                          (concat (make-string 18 ?A) "BCDEF")
+                          (concat "123456" (make-string 18 ?A) "BCDEFG"))
+                         '((0 . 23))))
+          (should (equal (ellama-tools-dlp--match-source-needle-spans
+                          (concat "REFIX7" (make-string 25 ?A) "SUFFIX")
+                          (concat "PREFIX7" (make-string 25 ?A) "SUFFIX7"))
+                         '((0 . 37))))
+          (should (equal (ellama-tools-dlp--match-source-needle-spans
+                          (concat (make-string 23 ?A) "XYZ123")
+                          (concat (make-string 24 ?A) "XYZ1234"))
+                         '((0 . 29))))
+          (let* ((t0 (float-time))
+                 (spans (ellama-tools-dlp--match-source-needle-spans
+                         (mapconcat (lambda (_) "aaaaaaaaaaaaaaaX")
+                                    (number-sequence 1 4096) "")
+                         (make-string 512 ?a)))
+                 (dt (- (float-time) t0)))
+            (should (null spans))
+            (should (< dt 0.5)))
+          ;; Round 5 #4: Built-in standalone / match-group-1 tokens with `=` preserved.
+          (should (equal (ellama-tools-dlp--extract-secret-needle-from-span
+                          "secret-atlassian-token"
+                          "ATATT3xFfGF01234567890abcdefghijklmnopqrstuv=1A2B3C4D")
+                         '("ATATT3xFfGF01234567890abcdefghijklmnopqrstuv=1A2B3C4D")))
+          (should (equal (ellama-tools-dlp--extract-secret-needle-from-span
+                          "secret-generic-assignment"
+                          "abc123def456ghi789=1A2B3C4D")
+                         '("abc123def456ghi789=1A2B3C4D")))
+          ;; Round 5 #6: prompt-fail-open=t + warn-behavior=allow permits truncated prompt.
+          (let* ((ellama-tools-dlp-scan-prompts t)
+                 (ellama-tools-dlp-max-scan-size 128)
+                 (ellama-tools-dlp-prompt-fail-open t)
+                 (ellama-tools-dlp-prompt-default-action 'warn)
+                 (ellama-tools-dlp-prompt-warn-behavior 'allow)
+                 (prompt (concat "AKIAIOSFODNN7EXAMPLE " (make-string 200 ?x))))
+            (should (equal (ellama-tools-dlp-scan-prompt prompt "prompt-context")
+                           prompt))))
       (delete-directory dir t))))
 
 (provide 'test-ellama-tools-dlp)

@@ -4924,7 +4924,7 @@ When TRUNCATED-P is non-nil, accept a string whose closing quote was cut off."
                 (let ((next (1+ i)))
                   (cond
                    ((>= next limit)
-                    (if truncated-p
+                    (if (and truncated-p (not has-closing))
                         (setq i limit)
                       (setq valid nil)))
                    ((memq (aref text next) '(?\" ?\\ ?/ ?b ?f ?n ?r ?t))
@@ -4941,7 +4941,8 @@ When TRUNCATED-P is non-nil, accept a string whose closing quote was cut off."
                             (setq valid nil)))
                         (setq j (1+ j)))
                       (when (and valid (< (- hex-end hex-start) 4)
-                                 (not (and truncated-p (= hex-end limit))))
+                                 (not (and truncated-p (not has-closing)
+                                           (= hex-end limit))))
                         (setq valid nil))
                       (setq i hex-end)))
                    (t
@@ -5155,23 +5156,35 @@ CONTENT-END as the end boundary as well.  CONTENT-START is the lower bound."
               (string-empty-p
                (string-trim (substring text after content-end))))))))
 
+(defun ellama-tools-dlp--pem-base64-core-p (core &optional boundary-p)
+  "Return non-nil when trimmed CORE is a PEM private key base64 line.
+When BOUNDARY-P is non-nil, accept shorter boundary fragments or unpadded
+4/8/12-character final PEM lines."
+  (let ((case-fold-search nil)
+        (len (length core)))
+    (and (>= len 4)
+         (string-match-p "\\`[A-Za-z0-9+/]\\{2,\\}=\\{0,2\\}\\'" core)
+         (or (and (string-match-p "=\\'" core)
+                  (= (mod len 4) 0))
+             (and boundary-p
+                  (= (mod len 4) 0)
+                  (or (string-match-p "[0-9+/]" core)
+                      (and (string-match-p "[A-Z]" core)
+                           (string-match-p "[a-z]" core))))
+             (and (>= len (if boundary-p 6 16))
+                  (or (string-match-p "[0-9+/]" core)
+                      (and (string-match-p "[A-Z]" core)
+                           (string-match-p "[a-z]" core))))))))
+
 (defun ellama-tools-dlp--pem-base64-line-p (line &optional boundary-p)
   "Return non-nil when LINE is a PEM private key base64 body line.
 When BOUNDARY-P is non-nil, also accept a shorter base64 fragment cut at a
 buffer boundary or an unpadded 4/8/12-character final PEM line."
-  (let ((core (ellama-tools-dlp--pem-strip-line-prefix line))
-        (case-fold-search nil))
-    (and (string-match-p "\\`[A-Za-z0-9+/]\\{4,\\}=\\{0,2\\}\\'" core)
-         (or (string-match-p "=\\'" core)
-             (and boundary-p
-                  (= (mod (length core) 4) 0)
-                  (or (string-match-p "[0-9+/]" core)
-                      (and (string-match-p "[A-Z]" core)
-                           (string-match-p "[a-z]" core))))
-             (and (>= (length core) (if boundary-p 6 16))
-                  (or (string-match-p "[0-9+/]" core)
-                      (and (string-match-p "[A-Z]" core)
-                           (string-match-p "[a-z]" core))))))))
+  (let ((raw (string-trim line)))
+    (or (ellama-tools-dlp--pem-base64-core-p raw boundary-p)
+        (let ((stripped (ellama-tools-dlp--pem-strip-line-prefix line)))
+          (and (not (equal stripped raw))
+               (ellama-tools-dlp--pem-base64-core-p stripped boundary-p))))))
 
 (defun ellama-tools-dlp--span-covered-p (start end spans)
   "Return non-nil when interval START..END is covered by any span in SPANS."
@@ -5401,6 +5414,21 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
           (let ((pass (match-string 1 val)))
             (when (>= (length pass) min-len)
               (push pass needles))))))
+     ((equal rule-id "secret-bearer-token")
+      (let ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice))))
+        (when (string-match "\\`[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+\\(.+\\)\\'" val)
+          (let ((tok (ellama-tools-dlp--strip-matching-quotes
+                      (string-trim (match-string 1 val)))))
+            (when (>= (length tok) min-len)
+              (push tok needles))))))
+     ((or (equal rule-id "env-exact-secret")
+          (and (stringp rule-id) (string-prefix-p "secret-" rule-id)))
+      ;; Built-in standalone token and `:match-group 1' rules already capture
+      ;; pure secret values (which may contain `=' checksums or base64 padding).
+      (let ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice))))
+        (when (and (>= (length val) min-len)
+                   (not (string-match-p "\\`=+\\'" val)))
+          (push val needles))))
      (t
       (let* ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice)))
              (suppress-full nil))
@@ -5512,6 +5540,85 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
             (push (cons (car span) (cdr span)) merged))))
       (nreverse merged))))
 
+(defun ellama-tools-dlp--uniform-string-p (text)
+  "Return non-nil when every character in non-empty TEXT is identical."
+  (and (stringp text)
+       (> (length text) 0)
+       (let ((first (aref text 0))
+             (len (length text))
+             (i 1)
+             (same t))
+         (while (and same (< i len))
+           (unless (eq (aref text i) first)
+             (setq same nil))
+           (setq i (1+ i)))
+         same)))
+
+(defun ellama-tools-dlp--expand-source-match
+    (text needle tlen nlen tpos npos min-len)
+  "Expand match between TEXT at TPOS and NEEDLE at NPOS.
+TLEN and NLEN are lengths of TEXT and NEEDLE.  Return (START . END) when
+maximal match length is at least MIN-LEN, or nil."
+  (let ((ti (1- tpos))
+        (ni (1- npos))
+        (tk tpos)
+        (nk npos))
+    (while (and (>= ti 0) (>= ni 0)
+                (eq (aref text ti) (aref needle ni)))
+      (setq ti (1- ti)
+            ni (1- ni)))
+    (while (and (< tk tlen) (< nk nlen)
+                (eq (aref text tk) (aref needle nk)))
+      (setq tk (1+ tk)
+            nk (1+ nk)))
+    (let ((start (1+ ti)))
+      (when (>= (- tk start) min-len)
+        (cons start tk)))))
+
+(defun ellama-tools-dlp--match-uniform-run-anchors
+    (text needle ch anchor-len min-len)
+  "Return (START . END) spans in TEXT for repeated sequences of CH in NEEDLE.
+ANCHOR-LEN is the minimum run length to inspect; MIN-LEN is the minimum
+match length."
+  (let ((tlen (length text))
+        (nlen (length needle))
+        (nruns nil)
+        (ni 0)
+        (probe (make-string anchor-len ch))
+        (spans nil))
+    (while (< ni nlen)
+      (if (eq (aref needle ni) ch)
+          (let ((start ni))
+            (while (and (< ni nlen) (eq (aref needle ni) ch))
+              (setq ni (1+ ni)))
+            (when (>= (- ni start) anchor-len)
+              (push (cons start ni) nruns)))
+        (setq ni (1+ ni))))
+    (setq nruns (nreverse nruns))
+    (when nruns
+      (let ((pos 0))
+        (while (setq pos (string-search probe text pos))
+          (let ((tstart pos)
+                (tend (+ pos anchor-len)))
+            (while (and (> tstart 0) (eq (aref text (1- tstart)) ch))
+              (setq tstart (1- tstart)))
+            (while (and (< tend tlen) (eq (aref text tend) ch))
+              (setq tend (1+ tend)))
+            (let ((trun (- tend tstart)))
+              (dolist (nrun nruns)
+                (let ((nstart (car nrun))
+                      (nend (cdr nrun)))
+                  (when-let* ((m (ellama-tools-dlp--expand-source-match
+                                  text needle tlen nlen tstart nstart min-len)))
+                    (push m spans))
+                  (when-let* ((m (ellama-tools-dlp--expand-source-match
+                                  text needle tlen nlen tend nend min-len)))
+                    (push m spans))
+                  (when (and (>= trun min-len) (>= (- nend nstart) min-len))
+                    (push (cons tstart tend) spans)))))
+            (setq pos tend)))))
+    spans))
+
 (defun ellama-tools-dlp--match-source-needle-spans (text needle)
   "Return (START . END) spans in TEXT matching NEEDLE or its slices."
   (let* ((min-len ellama-tools-dlp--source-fragment-min-length)
@@ -5521,7 +5628,10 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
          (covered nil))
     (when (and (>= nlen min-len) (>= tlen min-len))
       (let ((offsets nil)
-            (off 0))
+            (off 0)
+            (uniform-chars (make-hash-table :test 'eql))
+            (anchor-groups (make-hash-table :test 'equal))
+            (anchor-order nil))
         (while (<= (+ off anchor-len) nlen)
           (push off offsets)
           (setq off (+ off anchor-len)))
@@ -5529,39 +5639,61 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
           (unless (and offsets (= (car offsets) tail-off))
             (push tail-off offsets)))
         (dolist (anchor-off (nreverse offsets))
-          (let ((anchor (substring needle anchor-off (+ anchor-off anchor-len)))
-                (pos 0)
-                (cov covered)
-                (new-spans nil))
-            (while (setq pos (string-search anchor text pos))
-              (while (and cov (<= (cdar cov) pos))
-                (setq cov (cdr cov)))
-              (if (and cov
-                       (<= (caar cov) pos)
-                       (<= (+ pos anchor-len) (cdar cov)))
-                  (setq pos (cdar cov))
-                (let ((ti (1- pos))
-                      (ni (1- anchor-off))
-                      (tk (+ pos anchor-len))
-                      (nk (+ anchor-off anchor-len)))
-                  (while (and (>= ti 0) (>= ni 0)
-                              (eq (aref text ti) (aref needle ni)))
-                    (setq ti (1- ti)
-                          ni (1- ni)))
-                  (while (and (< tk tlen) (< nk nlen)
-                              (eq (aref text tk) (aref needle nk)))
-                    (setq tk (1+ tk)
-                          nk (1+ nk)))
-                  (let ((start (1+ ti)))
-                    (if (>= (- tk start) min-len)
-                        (progn
-                          (push (cons start tk) new-spans)
-                          (setq pos (max (1+ pos) tk)))
-                      (setq pos (1+ pos)))))))
-            (when new-spans
-              (setq covered
-                    (ellama-tools-dlp--merge-pair-spans
-                     (nconc covered new-spans))))))))
+          (let ((anchor (substring needle anchor-off (+ anchor-off anchor-len))))
+            (if (ellama-tools-dlp--uniform-string-p anchor)
+                (puthash (aref anchor 0) t uniform-chars)
+              (unless (gethash anchor anchor-groups)
+                (push anchor anchor-order))
+              (puthash anchor (cons anchor-off (gethash anchor anchor-groups))
+                       anchor-groups))))
+        ;; 1. Handle uniform-char anchors via O(|TEXT|) run-edge alignment.
+        (maphash
+         (lambda (ch _)
+           (when-let* ((run-spans (ellama-tools-dlp--match-uniform-run-anchors
+                                   text needle ch anchor-len min-len)))
+             (setq covered
+                   (ellama-tools-dlp--merge-pair-spans
+                    (nconc covered run-spans)))))
+         uniform-chars)
+        ;; 2. Handle non-uniform anchors (cap repeated anchor offsets to first/last).
+        (dolist (anchor (nreverse anchor-order))
+          (let* ((offs (nreverse (gethash anchor anchor-groups)))
+                 (selected (if (> (length offs) 2)
+                               (list (car offs) (car (last offs)))
+                             offs)))
+            (dolist (anchor-off selected)
+              (let ((pos 0)
+                    (cov covered)
+                    (new-spans nil))
+                (while (setq pos (string-search anchor text pos))
+                  (while (and cov (<= (cdar cov) pos))
+                    (setq cov (cdr cov)))
+                  (if (and cov
+                           (<= (caar cov) pos)
+                           (<= (+ pos anchor-len) (cdar cov)))
+                      (setq pos (cdar cov))
+                    (let ((ti (1- pos))
+                          (ni (1- anchor-off))
+                          (tk (+ pos anchor-len))
+                          (nk (+ anchor-off anchor-len)))
+                      (while (and (>= ti 0) (>= ni 0)
+                                  (eq (aref text ti) (aref needle ni)))
+                        (setq ti (1- ti)
+                              ni (1- ni)))
+                      (while (and (< tk tlen) (< nk nlen)
+                                  (eq (aref text tk) (aref needle nk)))
+                        (setq tk (1+ tk)
+                              nk (1+ nk)))
+                      (let ((start (1+ ti)))
+                        (if (>= (- tk start) min-len)
+                            (progn
+                              (push (cons start tk) new-spans)
+                              (setq pos (max (1+ pos) tk)))
+                          (setq pos (1+ pos)))))))
+                (when new-spans
+                  (setq covered
+                        (ellama-tools-dlp--merge-pair-spans
+                         (nconc covered new-spans))))))))))
     covered))
 
 (defun ellama-tools-dlp--detect-source-file-fragment-findings (text context)
@@ -7422,10 +7554,15 @@ Return TEXT (possibly redacted) or signal `user-error' when blocked."
         ('block
          (user-error "%s" msg))
         ((or 'warn 'warn-strong)
-         (let ((scan-truncated (plist-get (plist-get scan :context) :truncated)))
+         (let* ((scan-truncated (plist-get (plist-get scan :context) :truncated))
+                (block-truncated-allow
+                 (and scan-truncated
+                      (eq ellama-tools-dlp-mode 'enforce)
+                      (not ellama-tools-dlp-prompt-fail-open)
+                      (not (eq (plist-get verdict :policy-source) 'override)))))
            (pcase ellama-tools-dlp-prompt-warn-behavior
              ('allow
-              (if (and scan-truncated (eq ellama-tools-dlp-mode 'enforce))
+              (if block-truncated-allow
                   (user-error "%s" msg)
                 text))
              ('block
@@ -7435,7 +7572,7 @@ Return TEXT (possibly redacted) or signal `user-error' when blocked."
              (_
               (pcase (ellama-tools-dlp--prompt-warn-choice msg)
                 ('allow
-                 (if (and scan-truncated (eq ellama-tools-dlp-mode 'enforce))
+                 (if block-truncated-allow
                      (user-error "%s" msg)
                    text))
                 ('redact

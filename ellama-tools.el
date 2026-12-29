@@ -2887,7 +2887,8 @@ TARGET matches a path that the detector can resolve locally."
                     (action (plist-get verdict :action))
                     (message (plist-get verdict :message))
                     (key-finding (and key (plist-get scan :findings)))
-                    (incomplete (or (plist-get (plist-get scan :context) :truncated)
+                    (incomplete (or (and (plist-get (plist-get scan :context) :truncated)
+                                         (not (eq (plist-get verdict :policy-source) 'override)))
                                     (and key ellama-tools-dlp-enabled
                                          (not (plist-member verdict :configured-action)))))
                     (irreversible-finding (ellama-tools-dlp--has-irreversible-findings-p
@@ -3588,9 +3589,12 @@ Return plist with keys `:action' and optional `:message'."
                         ((and truncated
                               (eq ellama-tools-dlp-mode 'enforce)
                               (not ellama-tools-dlp-input-fail-open)
-                              (not (ellama-tools-dlp--policy-exception-p
-                                    (ellama-tools--dlp-make-scan-context
-                                     'input tool-name nil tool-metadata))))
+                              (let ((tool-ctx (ellama-tools--dlp-make-scan-context
+                                               'input tool-name nil tool-metadata)))
+                                (not (or (ellama-tools-dlp--policy-exception-p tool-ctx)
+                                         (eq (ellama-tools-dlp--policy-override-action
+                                              tool-ctx nil)
+                                             'allow)))))
                          (list :action 'block
                                :message (format "DLP blocked input for %s (payload exceeded scan limit)"
                                                 tool-name)

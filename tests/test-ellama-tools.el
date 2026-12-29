@@ -9797,7 +9797,20 @@ END_ELLAMA_AGENT_STATE"))
             (should (eq (plist-get (ellama-tools--dlp-input-decision
                                     read-tool (list deep-list))
                                    :action)
-                        'block)))
+                        'block))
+            ;; Round 5 #5: Arg-level :except t and tool-level :action allow are honored.
+            (let ((ellama-tools-dlp-policy-overrides
+                   '((:tool "read_file" :direction input :action allow))))
+              (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                      read-tool (list long-arg))
+                                     :action)
+                          'allow)))
+            (let ((ellama-tools-dlp-policy-overrides
+                   '((:tool "read_file" :direction input :arg "file_name" :except t))))
+              (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                      read-tool (list long-arg))
+                                     :action)
+                          'allow))))
           ;; Round 3 #3: warn + output-warn-behavior=allow on truncated output drops unscanned tail.
           (let* ((ellama-tools-dlp-max-scan-size 12000)
                  (ellama-tools-dlp-output-default-action 'warn)
