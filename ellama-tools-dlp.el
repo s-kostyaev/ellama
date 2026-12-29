@@ -4899,16 +4899,31 @@ Each span is a plist with `:start', `:end', and `:rule-id'."
 (defun ellama-tools-dlp--json-string-like-p (text &optional truncated-p)
   "Return non-nil when TEXT is a JSON-encoded string literal.
 When TRUNCATED-P is non-nil, accept a string whose closing quote was cut off."
-  (let ((len (and (stringp text) (length text))))
-    (and len
-         (or (and (>= len 2)
-                  (eq (aref text 0) ?\")
-                  (eq (aref text (1- len)) ?\"))
-             (and (>= len 1)
-                  (eq (aref text 0) ?\")
-                  (or truncated-p
-                      (and (not (string-search "\n" text))
-                           (string-search "\\n" text))))))))
+  (when (and (stringp text)
+             (>= (length text) (if truncated-p 1 2))
+             (eq (aref text 0) ?\")
+             (not (string-search "\n" text))
+             (not (string-search "\r" text)))
+    (let* ((len (length text))
+           (has-closing
+            (and (>= len 2)
+                 (eq (aref text (1- len)) ?\")
+                 (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                       text (1- len) 1)))))
+      (when (or has-closing truncated-p)
+        (let ((limit (if has-closing (1- len) len))
+              (i 1)
+              (valid t))
+          (while (and valid (< i limit))
+            (let ((ch (aref text i)))
+              (cond
+               ((eq ch ?\\)
+                (setq i (+ i 2)))
+               ((eq ch ?\")
+                (setq valid nil))
+               (t
+                (setq i (1+ i))))))
+          valid)))))
 
 (defun ellama-tools-dlp--odd-preceding-backslashes-p (text pos lower-bound)
   "Return non-nil when POS in TEXT is preceded by an odd number of backslashes.
@@ -4953,78 +4968,138 @@ was cut off."
      (t
       (cons 0 len)))))
 
+(defun ellama-tools-dlp--pem-sep-len-at (text pos content-start content-end)
+  "Return line-separator length starting at POS in TEXT, or nil.
+CONTENT-START and CONTENT-END bound the slice.  Recognize raw LF/CRLF,
+JSON-escaped `\\n'/`\\r\\n', and double-escaped `\\\\n'/`\\\\r\\\\n'."
+  (when (< pos content-end)
+    (let ((ch (aref text pos)))
+      (cond
+       ((eq ch ?\n) 1)
+       ((and (eq ch ?\r)
+             (< (1+ pos) content-end)
+             (eq (aref text (1+ pos)) ?\n))
+        2)
+       ((and (eq ch ?\\)
+             (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                   text pos content-start)))
+        (cond
+         ;; Double-escaped CRLF: \\r\\n (6 chars: \ \ r \ \ n)
+         ((and (<= (+ pos 6) content-end)
+               (eq (aref text (+ pos 1)) ?\\)
+               (eq (aref text (+ pos 2)) ?r)
+               (eq (aref text (+ pos 3)) ?\\)
+               (eq (aref text (+ pos 4)) ?\\)
+               (eq (aref text (+ pos 5)) ?n))
+          6)
+         ;; JSON-escaped CRLF: \r\n (4 chars: \ r \ n)
+         ((and (<= (+ pos 4) content-end)
+               (eq (aref text (+ pos 1)) ?r)
+               (eq (aref text (+ pos 2)) ?\\)
+               (eq (aref text (+ pos 3)) ?n))
+          4)
+         ;; Double-escaped LF: \\n (3 chars: \ \ n)
+         ((and (<= (+ pos 3) content-end)
+               (eq (aref text (+ pos 1)) ?\\)
+               (eq (aref text (+ pos 2)) ?n))
+          3)
+         ;; JSON-escaped LF: \n (2 chars: \ n)
+         ((and (<= (+ pos 2) content-end)
+               (eq (aref text (+ pos 1)) ?n))
+          2)
+         (t nil)))
+       (t nil)))))
+
+(defun ellama-tools-dlp--pem-sep-len-before (text pos content-start)
+  "Return line-separator length ending right before POS in TEXT, or nil.
+CONTENT-START is the lower bound."
+  (when (> pos content-start)
+    (let ((last (aref text (1- pos))))
+      (cond
+       ((eq last ?\n)
+        (if (and (>= (- pos 2) content-start)
+                 (eq (aref text (- pos 2)) ?\r))
+            2
+          1))
+       ((eq last ?n)
+        (cond
+         ;; Double-escaped CRLF: \\r\\n
+         ((and (>= (- pos 6) content-start)
+               (eq (aref text (- pos 6)) ?\\)
+               (eq (aref text (- pos 5)) ?\\)
+               (eq (aref text (- pos 4)) ?r)
+               (eq (aref text (- pos 3)) ?\\)
+               (eq (aref text (- pos 2)) ?\\)
+               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                     text (- pos 6) content-start)))
+          6)
+         ;; JSON-escaped CRLF: \r\n
+         ((and (>= (- pos 4) content-start)
+               (eq (aref text (- pos 4)) ?\\)
+               (eq (aref text (- pos 3)) ?r)
+               (eq (aref text (- pos 2)) ?\\)
+               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                     text (- pos 4) content-start)))
+          4)
+         ;; Double-escaped LF: \\n
+         ((and (>= (- pos 3) content-start)
+               (eq (aref text (- pos 3)) ?\\)
+               (eq (aref text (- pos 2)) ?\\)
+               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                     text (- pos 3) content-start)))
+          3)
+         ;; JSON-escaped LF: \n
+         ((and (>= (- pos 2) content-start)
+               (eq (aref text (- pos 2)) ?\\)
+               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                     text (- pos 2) content-start)))
+          2)
+         (t nil)))
+       (t nil)))))
+
 (defun ellama-tools-dlp--pem-line-bounds (text pos content-start content-end)
   "Return (START . END) of the logical line around POS in TEXT.
-CONTENT-START and CONTENT-END bound the searchable slice.  Recognize both
-real newlines and JSON-escaped `\\n' separators."
+CONTENT-START and CONTENT-END bound the searchable slice."
   (let ((start content-start)
         (end content-end)
         (i pos))
     (while (> i content-start)
-      (cond
-       ((eq (aref text (1- i)) ?\n)
-        (setq start i
-              i content-start))
-       ((and (>= (- i 2) content-start)
-             (eq (aref text (- i 2)) ?\\)
-             (eq (aref text (1- i)) ?n))
-        (setq start i
-              i content-start))
-       (t
-        (setq i (1- i)))))
+      (if (ellama-tools-dlp--pem-sep-len-before text i content-start)
+          (setq start i
+                i content-start)
+        (setq i (1- i))))
     (setq i pos)
     (while (< i content-end)
-      (cond
-       ((eq (aref text i) ?\n)
-        (setq end i
-              i content-end))
-       ((and (< (1+ i) content-end)
-             (eq (aref text i) ?\\)
-             (eq (aref text (1+ i)) ?n))
-        (setq end i
-              i content-end))
-       (t
-        (setq i (1+ i)))))
+      (if (ellama-tools-dlp--pem-sep-len-at text i content-start content-end)
+          (setq end i
+                i content-end)
+        (setq i (1+ i))))
     (cons start end)))
 
-(defun ellama-tools-dlp--pem-next-line (text line-end content-end)
+(defun ellama-tools-dlp--pem-next-line (text line-end content-start content-end)
   "Return (START . END) for the logical line after LINE-END in TEXT, or nil.
-CONTENT-END is the upper bound."
-  (let ((next-start
-         (cond
-          ((>= line-end content-end) nil)
-          ((eq (aref text line-end) ?\n) (1+ line-end))
-          ((and (< (1+ line-end) content-end)
-                (eq (aref text line-end) ?\\)
-                (eq (aref text (1+ line-end)) ?n))
-           (+ line-end 2))
-          (t nil))))
-    (when (and next-start (<= next-start content-end))
-      (ellama-tools-dlp--pem-line-bounds
-       text next-start next-start content-end))))
+CONTENT-START and CONTENT-END bound the searchable slice."
+  (when-let* ((sep-len (ellama-tools-dlp--pem-sep-len-at
+                        text line-end content-start content-end)))
+    (let ((next-start (+ line-end sep-len)))
+      (when (<= next-start content-end)
+        (ellama-tools-dlp--pem-line-bounds
+         text next-start next-start content-end)))))
 
 (defun ellama-tools-dlp--pem-prev-line (text line-start content-start)
   "Return (START . END) for the logical line before LINE-START in TEXT, or nil.
 CONTENT-START is the lower bound."
-  (let ((prev-end
-         (cond
-          ((<= line-start content-start) nil)
-          ((eq (aref text (1- line-start)) ?\n) (1- line-start))
-          ((and (>= (- line-start 2) content-start)
-                (eq (aref text (- line-start 2)) ?\\)
-                (eq (aref text (1- line-start)) ?n))
-           (- line-start 2))
-          (t nil))))
-    (when (and prev-end (>= prev-end content-start))
-      (if (or (= prev-end content-start)
-              (eq (aref text (1- prev-end)) ?\n)
-              (and (>= (- prev-end 2) content-start)
-                   (eq (aref text (- prev-end 2)) ?\\)
-                   (eq (aref text (1- prev-end)) ?n)))
-          (cons prev-end prev-end)
-        (cons (car (ellama-tools-dlp--pem-line-bounds
-                    text (1- prev-end) content-start prev-end))
-              prev-end)))))
+  (when-let* ((sep-len (ellama-tools-dlp--pem-sep-len-before
+                        text line-start content-start)))
+    (let ((prev-end (- line-start sep-len)))
+      (when (>= prev-end content-start)
+        (if (or (= prev-end content-start)
+                (ellama-tools-dlp--pem-sep-len-before
+                 text prev-end content-start))
+            (cons prev-end prev-end)
+          (cons (car (ellama-tools-dlp--pem-line-bounds
+                      text (1- prev-end) content-start prev-end))
+                prev-end))))))
 
 (defun ellama-tools-dlp--pem-strip-line-prefix (line)
   "Return LINE without leading whitespace, line numbers, or diff markers."
@@ -5046,11 +5121,16 @@ CONTENT-START is the lower bound."
 (defun ellama-tools-dlp--pem-base64-line-p (line &optional boundary-p)
   "Return non-nil when LINE is a PEM private key base64 body line.
 When BOUNDARY-P is non-nil, also accept a shorter base64 fragment cut at a
-buffer boundary."
+buffer boundary or an unpadded 4/8/12-character final PEM line."
   (let ((core (ellama-tools-dlp--pem-strip-line-prefix line))
         (case-fold-search nil))
     (and (string-match-p "\\`[A-Za-z0-9+/]\\{4,\\}=\\{0,2\\}\\'" core)
          (or (string-match-p "=\\'" core)
+             (and boundary-p
+                  (= (mod (length core) 4) 0)
+                  (or (string-match-p "[0-9+/]" core)
+                      (and (string-match-p "[A-Z]" core)
+                           (string-match-p "[a-z]" core))))
              (and (>= (length core) (if boundary-p 6 16))
                   (or (string-match-p "[0-9+/]" core)
                       (and (string-match-p "[A-Z]" core)
@@ -5098,7 +5178,7 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                    (saw-body nil)
                    (next (when (string-empty-p (string-trim trailing))
                            (ellama-tools-dlp--pem-next-line
-                            text (cdr cur) cend)))
+                            text (cdr cur) cstart cend)))
                    (done nil))
               (while (and next (not done))
                 (let ((line (substring text (car next) (cdr next))))
@@ -5110,19 +5190,19 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                     (setq span-end (cdr next)
                           saw-header t
                           next (ellama-tools-dlp--pem-next-line
-                                text (cdr next) cend)))
+                                text (cdr next) cstart cend)))
                    ((and saw-header (not saw-body)
                          (string-empty-p
                           (ellama-tools-dlp--pem-strip-line-prefix line)))
                     (setq span-end (cdr next)
                           next (ellama-tools-dlp--pem-next-line
-                                text (cdr next) cend)))
+                                text (cdr next) cstart cend)))
                    ((ellama-tools-dlp--pem-base64-line-p
                      line (>= (cdr next) cend))
                     (setq span-end (cdr next)
                           saw-body t
                           next (ellama-tools-dlp--pem-next-line
-                                text (cdr next) cend)))
+                                text (cdr next) cstart cend)))
                    (t
                     (setq done t)))))
               (push (cons ms span-end) covered)
@@ -5143,6 +5223,7 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
             (let* ((cur (ellama-tools-dlp--pem-line-bounds text ms cstart cend))
                    (span-start ms)
                    (prev (ellama-tools-dlp--pem-prev-line text (car cur) cstart))
+                   (first-step t)
                    (done nil))
               (while (and prev (not done))
                 (let ((line (substring text (car prev) (cdr prev))))
@@ -5151,9 +5232,10 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                     (setq span-start (+ (car prev) (match-beginning 0))
                           done t))
                    ((or (ellama-tools-dlp--pem-base64-line-p
-                         line (<= (car prev) cstart))
+                         line (or first-step (<= (car prev) cstart)))
                         (ellama-tools-dlp--pem-header-line-p line))
                     (setq span-start (car prev)
+                          first-step nil
                           prev (ellama-tools-dlp--pem-prev-line
                                 text (car prev) cstart)))
                    ((string-empty-p
@@ -5164,8 +5246,9 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                                (let ((bline (substring text (car before) (cdr before))))
                                  (or (ellama-tools-dlp--pem-header-line-p bline)
                                      (ellama-tools-dlp--pem-base64-line-p
-                                      bline (<= (car before) cstart)))))
+                                      bline (or first-step (<= (car before) cstart))))))
                           (setq span-start (car prev)
+                                first-step nil
                                 prev before)
                         (setq done t))))
                    (t
@@ -5203,7 +5286,7 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                         (string-prefix-p "Process " line)
                         (string-prefix-p "Warning: file " line))))
         (setq skipped (1+ skipped)
-              cur (ellama-tools-dlp--pem-next-line text (cdr cur) cend)))
+              cur (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
       (while (and cur (not done))
         (let ((line (substring text (car cur) (cdr cur))))
           (cond
@@ -5216,10 +5299,10 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                 (ellama-tools-dlp--pem-header-line-p line))
             (unless span-start (setq span-start (car cur)))
             (setq span-end (cdr cur)
-                  cur (ellama-tools-dlp--pem-next-line text (cdr cur) cend)))
+                  cur (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
            ((and span-start
                  (string-empty-p (ellama-tools-dlp--pem-strip-line-prefix line)))
-            (let ((next (ellama-tools-dlp--pem-next-line text (cdr cur) cend)))
+            (let ((next (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
               (if (and next
                        (ellama-tools-dlp--pem-base64-line-p
                         (substring text (car next) (cdr next))))
@@ -5261,19 +5344,24 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                      (not (ellama-tools-dlp--pem-header-line-p trimmed)))
             (push trimmed needles)))))
      (t
-      (let ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice))))
-        (when (and (>= (length val) min-len)
-                   (not (string-match-p "\\`=+\\'" val)))
-          (push val needles))
+      (let* ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice)))
+             (added-rhs nil))
         (when (string-match
-               "\\`[^ \t\r\n=:]+\\(?:[ \t]*[=:]\\|[ \t]+\\)[ \t]*\\(.+\\)\\'"
+               "\\`\\([^ \t\r\n=:]+\\)\\(?:[ \t]*[=:]\\|[ \t]+\\)[ \t]*\\(.+\\)\\'"
                val)
-          (let ((rhs (ellama-tools-dlp--strip-matching-quotes
-                      (string-trim (match-string 1 val)))))
+          (let ((lhs (match-string 1 val))
+                (rhs (ellama-tools-dlp--strip-matching-quotes
+                      (string-trim (match-string 2 val)))))
             (when (and (>= (length rhs) min-len)
                        (not (string-match-p "\\`=+\\'" rhs))
                        (not (equal rhs val)))
-              (push rhs needles)))))))
+              (push rhs needles)
+              (when (string-match-p "\\`[A-Za-z_][A-Za-z0-9_.-]*\\'" lhs)
+                (setq added-rhs t)))))
+        (when (and (not added-rhs)
+                   (>= (length val) min-len)
+                   (not (string-match-p "\\`=+\\'" val)))
+          (push val needles)))))
     (nreverse needles)))
 
 (defun ellama-tools-dlp--source-file-secret-needles (file context)
@@ -5365,27 +5453,27 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
 (defun ellama-tools-dlp--match-source-needle-spans (text needle)
   "Return (START . END) spans in TEXT matching NEEDLE or its slices."
   (let* ((min-len ellama-tools-dlp--source-fragment-min-length)
+         (anchor-len (max 1 (/ min-len 2)))
          (nlen (length needle))
          (tlen (length text))
          (spans nil))
     (when (and (>= nlen min-len) (>= tlen min-len))
-      (let* ((step (max 1 (/ min-len 2)))
-             (offsets nil)
-             (off 0))
-        (while (<= (+ off min-len) nlen)
+      (let ((offsets nil)
+            (off 0))
+        (while (<= (+ off anchor-len) nlen)
           (push off offsets)
-          (setq off (+ off step)))
-        (let ((tail-off (- nlen min-len)))
+          (setq off (+ off anchor-len)))
+        (let ((tail-off (- nlen anchor-len)))
           (unless (and offsets (= (car offsets) tail-off))
             (push tail-off offsets)))
         (dolist (anchor-off (nreverse offsets))
-          (let ((anchor (substring needle anchor-off (+ anchor-off min-len)))
+          (let ((anchor (substring needle anchor-off (+ anchor-off anchor-len)))
                 (pos 0))
             (while (setq pos (string-search anchor text pos))
               (let ((ti (1- pos))
                     (ni (1- anchor-off))
-                    (tk (+ pos min-len))
-                    (nk (+ anchor-off min-len)))
+                    (tk (+ pos anchor-len))
+                    (nk (+ anchor-off anchor-len)))
                 (while (and (>= ti 0) (>= ni 0)
                             (eq (aref text ti) (aref needle ni)))
                   (setq ti (1- ti)
@@ -5394,7 +5482,9 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                             (eq (aref text tk) (aref needle nk)))
                   (setq tk (1+ tk)
                         nk (1+ nk)))
-                (push (cons (1+ ti) tk) spans)
+                (let ((start (1+ ti)))
+                  (when (>= (- tk start) min-len)
+                    (push (cons start tk) spans)))
                 (setq pos (max (1+ pos) tk))))))))
     (ellama-tools-dlp--merge-pair-spans spans)))
 
@@ -5478,11 +5568,39 @@ scan, or when FINDINGS contain spanless entries."
                           found)))
                 (when (and ws (> ws min-pos))
                   (setq cut-pos ws))))
-            ;; Avoid ending the JSON slice on an unescaped trailing backslash.
+            ;; Avoid ending the JSON slice on an unescaped trailing backslash,
+            ;; an incomplete `\uXXXX' escape, or a dangling UTF-16 high surrogate.
             (while (and (> cut-pos min-pos)
                         (ellama-tools-dlp--odd-preceding-backslashes-p
                          prefix cut-pos min-pos))
-              (setq cut-pos (1- cut-pos))))
+              (setq cut-pos (1- cut-pos)))
+            (let ((trimmed t))
+              (while (and trimmed (> cut-pos min-pos))
+                (setq trimmed nil)
+                (let ((back 2))
+                  (while (and (not trimmed) (<= back 5) (>= (- cut-pos back) min-pos))
+                    (let ((pos (- cut-pos back)))
+                      (when (and (eq (aref prefix pos) ?\\)
+                                 (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                                       prefix pos min-pos))
+                                 (let ((case-fold-search t))
+                                   (string-match-p
+                                    "\\`\\\\u[0-9A-F]\\{0,3\\}\\'"
+                                    (substring prefix pos cut-pos))))
+                        (setq cut-pos pos
+                              trimmed t)))
+                    (setq back (1+ back))))
+                (when (and (not trimmed) (>= (- cut-pos 6) min-pos))
+                  (let ((pos (- cut-pos 6)))
+                    (when (and (eq (aref prefix pos) ?\\)
+                               (not (ellama-tools-dlp--odd-preceding-backslashes-p
+                                     prefix pos min-pos))
+                               (let ((case-fold-search t))
+                                 (string-match-p
+                                  "\\`\\\\uD[89AB][0-9A-F]\\{2\\}\\'"
+                                  (substring prefix pos cut-pos))))
+                      (setq cut-pos pos
+                            trimmed t)))))))
         (let ((nl (let ((i (1- raw-cut)) (found nil))
                     (while (and (>= i 0) (not found))
                       (when (eq (aref prefix i) ?\n)

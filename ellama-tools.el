@@ -1482,6 +1482,22 @@ OUTPUT-CONTEXT may include source metadata under `:source-info'."
           (ellama-tools--output-truncation-notice
            tool-name truncation source-info saved-path))))))
 
+(defun ellama-tools--dlp-allow-output-from-scan (scan text tool-name)
+  "Return safe allowed output for SCAN on TEXT from TOOL-NAME.
+When SCAN was truncated in enforce mode, drop the unscanned tail via
+`ellama-tools-dlp--safe-truncated-redaction' or fail closed to block."
+  (let* ((ctx (plist-get scan :context))
+         (truncated (and (plistp ctx) (plist-get ctx :truncated))))
+    (if (and truncated (eq ellama-tools-dlp-mode 'enforce))
+        (or (ellama-tools-dlp--safe-truncated-redaction
+             (or (plist-get scan :prepared-text) text)
+             ctx
+             nil)
+            (plist-get (plist-get scan :verdict) :message)
+            (format "DLP blocked output for tool %s (payload exceeded max scan size)"
+                    tool-name))
+      text)))
+
 (defun ellama-tools--dlp-handle-output-string
     (tool-name text &optional tool-metadata output-context)
   "Scan output TEXT for TOOL-NAME and return filtered result.
@@ -1516,7 +1532,7 @@ OUTPUT-CONTEXT may provide `:pem-open-before' and `:source-files'."
       ((or 'warn 'warn-strong)
        (pcase ellama-tools-dlp-output-warn-behavior
          ('allow
-          text)
+          (ellama-tools--dlp-allow-output-from-scan scan text tool-name))
          ('redact
           (ellama-tools--dlp-redact-output-from-scan
            scan text tool-name))
@@ -1527,7 +1543,7 @@ OUTPUT-CONTEXT may provide `:pem-open-before' and `:source-files'."
           (pcase (ellama-tools--dlp-output-warn-choice
                   tool-name (plist-get verdict :message) text findings)
             ('allow
-             text)
+             (ellama-tools--dlp-allow-output-from-scan scan text tool-name))
             ('redact
              (ellama-tools--dlp-redact-output-from-scan
               scan text tool-name))
@@ -1796,16 +1812,34 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
             ;; on the lookahead-free budget text so sieve edits cannot pull
             ;; lookahead bytes into the output.
             (when (eq policy-source 'decision-sieve-redact)
-              (let* ((recheck (ellama-tools-dlp--scan-text
+              (let* ((ellama-tools-dlp-log-targets nil)
+                     (recheck (ellama-tools-dlp--scan-text
                                rendered-text
                                (ellama-tools--dlp-make-scan-context
                                 'output tool-name nil scan-meta)))
                      (rv (plist-get recheck :verdict)))
                 (pcase (plist-get rv :action)
+                  ('allow
+                   nil)
                   ('redact
-                   (setq rendered-text (or (plist-get rv :redacted-text)
-                                           rendered-text)))
-                  ('block
+                   (if-let* ((rtext (plist-get rv :redacted-text)))
+                       (let* ((rlines (split-string rtext "\n"))
+                              (capped
+                               (mapcar
+                                (lambda (l)
+                                  (if (> (length l) max-line-length)
+                                      (progn
+                                        (setq long-lines (1+ long-lines))
+                                        (ellama-tools--cap-budget-line-width
+                                         l max-line-length nil))
+                                    l))
+                                rlines)))
+                         (setq rendered-text (string-join capped "\n")))
+                     (setq blocked-msg
+                           (or (plist-get rv :message)
+                               (format "DLP blocked output for tool %s"
+                                       tool-name)))))
+                  (_
                    (setq blocked-msg
                          (or (plist-get rv :message)
                              (format "DLP blocked output for tool %s"
@@ -2871,9 +2905,7 @@ TARGET matches a path that the detector can resolve locally."
                (when incomplete
                  (setq truncated t))
                (cond
-                ((and (eq action 'block)
-                      (not (and (eq (plist-get verdict :policy-source) 'truncation-guard)
-                                (ellama-tools-dlp--irreversible-scan-p context))))
+                ((eq action 'block)
                  (throw 'done
                         (list :action 'block
                               :message (or message
@@ -9335,7 +9367,18 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                                    "DLP blocked task template content"))))
                       ((or 'warn 'warn-strong)
                        (pcase ellama-tools-dlp-output-warn-behavior
-                         ('allow raw-text)
+                         ('allow
+                          (if (and (eq ellama-tools-dlp-mode 'enforce)
+                                   (plist-get (plist-get scan :context) :truncated))
+                              (or (ellama-tools-dlp--safe-truncated-redaction
+                                   (or (plist-get scan :prepared-text) raw-text)
+                                   (plist-get scan :context)
+                                   nil)
+                                  (error "%s"
+                                         (ellama-tools--task-template-error
+                                          (or (plist-get verdict :message)
+                                              "DLP blocked task template content"))))
+                            raw-text))
                          ('redact
                           (or (ellama-tools--dlp-try-redact-from-scan scan raw-text)
                               (error "%s"
@@ -9353,7 +9396,18 @@ TEMPLATE-BASE, ROLE and ARGUMENTS are used for template rendering and hints."
                                   (plist-get verdict :message)
                                   raw-text
                                   findings)
-                            ('allow raw-text)
+                            ('allow
+                             (if (and (eq ellama-tools-dlp-mode 'enforce)
+                                      (plist-get (plist-get scan :context) :truncated))
+                                 (or (ellama-tools-dlp--safe-truncated-redaction
+                                      (or (plist-get scan :prepared-text) raw-text)
+                                      (plist-get scan :context)
+                                      nil)
+                                     (error "%s"
+                                            (ellama-tools--task-template-error
+                                             (or (plist-get verdict :message)
+                                                 "DLP blocked task template content"))))
+                               raw-text))
                             ('redact
                              (or (ellama-tools--dlp-try-redact-from-scan scan raw-text)
                                  (error "%s"
