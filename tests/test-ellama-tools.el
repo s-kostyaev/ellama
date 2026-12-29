@@ -9416,6 +9416,31 @@ END_ELLAMA_AGENT_STATE"))
         (should-not prompted)
         (should (equal out "xx[REDACTED:token]yy"))))))
 
+(ert-deftest test-ellama-tools-cleanup-all-processes-on-exit-kills-synchronously ()
+  (ellama-test--ensure-local-ellama-tools)
+  (let* ((ellama-tools--processes (make-hash-table :test 'equal))
+         (ellama-tools--active-shell-commands nil)
+         (ellama-tools--next-process-id 0)
+         (bg-buf (generate-new-buffer " *test-exit-bg*"))
+         (fg-buf (generate-new-buffer " *test-exit-fg*"))
+         (bg-proc (start-file-process "test-exit-bg" bg-buf "sh" "-c" "sleep 30"))
+         (fg-proc (start-file-process "test-exit-fg" fg-buf "sh" "-c" "sleep 30")))
+    (unwind-protect
+        (let ((bg-entry (ellama-tools--register-background-process
+                         bg-proc bg-buf "sleep 30" default-directory nil nil))
+              (fg-entry (list :process fg-proc :buffer fg-buf :cmd "sleep 30")))
+          (push fg-entry ellama-tools--active-shell-commands)
+          (should (process-live-p bg-proc))
+          (should (process-live-p fg-proc))
+          (ellama-tools--cleanup-all-processes-on-exit)
+          (should-not (process-live-p bg-proc))
+          (should-not (process-live-p fg-proc))
+          (should (null (plist-get bg-entry :stop-timers))))
+      (when (process-live-p bg-proc) (delete-process bg-proc))
+      (when (process-live-p fg-proc) (delete-process fg-proc))
+      (when (buffer-live-p bg-buf) (kill-buffer bg-buf))
+      (when (buffer-live-p fg-buf) (kill-buffer fg-buf)))))
+
 (provide 'test-ellama-tools)
 
 ;;; test-ellama-tools.el ends here

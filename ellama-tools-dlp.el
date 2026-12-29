@@ -811,12 +811,10 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
 (defconst ellama-tools-dlp--cli-non-password-p-commands
   '("mkdir" "rmdir" "cp" "mv" "rm" "ln" "install" "chmod" "chown"
     "ls" "cat" "head" "tail" "tar" "gzip" "grep" "egrep" "fgrep"
-    "rg" "ag" "sed" "awk" "find" "xargs" "git" "diff" "patch"
+    "rg" "ag" "sed" "awk" "find" "git" "diff" "patch"
     "ps" "pgrep" "pkill" "lsof" "kill" "top" "htop"
-    "ssh" "scp" "sftp" "rsync" "psql" "redis-cli" "nc" "netcat"
-    "nmap" "curl" "wget" "python" "python3" "node" "npm" "npx"
-    "pnpm" "yarn" "cargo" "go" "dune" "opam" "emacs" "emacsclient"
-    "make" "cmake")
+    "scp" "sftp" "rsync" "wget" "npm" "npx" "pnpm" "yarn"
+    "cargo" "go" "dune" "opam" "emacs" "emacsclient" "cmake")
   "CLI commands whose `-p'/`-P' flag is not a password or secret.")
 
 (defun ellama-tools-dlp--generic-secret-valid-p (match-text _text _start _end)
@@ -878,7 +876,7 @@ EXTRA-CHARS is a list of additional disallowed adjacent characters."
 (defun ellama-tools-dlp--cli-command-before-pos (text pos)
   "Return `(COMMAND . SUBCOMMAND)' for shell segment in TEXT before POS."
   (let* ((prefix (substring text 0 pos))
-         (seg-start (if (string-match ".*\\(?:&&\\|||\\|[;|\n]\\)" prefix)
+         (seg-start (if (string-match ".*\\(?:&&\\|||\\|\\$(\\|[;|\n(]\\)" prefix)
                         (match-end 0)
                       0))
          (segment (string-trim (substring prefix seg-start)))
@@ -3369,9 +3367,10 @@ character, or nil otherwise."
         (cons (concat chars) index-map)))))
 
 (defun ellama-tools-dlp--deconcat-with-map (text)
-  "Collapse simple `+' string concatenations in TEXT with an index map.
-Return (SHADOW . INDEX-MAP) when TEXT contains token-joining `+' operators,
-or nil otherwise."
+  "Collapse simple string concatenations in TEXT with an index map.
+Handles `+' token joins (e.g. `\"a\" + \"b\"') as well as adjacent quoted
+string literals (e.g. `\"a\" \"b\"', `''a''''b''', `(concat \"a\" \"b\")').
+Return (SHADOW . INDEX-MAP) when TEXT contains such joins, or nil."
   (let ((pos 0)
         (len (length text))
         (drop (make-hash-table :test 'eql))
@@ -3379,10 +3378,12 @@ or nil otherwise."
     (save-match-data
       (while (and (< pos len)
                   (string-match
-                   "[A-Za-z0-9_-]\\([ \t]*[\"'`]?[ \t]*\\+[ \t]*[\"'`]?[ \t]*\\)[A-Za-z0-9_-]"
+                   (concat
+                    "\\(?:[A-Za-z0-9_-]\\([ \t]*[\"'`]?[ \t]*\\+[ \t]*[\"'`]?[ \t]*\\)[A-Za-z0-9_-]"
+                    "\\|[^ \t\r\n\"']\\(\"[ \t]*\"\\|'[ \t]*'\\)[^ \t\r\n\"']\\)")
                    text pos))
-        (let ((s (match-beginning 1))
-              (e (match-end 1)))
+        (let ((s (or (match-beginning 1) (match-beginning 2)))
+              (e (or (match-end 1) (match-end 2))))
           (cl-loop for i from s below e do (puthash i t drop))
           (setq found t)
           (setq pos e))))
@@ -3399,13 +3400,17 @@ or nil otherwise."
         (cons (concat chars) index-map)))))
 
 (defun ellama-tools-dlp--decoded-rules-for-scan ()
-  "Return built-in secret and structured PII rules safe for decoded payloads."
+  "Return secret, custom regex, and structured PII rules for decoded payloads."
   (append
    (when ellama-tools-dlp-scan-file-secrets
      (cl-remove-if
       (lambda (rule)
         (equal (plist-get rule :id) "secret-credential-file-path"))
       ellama-tools-dlp--default-file-secret-rules))
+   (cl-remove-if
+    (lambda (rule)
+      (eq (plist-get rule :risk-class) 'irreversible))
+    ellama-tools-dlp-regex-rules)
    (when ellama-tools-dlp-scan-pii
      (cl-remove-if
       (lambda (rule)
@@ -3513,11 +3518,14 @@ or nil otherwise."
               (vconcat (nreverse ends)))))))
 
 (defun ellama-tools-dlp--encoded-payload-finding (decoded context rules ms me encoding)
-  "Check DECODED text against RULES in CONTEXT and return an encoded finding.
+  "Check DECODED text against RULES and env-exact secrets in CONTEXT.
 MS and ME are the span offsets in the original text; ENCODING is \"base64\",
 \"base32\", or \"hex\"."
   (when decoded
-    (let ((hit-secret nil)
+    (let ((hit-secret
+           (and ellama-tools-dlp-scan-env-exact-secrets
+                (not (null (ellama-tools-dlp--detect-exact-secret-findings
+                            decoded context)))))
           (hit-pii nil))
       (dolist (rule rules)
         (unless (and hit-secret hit-pii)
@@ -3541,7 +3549,7 @@ TEXT is the normalized payload and CONTEXT is the DLP scan context."
         (case-fold-search nil)
         (seen (make-hash-table :test 'equal))
         (findings nil))
-    (when rules
+    (when (or rules ellama-tools-dlp-scan-env-exact-secrets)
       (save-match-data
         ;; 1. Standalone Base64 / Base64URL tokens.
         (let ((pos 0))
@@ -3652,6 +3660,36 @@ the updated findings list."
                   (setq all-findings (nconc all-findings (list sf))))))))))
     all-findings))
 
+(defun ellama-tools-dlp--merge-shadow-exact-findings
+    (all-findings shadow index-map context &optional end-map)
+  "Run exact env-secret detection on SHADOW in CONTEXT and map hits back.
+INDEX-MAP maps shadow positions to original start offsets; END-MAP, when
+non-nil, maps shadow positions to original exclusive end offsets.
+Deduplicate against ALL-FINDINGS and return the updated findings list."
+  (if (not ellama-tools-dlp-scan-env-exact-secrets)
+      all-findings
+    (let ((seen (make-hash-table :test 'equal)))
+      (dolist (f all-findings)
+        (puthash (list (plist-get f :rule-id)
+                       (plist-get f :match-start)
+                       (plist-get f :match-end))
+                 t seen))
+      (dolist (sf (ellama-tools-dlp--detect-exact-secret-findings shadow context))
+        (let ((ss (plist-get sf :match-start))
+              (se (plist-get sf :match-end)))
+          (when (and (integerp ss) (integerp se) (< ss se))
+            (let* ((os (aref index-map ss))
+                   (oe (if end-map
+                           (aref end-map (1- se))
+                         (1+ (aref index-map (1- se)))))
+                   (key (list (plist-get sf :rule-id) os oe)))
+              (unless (gethash key seen)
+                (puthash key t seen)
+                (setq sf (plist-put (copy-sequence sf) :match-start os))
+                (setq sf (plist-put sf :match-end oe))
+                (setq all-findings (nconc all-findings (list sf))))))))
+      all-findings)))
+
 (defun ellama-tools-dlp--detect-regex-findings
     (text context &optional rules ignored-builtins)
   "Return regex detector findings for TEXT in CONTEXT.
@@ -3723,14 +3761,39 @@ IGNORED-BUILTINS lists IDs of built-in irreversible rules to omit."
         (setq all-findings
               (ellama-tools-dlp--merge-shadow-findings
                all-findings (nth 0 pct) (nth 1 pct) context non-person-rules
-               (nth 2 pct)))))
-    (when (and ellama-tools-dlp-scan-file-secrets (null rules))
+               (nth 2 pct)))
+        (when (null rules)
+          (setq all-findings
+                (ellama-tools-dlp--merge-shadow-exact-findings
+                 all-findings (nth 0 pct) (nth 1 pct) context (nth 2 pct))))))
+    (when (and (or ellama-tools-dlp-scan-file-secrets
+                   ellama-tools-dlp-scan-env-exact-secrets
+                   ellama-tools-dlp-regex-rules)
+               (null rules))
       (when-let* ((deconcat (ellama-tools-dlp--deconcat-with-map text)))
-        (setq all-findings
-              (ellama-tools-dlp--merge-shadow-findings
-               all-findings (car deconcat) (cdr deconcat) context
-               ellama-tools-dlp--default-file-secret-rules))))
-    (when (and (or ellama-tools-dlp-scan-file-secrets ellama-tools-dlp-scan-pii)
+        (let ((deconcat-rules
+               (append
+                (when ellama-tools-dlp-scan-file-secrets
+                  (cl-remove-if
+                   (lambda (rule)
+                     (equal (plist-get rule :id) "secret-credential-file-path"))
+                   ellama-tools-dlp--default-file-secret-rules))
+                (cl-remove-if
+                 (lambda (rule)
+                   (eq (plist-get rule :risk-class) 'irreversible))
+                 ellama-tools-dlp-regex-rules))))
+          (when deconcat-rules
+            (setq all-findings
+                  (ellama-tools-dlp--merge-shadow-findings
+                   all-findings (car deconcat) (cdr deconcat) context
+                   deconcat-rules)))
+          (setq all-findings
+                (ellama-tools-dlp--merge-shadow-exact-findings
+                 all-findings (car deconcat) (cdr deconcat) context)))))
+    (when (and (or ellama-tools-dlp-scan-file-secrets
+                   ellama-tools-dlp-scan-pii
+                   ellama-tools-dlp-scan-env-exact-secrets
+                   ellama-tools-dlp-regex-rules)
                (null rules))
       (setq all-findings
             (nconc all-findings

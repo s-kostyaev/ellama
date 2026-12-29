@@ -3114,14 +3114,21 @@
                    "custom-tool -p ./tmp/build-output"
                    "custom-tool -p ../shared/config-dir"
                    "grep -P 'fooBar_12345' file.txt"
+                   "ssh -p 2222 user@host"
+                   "psql -p 5432 mydb"
+                   "(mkdir -p ./nested/output)"
                    "docker run -p 127.0.0.1:8080:80 nginx"))
       (let* ((findings (ellama-tools-dlp--detect-findings cmd ctx cmd)))
         (should-not (cl-some (lambda (f)
                                (equal (plist-get f :rule-id) "secret-cli-flag"))
                              findings))))
-    ;; Real password/secret flags must still be caught.
+    ;; Real password/secret flags must still be caught (including python/node/subshells).
     (dolist (cmd '("mysql -u root -p Sup3rS3cret!Pass"
                    "docker login -u me -p Sup3rS3cret!Pass"
+                   "python3 app.py -p Sup3rS3cret!Pass"
+                   "node app.js -p Sup3rS3cret!Pass"
+                   "curl -p Sup3rS3cret!Pass https://example.com"
+                   "(custom-tool -p Sup3rS3cret!Pass)"
                    "mycli --password Sup3rS3cret!Pass"
                    "mycli --password ./Sk7!pq9zXy2"
                    "mycli --api-key Ak9!xYz123456789"
@@ -3136,6 +3143,48 @@
       (should (cl-some (lambda (f)
                          (equal (plist-get f :rule-id) "secret-generic-assignment"))
                        findings)))))
+
+(ert-deftest test-ellama-tools-dlp-stage1-decoded-env-exact-concat-and-custom-rules ()
+  "Verify decoded env-exact, adjacent quoted concat, and custom regex rules."
+  (let* ((secret "Zx9!Qw7#Mn4$Kp2@Rt8")
+         (process-environment (cons (concat "MY_SERVICE_API_KEY=" secret)
+                                    process-environment))
+         (ellama-tools-dlp--exact-secret-cache nil)
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-env-exact-secrets t)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii nil)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets '(memory))
+         (ellama-tools-dlp-regex-rules
+          '((:id "custom-corp-tok"
+                 :pattern "CORPTOK_[A-Z0-9]\\{12\\}"
+                 :directions (output))))
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output :tool-name "read_file" :payload-length 512))
+         (wrapped-b64 (base64-encode-string (concat "hdr=" secret) t))
+         (pct-secret (replace-regexp-in-string "!" "%21" secret t t))
+         (custom-b64 (base64-encode-string "id=CORPTOK_ABCDEF123456" t))
+         (payload
+          (concat
+           "b64=" wrapped-b64 " "
+           "pct=" pct-secret " "
+           "elisp=(concat \"Zx9!Qw7#\" \"Mn4$Kp2@Rt8\") "
+           "stripe=(concat \"sk_live_\" \"9988776655443322\") "
+           "sh='sk_live_''1122334455667788' "
+           "custom_b64=" custom-b64 " "
+           "custom_cat=(concat \"CORPTOK_\" \"ZYXWVU987654\")")))
+    (let* ((res (ellama-tools-dlp--scan-text payload ctx))
+           (out (plist-get (plist-get res :verdict) :redacted-text)))
+      (should (eq (plist-get (plist-get res :verdict) :action) 'redact))
+      (should-not (string-match-p (regexp-quote wrapped-b64) out))
+      (should-not (string-match-p (regexp-quote pct-secret) out))
+      (should-not (string-match-p "Mn4\\$Kp2@Rt8" out))
+      (should-not (string-match-p "9988776655443322" out))
+      (should-not (string-match-p "1122334455667788" out))
+      (should-not (string-match-p (regexp-quote custom-b64) out))
+      (should-not (string-match-p "ZYXWVU987654" out)))))
 
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

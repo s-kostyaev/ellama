@@ -6956,7 +6956,25 @@ Escalates to `SIGTERM' and `SIGKILL' if the process stays alive."
      (ellama-tools--stop-process-entry entry 'SIGTERM))
    ellama-tools--processes))
 
-(add-hook 'kill-emacs-hook #'ellama-tools--cleanup-all-processes)
+(defun ellama-tools--stop-process-entry-immediately (entry)
+  "Stop process ENTRY synchronously without scheduling escalation timers."
+  (ellama-tools--cancel-process-stop-timers entry)
+  (let ((proc (plist-get entry :process)))
+    (when (and (processp proc) (process-live-p proc))
+      (ignore-errors (ellama-tools--process-signal-group proc 'SIGTERM))
+      (when (process-live-p proc)
+        (ignore-errors (delete-process proc))))))
+
+(defun ellama-tools--cleanup-all-processes-on-exit ()
+  "Stop all active and managed processes synchronously on Emacs exit."
+  (dolist (entry ellama-tools--active-shell-commands)
+    (ellama-tools--stop-process-entry-immediately entry))
+  (maphash
+   (lambda (_id entry)
+     (ellama-tools--stop-process-entry-immediately entry))
+   ellama-tools--processes))
+
+(add-hook 'kill-emacs-hook #'ellama-tools--cleanup-all-processes-on-exit)
 
 (defun ellama-tools--cleanup-current-buffer-processes ()
   "Stop managed processes owned by the current Ellama session buffer."
