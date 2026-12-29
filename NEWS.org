@@ -1,3 +1,8 @@
+* Version 1.44.2
+- Declare ~ellama-blueprint-select~ and require ~ellama-blueprint~ in
+  ~ellama-community-prompts-select-blueprint~ to fix native-compiler warnings
+  and missing-function errors when package autoloads are absent.
+
 * Version 1.44.1
 - Replace JSON wire-level patching in ~ellama-tools-dlp.el~ with AST-based
   scanning for complete JSON payloads: parse RFC 8259 JSON before text

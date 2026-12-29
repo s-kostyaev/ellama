@@ -32,6 +32,8 @@
 (require 'plz)
 (require 'ellama)
 
+(declare-function ellama-blueprint-select "ellama-blueprint")
+
 (defcustom ellama-community-prompts-url "https://raw.githubusercontent.com/f/awesome-chatgpt-prompts/main/prompts.csv"
   "The URL of the community prompts collection."
   :type 'string
@@ -147,6 +149,7 @@ Returns the collection of community prompts."
 The user is prompted to choose a role, and then a
 corresponding prompt is inserted into a blueprint buffer."
   (interactive)
+  (require 'ellama-blueprint)
   (ellama-blueprint-select '(:source community)))
 
 (provide 'ellama-community-prompts)
