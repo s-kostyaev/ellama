@@ -4331,5 +4331,130 @@
                 (should-not (string-search "AlphaBetaGamma" out)))))
         (ignore-errors (delete-file tmp))))))
 
+(ert-deftest test-ellama-tools-dlp-review-round5-edge-cases ()
+  "Regression tests for Round 5 adversarial review findings."
+  (let ((ellama-tools-dlp-enabled t)
+        (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-scan-file-secrets t)
+        (ellama-tools-dlp-scan-pii t)
+        (ellama-tools-dlp-output-default-action 'redact)
+        (ellama-tools-dlp-log-targets nil)
+        (ellama-tools-dlp-policy-overrides nil)
+        (ellama-tools-dlp-llm-check-enabled nil)
+        (ellama-tools-dlp-decision-sieve-enabled nil)
+        (q (char-to-string 39)))
+    ;; HIGH-1: Long backslash runs in partial/leading PEM scanning stay linear O(N).
+    (let* ((s1 (concat "-----BEGIN RSA PRIVATE KEY-----" (make-string 20000 ?\\)))
+           (s2 (concat "{\"k\":\"-----BEGIN RSA PRIVATE KEY-----"
+                       (make-string 10000 ?\\) "\"}"))
+           (s3 (make-string 20000 ?\\))
+           (ctx2 (ellama-tools-dlp--make-scan-context
+                  :direction 'output :tool-name "read_file"
+                  :payload-length (length s2)))
+           (t0 (float-time)))
+      (ellama-tools-dlp--detect-partial-pem-findings-raw s1 nil nil)
+      (ellama-tools-dlp--detect-findings s2 ctx2)
+      (ellama-tools-dlp--detect-leading-pem-continuation-findings s3 nil)
+      (should (< (- (float-time) t0) 0.5)))
+    ;; HIGH-2: Deconcat, IBAN derived account, and person coref in embedded JSON & kv-shadow.
+    (let ((tail "1234567890abcdef1234567890"))
+      (dolist (s (list
+                  (concat "{\"body\": \"{\\\"code\\\": \\\"" q "sk-" q " \\u002b "
+                          q "proj-" q " \\u002b " q tail q "\\\"}\"}")
+                  (concat "{\"body\": \"{\\\"code\\\": \\\"" q "sk-" q " + "
+                          q "pr\\u006fj-" q " + " q tail q "\\\"}\"}")
+                  "{\"body\": \"{\\\"msg\\\": \\\"IBAN DE89\\u003370400440532013000 and bare account 0532013000\\\"}\"}"
+                  "{\"body\": \"{\\\"msg\\\": \\\"Sehr geehrter Herr Hans M\\u0075eller, wir danken Mueller, Hans.\\\"}\"}"
+                  "{\"a\": \"IBAN DE89\\u003370400440532013000\", \"b\": \"bare account 0532013000\"}"))
+        (let* ((ctx (ellama-tools-dlp--make-scan-context
+                     :direction 'output :tool-name "read_file"
+                     :payload-length (string-bytes s)))
+               (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+               (out (plist-get v :redacted-text)))
+          (should (eq (plist-get v :action) 'redact))
+          (should (hash-table-p (json-parse-string out)))
+          (should-not (string-search tail out))
+          (should-not (string-search "0532013000" out))
+          (should-not (string-search "Mueller, Hans" out)))))
+    ;; HIGH-3: Depth-3 nested JSON containers and 4x nested JSON strings preserve valid JSON.
+    (let* ((d3 (json-encode '((d . "header\nelena@example.de"))))
+           (d2 (json-encode `((c . ,d3))))
+           (d1 (json-encode `((b . ,d2))))
+           (d0 (json-encode `((a . ,d1))))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length (string-bytes d0)))
+           (out (plist-get (plist-get (ellama-tools-dlp--scan-text d0 ctx) :verdict)
+                           :redacted-text))
+           (p3 (gethash "c" (json-parse-string
+                             (gethash "b" (json-parse-string
+                                           (gethash "a" (json-parse-string out))))))))
+      (should (hash-table-p (json-parse-string p3)))
+      (should-not (string-search "elena@example.de" p3)))
+    (let* ((s4 (json-encode
+                (json-encode
+                 (json-encode
+                  (json-encode "header\nelena@example.de")))))
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length (string-bytes s4)))
+           (out (plist-get (plist-get (ellama-tools-dlp--scan-text s4 ctx) :verdict)
+                           :redacted-text))
+           (p3 (json-parse-string (json-parse-string (json-parse-string out)))))
+      (should (stringp (json-parse-string p3)))
+      (should-not (string-search "elena@example.de" p3)))
+    ;; HIGH-4: Partial PEM short tail with trailing \n and orphaned END short head in batched JSON.
+    (dolist (s (list
+                (json-encode '((a . "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzE\nabC123\n")
+                               (b . "hello\n")))
+                (json-encode '((a . "hello\n")
+                               (b . "abC123\nMIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzE\n-----END RSA PRIVATE KEY-----")))))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (out (plist-get (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict)
+                             :redacted-text)))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "abC123" out))))
+    ;; MEDIUM-1: Partial PEM in JSON does not emit duplicate sub-span findings.
+    (let* ((s "{\"k\": \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\"}")
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length (string-bytes s)))
+           (fs (ellama-tools-dlp--detect-findings s ctx)))
+      (should (= (length fs) 1)))
+    ;; MEDIUM-2: Depth-3 source-file fragment and double-escaped partial PEM in embedded JSON.
+    (let ((tmp (make-temp-file "dlp-src-r5-" nil ".env")))
+      (unwind-protect
+          (progn
+            (with-temp-file tmp (insert "API_KEY=AlphaBetaGammaDelta1\n"))
+            (let* ((d3 "{\"v\":\"AlphaBeta\\u0047ammaDelta1\"}")
+                   (d2 (json-encode `((c . ,d3))))
+                   (d1 (json-encode `((b . ,d2))))
+                   (d0 (json-encode `((a . ,d1))))
+                   (ctx (ellama-tools-dlp--make-scan-context
+                         :direction 'output :tool-name "read_file"
+                         :payload-length (string-bytes d0)
+                         :source-files (list tmp)))
+                   (v (plist-get (ellama-tools-dlp--scan-text d0 ctx) :verdict)))
+              (should (eq (plist-get v :action) 'redact))))
+        (ignore-errors (delete-file tmp))))
+    (let* ((s "{\"body\": \"{\\\"k\\\": \\\"-----BEGIN RSA \\\\u0050RIVATE KEY-----\\\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\\\"}\"}")
+           (ctx (ellama-tools-dlp--make-scan-context
+                 :direction 'output :tool-name "read_file"
+                 :payload-length (string-bytes s)))
+           (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict)))
+      (should (eq (plist-get v :action) 'redact))
+      (should-not (string-search "MIIEowIB" (plist-get v :redacted-text))))
+    ;; LOW-1: Truncated JSON cut mid-escape after a PEM base64 line still redacts the body.
+    (dolist (s (list "\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzE\\"
+                     "{\"a\": \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzE\\u00"))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s) :truncated t))
+             (fs (ellama-tools-dlp--detect-findings s ctx))
+             (red (ellama-tools-dlp--apply-redaction s fs)))
+        (should-not (string-search "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzE" red))))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
