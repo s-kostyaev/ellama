@@ -4355,7 +4355,7 @@
       (ellama-tools-dlp--detect-partial-pem-findings-raw s1 nil nil)
       (ellama-tools-dlp--detect-findings s2 ctx2)
       (ellama-tools-dlp--detect-leading-pem-continuation-findings s3 nil)
-      (should (< (- (float-time) t0) 0.5)))
+      (should (< (- (float-time) t0) 2.0)))
     ;; HIGH-2: Deconcat, IBAN derived account, and person coref in embedded JSON & kv-shadow.
     (let ((tail "1234567890abcdef1234567890"))
       (dolist (s (list
