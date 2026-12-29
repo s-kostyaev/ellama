@@ -1737,10 +1737,11 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
                   (setq meta (plist-put meta :source-files
                                         (plist-get effective-ctx :source-files))))
                 meta))
-             (scan (ellama-tools-dlp--scan-text
-                    scan-window
-                    (ellama-tools--dlp-make-scan-context
-                     'output tool-name nil scan-meta)))
+             (scan (let ((ellama-tools-dlp--disable-json-ast t))
+                     (ellama-tools-dlp--scan-text
+                      scan-window
+                      (ellama-tools--dlp-make-scan-context
+                       'output tool-name nil scan-meta))))
              (prepared-window (or (plist-get scan :prepared-text) scan-window))
              (verdict (plist-get scan :verdict))
              (findings (plist-get scan :findings))
@@ -3891,19 +3892,24 @@ Return one of symbols `allow', `redact' or `block'."
   "Return redacted string for warn SCAN on TEXT, or nil when unsafe.
 When SCAN was truncated, safely redact and drop a trailing guard margin
 plus the unscanned tail (or return nil when the scanned prefix is too short).
-Apply finding spans against `:prepared-text' when present so CRLF,
-zero-width, and NFKC inputs redact cleanly without blocking."
+Prefer precomputed AST JSON redaction when present; otherwise apply finding
+spans against `:prepared-text' so CRLF, zero-width, and NFKC inputs redact
+cleanly without blocking."
   (let* ((ctx (plist-get scan :context))
          (truncated (and (plistp ctx) (plist-get ctx :truncated)))
+         (json-redacted (plist-get scan :json-redacted-text))
          (findings (plist-get scan :findings))
          (target-text (or (plist-get scan :prepared-text) text)))
-    (when (and findings (stringp target-text))
+    (cond
+     ((and (not truncated) (stringp json-redacted))
+      json-redacted)
+     ((and findings (stringp target-text))
       (condition-case nil
           (if truncated
               (ellama-tools-dlp--safe-truncated-redaction
                target-text ctx findings)
             (ellama-tools-dlp--apply-redaction target-text findings))
-        (error nil)))))
+        (error nil))))))
 
 (defun ellama-tools--dlp-redact-output-from-scan (scan text tool-name)
   "Return best-effort redaction for warn SCAN on TEXT from TOOL-NAME."
