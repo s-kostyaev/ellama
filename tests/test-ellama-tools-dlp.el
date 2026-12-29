@@ -3666,5 +3666,134 @@
                            prompt))))
       (delete-directory dir t))))
 
+(ert-deftest test-ellama-tools-dlp-json-escaped-boundary-matrix ()
+  "Verify JSON-escaped separators do not bypass DLP or break JSON redaction."
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets nil)
+         (ellama-tools-dlp-policy-overrides nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-decision-sieve-enabled nil)
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output
+               :tool-name "read_file"
+               :payload-length 256))
+         (stripe-sk (concat "sk_" "live_" "51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"))
+         (stripe-rk (concat "rk_" "live_" "51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"))
+         (slack-tok (concat "xoxb-" "123456789012-123456789012-" "AbCdEfGhIjKlMnOpQrStUvWx"))
+         (cases
+          (list
+           (cons "aws" "AKIAIOSFODNN7EXAMPLE")
+           (cons "stripe-sk" stripe-sk)
+           (cons "stripe-prefixed" (concat "acme_" stripe-sk))
+           (cons "stripe-rk" stripe-rk)
+           (cons "openai" (concat "sk-" "proj-1234567890abcdefghijklmnopqrstuvwxyz"))
+           (cons "github" (concat "ghp_" "1234567890abcdefghijklmnopqrstuvwxyz1234"))
+           (cons "gitlab" (concat "glpat-" "1234567890abcdefghij"))
+           (cons "slack" slack-tok)
+           (cons "google-ai" (concat "AIza" "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"))
+           (cons "jwt" "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
+           (cons "email" "elena.volkova@example.de")
+           (cons "email-obf" "elena.volkova [at] example [dot] de")
+           (cons "iban" "DE89370400440532013000")
+           (cons "cc-luhn" "4532015112830366")
+           (cons "ssn" "123-45-6789")
+           (cons "uri-cred" "https://alice:SuperSecretPass99@db.internal.example/prod")
+           (cons "cli-flag" "psql -h db.internal -p MySecretPass99 -c select1")
+           (cons "generic-assign" "api_key=SuperSecretToken12345678"))))
+    (dolist (entry cases)
+      (dolist (sep '("\n" "\r\n" "\t"))
+        (let* ((json-text (json-encode (concat "header" sep (cdr entry) sep "footer")))
+               (scan (ellama-tools-dlp--scan-text json-text ctx))
+               (verdict (plist-get scan :verdict))
+               (out (plist-get verdict :redacted-text)))
+          (should (eq (plist-get verdict :action) 'redact))
+          (should (stringp out))
+          (should-not (string-search (cdr entry) out))
+          (should (stringp (json-parse-string out))))))
+    ;; JSON Unicode escape inside secret is detected and redacted as valid JSON.
+    (let* ((u-json "\"header\\n\\u0041KIAIOSFODNN7EXAMPLE\\nfooter\"")
+           (scan (ellama-tools-dlp--scan-text u-json ctx))
+           (verdict (plist-get scan :verdict))
+           (out (plist-get verdict :redacted-text)))
+      (should (eq (plist-get verdict :action) 'redact))
+      (should-not (string-search "KIAIOSFODNN7EXAMPLE" out))
+      (should (stringp (json-parse-string out))))
+    ;; Double backslash before `n' stays literal backslash + `n' (not newline).
+    (let ((unescaped (ellama-tools-dlp--json-unescape-with-map "C:\\\\new\\\\path")))
+      (should (equal (car unescaped) "C:\\new\\path")))))
+
+(ert-deftest test-ellama-tools-dlp-read-file-json-newline-redacts ()
+  "Verify `read_file' redacts multi-line secrets without breaking JSON output."
+  (let* ((tmp (make-temp-file "ellama-read-json-dlp-" nil ".txt"))
+         (default-directory (file-name-directory tmp))
+         (ellama-tools-allow-all t)
+         (ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-output-line-budget-enabled nil)
+         (ellama-tools-dlp-log-targets nil)
+         (ellama-tools-dlp-policy-overrides nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (stripe-sk (concat "sk_" "live_" "51AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"))
+         (ellama-tools-dlp-decision-sieve-enabled nil))
+    (unwind-protect
+        (progn
+          (with-temp-file tmp
+            (insert "# keys\n"
+                    "AKIAIOSFODNN7EXAMPLE\n"
+                    stripe-sk "\n"
+                    "elena.volkova@example.de\n"
+                    "DE89370400440532013000\n"))
+          (let* ((tool (cl-find-if (lambda (tl)
+                                     (equal (llm-tool-name tl) "read_file"))
+                                   ellama-tools-available))
+                 (res (funcall (llm-tool-function tool) tmp))
+                 (decoded (json-parse-string res)))
+            (should (stringp decoded))
+            (should-not (string-search "AKIAIOSFODNN7EXAMPLE" decoded))
+            (should-not (string-search stripe-sk decoded))
+            (should-not (string-search "elena.volkova@example.de" decoded))
+            (should-not (string-search "DE89370400440532013000" decoded))
+            (should (string-search "[REDACTED:secret-aws-access-key]" decoded))
+            (should (string-search "[REDACTED:secret-stripe-key]" decoded))
+            (should (string-search "[REDACTED:pii-email]" decoded))
+            (should (string-search "[REDACTED:pii-iban]" decoded))))
+      (ignore-errors (delete-file tmp)))))
+
+(ert-deftest test-ellama-tools-dlp-linear-time-redos-guard ()
+  "Verify built-in DLP regexes scan long adversarial runs in linear time."
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets nil)
+         (ellama-tools-dlp-policy-overrides nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-decision-sieve-enabled nil)
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output
+               :tool-name "shell_command"
+               :payload-length 8192))
+         (inputs
+          (list (apply #'concat (make-list 2000 "abc."))
+                (concat (apply #'concat (make-list 2000 "abc.")) "=1")
+                (apply #'concat (make-list 2000 "123-"))
+                (make-string 8000 ?a)
+                (concat (make-string 8000 ?a) "@")
+                (concat (make-string 8000 ?a) "k_live_"))))
+    (dolist (text inputs)
+      (let* ((t0 (float-time))
+             (scan (ellama-tools-dlp--scan-text text ctx))
+             (dt (- (float-time) t0)))
+        (should (eq (plist-get (plist-get scan :verdict) :action) 'allow))
+        (should (< dt 0.5))))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
