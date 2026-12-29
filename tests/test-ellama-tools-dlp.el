@@ -42,6 +42,7 @@
   (declare (indent 0) (debug t))
   `(let ((ellama-tools-dlp-enabled t)
          (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-input-fail-open t)
          (ellama-tools-irreversible-enabled t)
          (ellama-tools-irreversible-decision-provider 'decision-provider)
          (ellama-tools-irreversible-decision-threshold 0.5)
@@ -2407,7 +2408,9 @@
         (ellama-tools-dlp-input-fail-open t)
         (ellama-tools-dlp-output-fail-open t)
         (ellama-tools-dlp-prompt-fail-open t))
-    (ellama-tools-dlp-enable-privacy-profile)
+    (cl-letf (((symbol-function 'customize-set-variable)
+               (lambda (sym val &rest _) (set sym val))))
+      (ellama-tools-dlp-enable-privacy-profile))
     (should ellama-tools-dlp-enabled)
     (should (eq ellama-tools-dlp-mode 'enforce))
     (should ellama-tools-dlp-scan-file-secrets)
@@ -3556,7 +3559,61 @@
                  (out (plist-get (plist-get (ellama-tools-dlp--scan-text unpadded-tail ctx) :verdict)
                                  :redacted-text)))
             (should-not (string-search body1 out))
-            (should-not (string-search "aB3dE5fG7hI9" out))))
+            (should-not (string-search "aB3dE5fG7hI9" out)))
+          ;; Round 4 #2: Truncated prompt with prefix finding + warn-behavior=allow still blocks.
+          (let* ((ellama-tools-dlp-scan-prompts t)
+                 (ellama-tools-dlp-max-scan-size 128)
+                 (ellama-tools-dlp-prompt-fail-open nil)
+                 (ellama-tools-dlp-prompt-default-action 'warn)
+                 (ellama-tools-dlp-prompt-warn-behavior 'allow)
+                 (prompt (concat "AKIAIOSFODNN7EXAMPLE " (make-string 200 ?x) " " tail-secret)))
+            (should-error (ellama-tools-dlp-scan-prompt prompt "prompt-context")
+                          :type 'user-error))
+          ;; Round 4 #3: Periodic anchor overlap finds exact 16-char slice & avoids DoS.
+          (let* ((pneedle "X123456AAAAAAAAA8901234Y")
+                 (pslice (substring pneedle 4 20)))
+            (should (equal (ellama-tools-dlp--match-source-needle-spans pslice pneedle)
+                           '((0 . 16))))
+            (let* ((t0 (float-time))
+                   (spans (ellama-tools-dlp--match-source-needle-spans
+                           (make-string 65536 ?a) (make-string 256 ?a)))
+                   (dt (- (float-time) t0)))
+              (should (equal spans '((0 . 65536))))
+              (should (< dt 0.5))))
+          ;; Round 4 #4: Trailing newline before cend & framed leading continuation redact unpadded tail.
+          (let ((ctx (ellama-tools-dlp--make-scan-context
+                      :direction 'output :tool-name "read_file" :payload-length 256))
+                (mid-ctx (ellama-tools-dlp--make-scan-context
+                          :direction 'output :tool-name "lines_range"
+                          :payload-length 256 :pem-open-before t)))
+            (let* ((head-nl (concat "-----BEGIN RSA PRIVATE KEY-----\n"
+                                    body1 "\nAb12Cd34\n"))
+                   (out (plist-get (plist-get (ellama-tools-dlp--scan-text head-nl ctx) :verdict)
+                                   :redacted-text)))
+              (should-not (string-search "Ab12Cd34" out)))
+            (let* ((mid-nl (concat body1 "\nAb12Cd34\n"))
+                   (out (plist-get (plist-get (ellama-tools-dlp--scan-text mid-nl mid-ctx) :verdict)
+                                   :redacted-text)))
+              (should-not (string-search "Ab12Cd34" out)))
+            (let* ((framed "Warning: file truncated\nAb12Cd34\n")
+                   (out (plist-get (plist-get (ellama-tools-dlp--scan-text framed mid-ctx) :verdict)
+                                   :redacted-text)))
+              (should-not (string-search "Ab12Cd34" out))))
+          ;; Round 4 #5: URL secrets and short-RHS assignments avoid false-positive needles.
+          (should (equal (ellama-tools-dlp--extract-secret-needle-from-span
+                          "secret-slack-webhook"
+                          "https://hooks.slack.com/services/T11111111/B22222222/SecretToken123456")
+                         '("T11111111/B22222222/SecretToken123456")))
+          (should (null (ellama-tools-dlp--extract-secret-needle-from-span
+                         "secret-uri-credentials"
+                         "postgres://service_account_user:p4ssw0rd@db.local")))
+          (should (null (ellama-tools-dlp--extract-secret-needle-from-span
+                         "custom"
+                         "DATABASE_PASSWORD=short1234")))
+          ;; Round 4 #7: RFC 8259 control chars and invalid escapes rejected by --json-string-like-p.
+          (should-not (ellama-tools-dlp--json-string-like-p "\"hello\tworld\""))
+          (should-not (ellama-tools-dlp--json-string-like-p "\"hello\\qworld\""))
+          (should-not (ellama-tools-dlp--json-string-like-p "\"hello\\u12\"")))
       (delete-directory dir t))))
 
 (provide 'test-ellama-tools-dlp)

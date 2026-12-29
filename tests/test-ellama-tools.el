@@ -5718,6 +5718,7 @@ END_ELLAMA_AGENT_STATE"))
   (ellama-test--ensure-local-ellama-tools)
   (let ((ellama-tools-dlp-enabled t)
         (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-input-fail-open t)
         (ellama-tools-dlp-llm-check-enabled nil)
         (ellama-tools-dlp-scan-env-exact-secrets nil)
         (ellama-tools-dlp-log-targets '(memory))
@@ -9764,22 +9765,37 @@ END_ELLAMA_AGENT_STATE"))
             (when (string-match "Full output saved to: \\([^\n]+\\)" out)
               (let ((saved (match-string 1 out)))
                 (when (file-exists-p saved) (delete-file saved)))))
-          ;; Round 3 #1: input-fail-open=nil hard-blocks truncated input across all tool classes.
+          ;; Round 3 #1 & Round 4 #1: input-fail-open=nil hard-blocks truncated input across
+          ;; all tool classes, including warn/unknown-mcp/finding-bearing inputs and deep walks.
           (let* ((ellama-tools-dlp-input-fail-open nil)
+                 (ellama-tools-dlp-input-default-action 'warn)
                  (ellama-tools-dlp-max-scan-size 64)
                  (ellama-tools-irreversible-enabled t)
                  (ellama-tools-irreversible-default-action 'warn)
                  (long-arg (concat (make-string 80 ?a) " " (concat "sk_" "live_" "tail1234567890")))
+                 (dirty-arg (concat "AKIAIOSFODNN7EXAMPLE " (make-string 80 ?a)))
                  (sh-tool '(:name "shell_command" :async t
                                   :args ((:name "cmd" :type string))))
-                 (mcp-tool '(:name "mcp_post" :async nil
-                                   :args ((:name "body" :type string)))))
+                 (mcp-tool '(:name "mcp_post" :async nil :category "mcp-srv"
+                                   :args ((:name "body" :type string))))
+                 (read-tool '(:name "read_file" :async nil
+                                    :args ((:name "file_name" :type string))))
+                 (deep-list "leaf"))
+            (dotimes (_ 35) (setq deep-list (list deep-list)))
             (should (eq (plist-get (ellama-tools--dlp-input-decision
                                     sh-tool (list #'ignore long-arg))
                                    :action)
                         'block))
             (should (eq (plist-get (ellama-tools--dlp-input-decision
                                     mcp-tool (list long-arg))
+                                   :action)
+                        'block))
+            (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                    read-tool (list dirty-arg))
+                                   :action)
+                        'block))
+            (should (eq (plist-get (ellama-tools--dlp-input-decision
+                                    read-tool (list deep-list))
                                    :action)
                         'block)))
           ;; Round 3 #3: warn + output-warn-behavior=allow on truncated output drops unscanned tail.

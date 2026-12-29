@@ -4901,9 +4901,7 @@ Each span is a plist with `:start', `:end', and `:rule-id'."
 When TRUNCATED-P is non-nil, accept a string whose closing quote was cut off."
   (when (and (stringp text)
              (>= (length text) (if truncated-p 1 2))
-             (eq (aref text 0) ?\")
-             (not (string-search "\n" text))
-             (not (string-search "\r" text)))
+             (eq (aref text 0) ?\"))
     (let* ((len (length text))
            (has-closing
             (and (>= len 2)
@@ -4917,10 +4915,37 @@ When TRUNCATED-P is non-nil, accept a string whose closing quote was cut off."
           (while (and valid (< i limit))
             (let ((ch (aref text i)))
               (cond
-               ((eq ch ?\\)
-                (setq i (+ i 2)))
+               ;; RFC 8259 forbids unescaped control characters (0x00..0x1F).
+               ((< ch 32)
+                (setq valid nil))
                ((eq ch ?\")
                 (setq valid nil))
+               ((eq ch ?\\)
+                (let ((next (1+ i)))
+                  (cond
+                   ((>= next limit)
+                    (if truncated-p
+                        (setq i limit)
+                      (setq valid nil)))
+                   ((memq (aref text next) '(?\" ?\\ ?/ ?b ?f ?n ?r ?t))
+                    (setq i (+ i 2)))
+                   ((eq (aref text next) ?u)
+                    (let ((hex-start (+ i 2))
+                          (hex-end (min limit (+ i 6)))
+                          (j (+ i 2)))
+                      (while (and valid (< j hex-end))
+                        (let ((hc (aref text j)))
+                          (unless (or (and (>= hc ?0) (<= hc ?9))
+                                      (and (>= hc ?a) (<= hc ?f))
+                                      (and (>= hc ?A) (<= hc ?F)))
+                            (setq valid nil)))
+                        (setq j (1+ j)))
+                      (when (and valid (< (- hex-end hex-start) 4)
+                                 (not (and truncated-p (= hex-end limit))))
+                        (setq valid nil))
+                      (setq i hex-end)))
+                   (t
+                    (setq valid nil)))))
                (t
                 (setq i (1+ i))))))
           valid)))))
@@ -5118,6 +5143,18 @@ CONTENT-START is the lower bound."
      "\\`\\(?:Proc-Type\\|DEK-Info\\|Comment\\):[ \t]*[^ \t]"
      core)))
 
+(defun ellama-tools-dlp--pem-at-end-boundary-p (text line-end content-start content-end)
+  "Return non-nil when LINE-END in TEXT is at the end of content.
+Treat a single trailing line separator (with optional whitespace) before
+CONTENT-END as the end boundary as well.  CONTENT-START is the lower bound."
+  (or (>= line-end content-end)
+      (when-let* ((sep (ellama-tools-dlp--pem-sep-len-at
+                        text line-end content-start content-end)))
+        (let ((after (+ line-end sep)))
+          (or (>= after content-end)
+              (string-empty-p
+               (string-trim (substring text after content-end))))))))
+
 (defun ellama-tools-dlp--pem-base64-line-p (line &optional boundary-p)
   "Return non-nil when LINE is a PEM private key base64 body line.
 When BOUNDARY-P is non-nil, also accept a shorter base64 fragment cut at a
@@ -5198,7 +5235,8 @@ not duplicated.  TRUNCATED-P marks payloads truncated by the scan size cap."
                           next (ellama-tools-dlp--pem-next-line
                                 text (cdr next) cstart cend)))
                    ((ellama-tools-dlp--pem-base64-line-p
-                     line (>= (cdr next) cend))
+                     line (ellama-tools-dlp--pem-at-end-boundary-p
+                           text (cdr next) cstart cend))
                     (setq span-end (cdr next)
                           saw-body t
                           next (ellama-tools-dlp--pem-next-line
@@ -5287,30 +5325,38 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                         (string-prefix-p "Warning: file " line))))
         (setq skipped (1+ skipped)
               cur (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
-      (while (and cur (not done))
-        (let ((line (substring text (car cur) (cdr cur))))
-          (cond
-           ((string-match ellama-tools-dlp--pem-end-regexp line)
-            (unless span-start (setq span-start (car cur)))
-            (setq span-end (+ (car cur) (match-end 0))
-                  done t))
-           ((or (ellama-tools-dlp--pem-base64-line-p
-                 line (or (<= (car cur) cstart) (>= (cdr cur) cend)))
-                (ellama-tools-dlp--pem-header-line-p line))
-            (unless span-start (setq span-start (car cur)))
-            (setq span-end (cdr cur)
-                  cur (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
-           ((and span-start
-                 (string-empty-p (ellama-tools-dlp--pem-strip-line-prefix line)))
-            (let ((next (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
-              (if (and next
-                       (ellama-tools-dlp--pem-base64-line-p
-                        (substring text (car next) (cdr next))))
-                  (setq span-end (cdr cur)
-                        cur next)
-                (setq done t))))
-           (t
-            (setq done t)))))
+      (let ((first-content-line t))
+        (while (and cur (not done))
+          (let ((line (substring text (car cur) (cdr cur))))
+            (cond
+             ((string-match ellama-tools-dlp--pem-end-regexp line)
+              (unless span-start (setq span-start (car cur)))
+              (setq span-end (+ (car cur) (match-end 0))
+                    done t))
+             ((or (ellama-tools-dlp--pem-base64-line-p
+                   line (or first-content-line
+                            (<= (car cur) cstart)
+                            (ellama-tools-dlp--pem-at-end-boundary-p
+                             text (cdr cur) cstart cend)))
+                  (ellama-tools-dlp--pem-header-line-p line))
+              (unless span-start (setq span-start (car cur)))
+              (setq span-end (cdr cur)
+                    first-content-line nil
+                    cur (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
+             ((and span-start
+                   (string-empty-p (ellama-tools-dlp--pem-strip-line-prefix line)))
+              (let ((next (ellama-tools-dlp--pem-next-line text (cdr cur) cstart cend)))
+                (if (and next
+                         (ellama-tools-dlp--pem-base64-line-p
+                          (substring text (car next) (cdr next))
+                          (ellama-tools-dlp--pem-at-end-boundary-p
+                           text (cdr next) cstart cend)))
+                    (setq span-end (cdr cur)
+                          first-content-line nil
+                          cur next)
+                  (setq done t))))
+             (t
+              (setq done t))))))
       (when (and span-start span-end (> span-end span-start))
         (list (ellama-tools-dlp--make-finding
                :rule-id "secret-private-key"
@@ -5343,22 +5389,38 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
                      (not (string-prefix-p "-----END " trimmed))
                      (not (ellama-tools-dlp--pem-header-line-p trimmed)))
             (push trimmed needles)))))
+     ((equal rule-id "secret-slack-webhook")
+      (let ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice))))
+        (when (string-match "/services/\\(.+\\)\\'" val)
+          (let ((tok (match-string 1 val)))
+            (when (>= (length tok) min-len)
+              (push tok needles))))))
+     ((equal rule-id "secret-uri-credentials")
+      (let ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice))))
+        (when (string-match "://[^/:@ \t\r\n]+:\\([^/@ \t\r\n]+\\)@" val)
+          (let ((pass (match-string 1 val)))
+            (when (>= (length pass) min-len)
+              (push pass needles))))))
      (t
       (let* ((val (ellama-tools-dlp--strip-matching-quotes (string-trim slice)))
-             (added-rhs nil))
+             (suppress-full nil))
         (when (string-match
-               "\\`\\([^ \t\r\n=:]+\\)\\(?:[ \t]*[=:]\\|[ \t]+\\)[ \t]*\\(.+\\)\\'"
+               "\\`\\([^ \t\r\n=:]+\\)\\([ \t]*[=:]\\|[ \t]+\\)[ \t]*\\(.+\\)\\'"
                val)
           (let ((lhs (match-string 1 val))
+                (sep (string-trim (match-string 2 val)))
                 (rhs (ellama-tools-dlp--strip-matching-quotes
-                      (string-trim (match-string 2 val)))))
-            (when (and (>= (length rhs) min-len)
-                       (not (string-match-p "\\`=+\\'" rhs))
-                       (not (equal rhs val)))
-              (push rhs needles)
-              (when (string-match-p "\\`[A-Za-z_][A-Za-z0-9_.-]*\\'" lhs)
-                (setq added-rhs t)))))
-        (when (and (not added-rhs)
+                      (string-trim (match-string 3 val)))))
+            (unless (string-match-p "\\`=+\\'" rhs)
+              (when (and (>= (length rhs) min-len)
+                         (not (equal rhs val)))
+                (push rhs needles))
+              (when (and (string-match-p "\\`[A-Za-z_][A-Za-z0-9_.-]*\\'" lhs)
+                         (or (equal sep "=")
+                             (and (>= (length rhs) min-len)
+                                  (member sep '(":" "")))))
+                (setq suppress-full t)))))
+        (when (and (not suppress-full)
                    (>= (length val) min-len)
                    (not (string-match-p "\\`=+\\'" val)))
           (push val needles)))))
@@ -5456,7 +5518,7 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
          (anchor-len (max 1 (/ min-len 2)))
          (nlen (length needle))
          (tlen (length text))
-         (spans nil))
+         (covered nil))
     (when (and (>= nlen min-len) (>= tlen min-len))
       (let ((offsets nil)
             (off 0))
@@ -5468,25 +5530,39 @@ TRUNCATED-P marks payloads truncated by the scan size cap."
             (push tail-off offsets)))
         (dolist (anchor-off (nreverse offsets))
           (let ((anchor (substring needle anchor-off (+ anchor-off anchor-len)))
-                (pos 0))
+                (pos 0)
+                (cov covered)
+                (new-spans nil))
             (while (setq pos (string-search anchor text pos))
-              (let ((ti (1- pos))
-                    (ni (1- anchor-off))
-                    (tk (+ pos anchor-len))
-                    (nk (+ anchor-off anchor-len)))
-                (while (and (>= ti 0) (>= ni 0)
-                            (eq (aref text ti) (aref needle ni)))
-                  (setq ti (1- ti)
-                        ni (1- ni)))
-                (while (and (< tk tlen) (< nk nlen)
-                            (eq (aref text tk) (aref needle nk)))
-                  (setq tk (1+ tk)
-                        nk (1+ nk)))
-                (let ((start (1+ ti)))
-                  (when (>= (- tk start) min-len)
-                    (push (cons start tk) spans)))
-                (setq pos (max (1+ pos) tk))))))))
-    (ellama-tools-dlp--merge-pair-spans spans)))
+              (while (and cov (<= (cdar cov) pos))
+                (setq cov (cdr cov)))
+              (if (and cov
+                       (<= (caar cov) pos)
+                       (<= (+ pos anchor-len) (cdar cov)))
+                  (setq pos (cdar cov))
+                (let ((ti (1- pos))
+                      (ni (1- anchor-off))
+                      (tk (+ pos anchor-len))
+                      (nk (+ anchor-off anchor-len)))
+                  (while (and (>= ti 0) (>= ni 0)
+                              (eq (aref text ti) (aref needle ni)))
+                    (setq ti (1- ti)
+                          ni (1- ni)))
+                  (while (and (< tk tlen) (< nk nlen)
+                              (eq (aref text tk) (aref needle nk)))
+                    (setq tk (1+ tk)
+                          nk (1+ nk)))
+                  (let ((start (1+ ti)))
+                    (if (>= (- tk start) min-len)
+                        (progn
+                          (push (cons start tk) new-spans)
+                          (setq pos (max (1+ pos) tk)))
+                      (setq pos (1+ pos)))))))
+            (when new-spans
+              (setq covered
+                    (ellama-tools-dlp--merge-pair-spans
+                     (nconc covered new-spans))))))))
+    covered))
 
 (defun ellama-tools-dlp--detect-source-file-fragment-findings (text context)
   "Return findings in TEXT matching secret fragments from CONTEXT source files."
@@ -5681,146 +5757,148 @@ BYPASS-ID and BYPASS-EXPIRES-AT annotate bypass-originated decisions."
                         effective-findings))))
     (condition-case nil
         (let ((verdict
-               (pcase action
-                 ('allow
-                  (cond
-                   ((and truncated
-                         (eq mode 'enforce)
-                         (eq direction 'input)
-                         (not ellama-tools-dlp-input-fail-open)
-                         (not (eq policy-source 'override)))
-                    (ellama-tools-dlp--make-verdict
-                     :action 'block
-                     :message (format "DLP blocked input for tool %s (payload exceeded max scan size)"
-                                      (or (plist-get context :tool-identity)
-                                          (plist-get context :tool-name)))
-                     :findings effective-findings
-                     :requires-typed-confirm requires-typed-confirm
-                     :policy-source 'truncation-guard
-                     :decision-id decision-id))
-                   ((and truncated
-                         (eq mode 'enforce)
-                         (eq direction 'prompt)
-                         (not ellama-tools-dlp-prompt-fail-open)
-                         (not (eq policy-source 'override)))
-                    (ellama-tools-dlp--make-verdict
-                     :action 'block
-                     :message (format "DLP blocked prompt for tool %s (payload exceeded max scan size)"
-                                      (or (plist-get context :tool-identity)
-                                          (plist-get context :tool-name)))
-                     :findings effective-findings
-                     :requires-typed-confirm requires-typed-confirm
-                     :policy-source 'truncation-guard
-                     :decision-id decision-id))
-                   ((and truncated
-                         (eq mode 'enforce)
-                         (eq direction 'output)
-                         (not (eq policy-source 'override)))
-                    (if-let* ((safe-text
-                               (ellama-tools-dlp--safe-truncated-redaction
-                                text context nil)))
-                        (ellama-tools-dlp--make-verdict
-                         :action 'redact
-                         :message (format "DLP truncated output for tool %s (unscanned tail omitted)"
-                                          (or (plist-get context :tool-identity)
-                                              (plist-get context :tool-name)))
-                         :findings effective-findings
-                         :requires-typed-confirm requires-typed-confirm
-                         :policy-source 'truncation-guard
-                         :decision-id decision-id
-                         :redacted-text safe-text)
+               (cond
+                ((and truncated
+                      (eq mode 'enforce)
+                      (eq direction 'input)
+                      (not ellama-tools-dlp-input-fail-open)
+                      (not (eq policy-source 'override))
+                      (memq action '(allow warn warn-strong)))
+                 (ellama-tools-dlp--make-verdict
+                  :action 'block
+                  :message (format "DLP blocked input for tool %s (payload exceeded max scan size)"
+                                   (or (plist-get context :tool-identity)
+                                       (plist-get context :tool-name)))
+                  :findings effective-findings
+                  :requires-typed-confirm requires-typed-confirm
+                  :policy-source 'truncation-guard
+                  :decision-id decision-id))
+                ((and truncated
+                      (eq mode 'enforce)
+                      (eq direction 'prompt)
+                      (not ellama-tools-dlp-prompt-fail-open)
+                      (not (eq policy-source 'override))
+                      (memq action '(allow warn warn-strong)))
+                 (ellama-tools-dlp--make-verdict
+                  :action 'block
+                  :message (format "DLP blocked prompt for tool %s (payload exceeded max scan size)"
+                                   (or (plist-get context :tool-identity)
+                                       (plist-get context :tool-name)))
+                  :findings effective-findings
+                  :requires-typed-confirm requires-typed-confirm
+                  :policy-source 'truncation-guard
+                  :decision-id decision-id))
+                (t
+                 (pcase action
+                   ('allow
+                    (if (and truncated
+                             (eq mode 'enforce)
+                             (eq direction 'output)
+                             (not (eq policy-source 'override)))
+                        (if-let* ((safe-text
+                                   (ellama-tools-dlp--safe-truncated-redaction
+                                    text context nil)))
+                            (ellama-tools-dlp--make-verdict
+                             :action 'redact
+                             :message (format "DLP truncated output for tool %s (unscanned tail omitted)"
+                                              (or (plist-get context :tool-identity)
+                                                  (plist-get context :tool-name)))
+                             :findings effective-findings
+                             :requires-typed-confirm requires-typed-confirm
+                             :policy-source 'truncation-guard
+                             :decision-id decision-id
+                             :redacted-text safe-text)
+                          (ellama-tools-dlp--make-verdict
+                           :action 'block
+                           :message (format "DLP blocked output for tool %s (payload exceeded max scan size)"
+                                            (or (plist-get context :tool-identity)
+                                                (plist-get context :tool-name)))
+                           :findings effective-findings
+                           :requires-typed-confirm requires-typed-confirm
+                           :policy-source 'truncation-guard
+                           :decision-id decision-id))
                       (ellama-tools-dlp--make-verdict
-                       :action 'block
-                       :message (format "DLP blocked output for tool %s (payload exceeded max scan size)"
-                                        (or (plist-get context :tool-identity)
-                                            (plist-get context :tool-name)))
+                       :action 'allow
+                       :message message
                        :findings effective-findings
                        :requires-typed-confirm requires-typed-confirm
-                       :policy-source 'truncation-guard
+                       :policy-source policy-source
                        :decision-id decision-id)))
-                   (t
+                   ('warn
+                    (ellama-tools-dlp--make-verdict
+                     :action 'warn
+                     :message message
+                     :findings effective-findings
+                     :requires-typed-confirm requires-typed-confirm
+                     :policy-source policy-source
+                     :decision-id decision-id))
+                   ('warn-strong
+                    (ellama-tools-dlp--make-verdict
+                     :action 'warn-strong
+                     :message message
+                     :findings effective-findings
+                     :requires-typed-confirm requires-typed-confirm
+                     :policy-source policy-source
+                     :decision-id decision-id))
+                   ('block
+                    (ellama-tools-dlp--make-verdict
+                     :action 'block
+                     :message message
+                     :findings effective-findings
+                     :requires-typed-confirm requires-typed-confirm
+                     :policy-source policy-source
+                     :decision-id decision-id))
+                   ('redact
+                    (cond
+                     ((not (memq direction '(output prompt)))
+                      (ellama-tools-dlp--make-verdict
+                       :action 'block
+                       :message (ellama-tools-dlp--format-safe-message
+                                 context 'block effective-findings)
+                       :findings effective-findings
+                       :requires-typed-confirm requires-typed-confirm
+                       :policy-source policy-source
+                       :decision-id decision-id))
+                     (truncated
+                      (let ((safe-text
+                             (when (= (length effective-findings) (length findings))
+                               (ellama-tools-dlp--safe-truncated-redaction
+                                text context findings))))
+                        (if safe-text
+                            (ellama-tools-dlp--make-verdict
+                             :action 'redact
+                             :message message
+                             :findings effective-findings
+                             :requires-typed-confirm requires-typed-confirm
+                             :policy-source policy-source
+                             :decision-id decision-id
+                             :redacted-text safe-text)
+                          (ellama-tools-dlp--make-verdict
+                           :action 'block
+                           :message (ellama-tools-dlp--format-safe-message
+                                     context 'block effective-findings)
+                           :findings effective-findings
+                           :requires-typed-confirm requires-typed-confirm
+                           :policy-source policy-source
+                           :decision-id decision-id))))
+                     (t
+                      (ellama-tools-dlp--make-verdict
+                       :action 'redact
+                       :message message
+                       :findings effective-findings
+                       :requires-typed-confirm requires-typed-confirm
+                       :policy-source policy-source
+                       :decision-id decision-id
+                       :redacted-text (ellama-tools-dlp--apply-redaction
+                                       text findings)))))
+                   (_
                     (ellama-tools-dlp--make-verdict
                      :action 'allow
                      :message message
                      :findings effective-findings
                      :requires-typed-confirm requires-typed-confirm
                      :policy-source policy-source
-                     :decision-id decision-id))))
-                 ('warn
-                  (ellama-tools-dlp--make-verdict
-                   :action 'warn
-                   :message message
-                   :findings effective-findings
-                   :requires-typed-confirm requires-typed-confirm
-                   :policy-source policy-source
-                   :decision-id decision-id))
-                 ('warn-strong
-                  (ellama-tools-dlp--make-verdict
-                   :action 'warn-strong
-                   :message message
-                   :findings effective-findings
-                   :requires-typed-confirm requires-typed-confirm
-                   :policy-source policy-source
-                   :decision-id decision-id))
-                 ('block
-                  (ellama-tools-dlp--make-verdict
-                   :action 'block
-                   :message message
-                   :findings effective-findings
-                   :requires-typed-confirm requires-typed-confirm
-                   :policy-source policy-source
-                   :decision-id decision-id))
-                 ('redact
-                  (cond
-                   ((not (memq direction '(output prompt)))
-                    (ellama-tools-dlp--make-verdict
-                     :action 'block
-                     :message (ellama-tools-dlp--format-safe-message
-                               context 'block effective-findings)
-                     :findings effective-findings
-                     :requires-typed-confirm requires-typed-confirm
-                     :policy-source policy-source
-                     :decision-id decision-id))
-                   (truncated
-                    (let ((safe-text
-                           (when (= (length effective-findings) (length findings))
-                             (ellama-tools-dlp--safe-truncated-redaction
-                              text context findings))))
-                      (if safe-text
-                          (ellama-tools-dlp--make-verdict
-                           :action 'redact
-                           :message message
-                           :findings effective-findings
-                           :requires-typed-confirm requires-typed-confirm
-                           :policy-source policy-source
-                           :decision-id decision-id
-                           :redacted-text safe-text)
-                        (ellama-tools-dlp--make-verdict
-                         :action 'block
-                         :message (ellama-tools-dlp--format-safe-message
-                                   context 'block effective-findings)
-                         :findings effective-findings
-                         :requires-typed-confirm requires-typed-confirm
-                         :policy-source policy-source
-                         :decision-id decision-id))))
-                   (t
-                    (ellama-tools-dlp--make-verdict
-                     :action 'redact
-                     :message message
-                     :findings effective-findings
-                     :requires-typed-confirm requires-typed-confirm
-                     :policy-source policy-source
-                     :decision-id decision-id
-                     :redacted-text (ellama-tools-dlp--apply-redaction
-                                     text findings)))))
-                 (_
-                  (ellama-tools-dlp--make-verdict
-                   :action 'allow
-                   :message message
-                   :findings effective-findings
-                   :requires-typed-confirm requires-typed-confirm
-                   :policy-source policy-source
-                   :decision-id decision-id)))))
+                     :decision-id decision-id)))))))
           (when bypass-id
             (setq verdict (plist-put verdict :bypass-id bypass-id)))
           (when bypass-expires-at
@@ -7344,28 +7422,26 @@ Return TEXT (possibly redacted) or signal `user-error' when blocked."
         ('block
          (user-error "%s" msg))
         ((or 'warn 'warn-strong)
-         (pcase ellama-tools-dlp-prompt-warn-behavior
-           ('allow
-            text)
-           ('block
-            (user-error "%s" msg))
-           ('redact
-            (let* ((prepared (ellama-tools-dlp--prepare-payload text context))
-                   (scan-with-text
-                    (plist-put (copy-sequence scan)
-                               :prepared-text (plist-get prepared :text))))
-              (ellama-tools-dlp--prompt-redact-or-block scan-with-text msg)))
-           (_
-            (pcase (ellama-tools-dlp--prompt-warn-choice msg)
-              ('allow text)
-              ('redact
-               (let* ((prepared (ellama-tools-dlp--prepare-payload text context))
-                      (scan-with-text
-                       (plist-put (copy-sequence scan)
-                                  :prepared-text (plist-get prepared :text))))
-                 (ellama-tools-dlp--prompt-redact-or-block scan-with-text msg)))
-              (_
-               (user-error "%s" msg))))))
+         (let ((scan-truncated (plist-get (plist-get scan :context) :truncated)))
+           (pcase ellama-tools-dlp-prompt-warn-behavior
+             ('allow
+              (if (and scan-truncated (eq ellama-tools-dlp-mode 'enforce))
+                  (user-error "%s" msg)
+                text))
+             ('block
+              (user-error "%s" msg))
+             ('redact
+              (ellama-tools-dlp--prompt-redact-or-block scan msg))
+             (_
+              (pcase (ellama-tools-dlp--prompt-warn-choice msg)
+                ('allow
+                 (if (and scan-truncated (eq ellama-tools-dlp-mode 'enforce))
+                     (user-error "%s" msg)
+                   text))
+                ('redact
+                 (ellama-tools-dlp--prompt-redact-or-block scan msg))
+                (_
+                 (user-error "%s" msg)))))))
         (_
          text)))))
 

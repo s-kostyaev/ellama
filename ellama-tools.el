@@ -1823,18 +1823,25 @@ the scan window itself exceeds `ellama-tools-dlp-max-scan-size'."
                    nil)
                   ('redact
                    (if-let* ((rtext (plist-get rv :redacted-text)))
-                       (let* ((rlines (split-string rtext "\n"))
+                       (let* ((suffix " ...[line truncated]")
+                              (rlines (split-string rtext "\n"))
                               (capped
                                (mapcar
                                 (lambda (l)
                                   (if (> (length l) max-line-length)
-                                      (progn
-                                        (setq long-lines (1+ long-lines))
+                                      (let ((base (if (string-suffix-p suffix l)
+                                                      (substring l 0 (- (length l)
+                                                                        (length suffix)))
+                                                    l)))
                                         (ellama-tools--cap-budget-line-width
-                                         l max-line-length nil))
+                                         base max-line-length t))
                                     l))
                                 rlines)))
-                         (setq rendered-text (string-join capped "\n")))
+                         (setq rendered-text (string-join capped "\n")
+                               long-lines
+                               (cl-count-if
+                                (lambda (l) (string-suffix-p suffix l))
+                                capped)))
                      (setq blocked-msg
                            (or (plist-get rv :message)
                                (format "DLP blocked output for tool %s"
@@ -3578,6 +3585,16 @@ Return plist with keys `:action' and optional `:message'."
              (model-action (plist-get model-verdict :action)))
         (let ((verdict (cond
                         ((eq model-action 'block) model-verdict)
+                        ((and truncated
+                              (eq ellama-tools-dlp-mode 'enforce)
+                              (not ellama-tools-dlp-input-fail-open)
+                              (not (ellama-tools-dlp--policy-exception-p
+                                    (ellama-tools--dlp-make-scan-context
+                                     'input tool-name nil tool-metadata))))
+                         (list :action 'block
+                               :message (format "DLP blocked input for %s (payload exceeded scan limit)"
+                                                tool-name)
+                               :findings (or warn-strong-findings warn-findings)))
                         (warn-strong-message
                          (list :action 'warn-strong
                                :message warn-strong-message
