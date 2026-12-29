@@ -4213,5 +4213,123 @@
       (should (eq (plist-get v :action) 'redact))
       (should-not (string-search "MIIEvg" (plist-get v :redacted-text))))))
 
+(ert-deftest test-ellama-tools-dlp-review-round4-edge-cases ()
+  "Regression tests for Round 4 adversarial review findings."
+  (let ((ellama-tools-dlp-enabled t)
+        (ellama-tools-dlp-mode 'enforce)
+        (ellama-tools-dlp-scan-file-secrets t)
+        (ellama-tools-dlp-scan-pii t)
+        (ellama-tools-dlp-output-default-action 'redact)
+        (ellama-tools-dlp-log-targets nil)
+        (ellama-tools-dlp-policy-overrides nil)
+        (ellama-tools-dlp-llm-check-enabled nil)
+        (ellama-tools-dlp-decision-sieve-enabled nil))
+    ;; H1a: Literal \x1e in exact env secrets is not dropped as a batch separator.
+    (let ((ellama-tools-dlp-scan-env-exact-secrets t)
+          (process-environment
+           (cons (concat "MY_API_SECRET=mySecretToken" "\x1e" "AbCdEf12345")
+                 process-environment)))
+      (ellama-tools-dlp--invalidate-exact-secret-cache)
+      (dolist (s (list "\"mySecretToken\\u001eAbCdEf12345\""
+                       "{\"k\": \"mySecretToken\\u001eAbCdEf12345\"}"
+                       (concat "token=mySecretToken" "\x1e" "%41bCdEf12345")
+                       (concat "token=\"mySecretToken" "\x1e" "Ab\" + \"CdEf12345\"")))
+        (let* ((ctx (ellama-tools-dlp--make-scan-context
+                     :direction 'output :tool-name "read_file"
+                     :payload-length (string-bytes s)))
+               (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict)))
+          (should (eq (plist-get v :action) 'redact)))))
+    ;; H1b + H1c: Batched literal \u001e findings kept; decoy BEGIN cannot swallow real PEM.
+    (dolist (s (list "{\"a\": \"\\u0440assword=SuperSecret\\u001e123\"}"
+                     "{\"a\": \"-----B\\u0045GIN%20RSA%20PRIVATE%20KEY-----\\nMIIE\\u001eAAAA\\n-----END%20RSA%20PRIVATE%20KEY-----\"}"
+                     "{\"a\": \"note: -----BEGIN RSA PRIVATE KEY-----\\nnot a key\", \"b\": \"-----B\\u0045GIN%20RSA%20PRIVATE%20KEY-----\\nMIIEowIBAAKCAQEA0Z3VS5JJ\\n-----END%20RSA%20PRIVATE%20KEY-----\"}"))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "SuperSecret" out))
+        (should-not (string-search "MIIEowIBAAKCAQEA0Z3VS5JJ" out))))
+    ;; H2: kv-shadow runs confusables, percent-decode, and dekern on JSON keys.
+    (dolist (s (list "{\"\\u0440assword\": \"SuperSecret123\",\"other\":\"val\"}"
+                     "{\"\\u0070%61ssword\": \"SuperSecret123\",\"other\":\"val\"}"
+                     "{\"P \\u0041SSWORD\": \"SuperSecret123\",\"other\":\"val\"}"))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (hash-table-p (json-parse-string out)))
+        (should-not (string-search "SuperSecret123" out))))
+    ;; H3: `detect-partial-pem-findings' stays O(N) on single-line repeated markers.
+    (dolist (s (list
+                (concat (apply #'concat
+                               (make-list 1000 "-----BEGIN PRIVATE KEY-----"))
+                        "\"-----END PRIVATE KEY-----")
+                (apply #'concat (make-list 1000 "-----END PRIVATE KEY-----"))
+                (concat (make-string 10000 ?a)
+                        (apply #'concat
+                               (make-list 500 "-----BEGIN PRIVATE KEY-----")))))
+      (let ((t0 (float-time)))
+        (ellama-tools-dlp--detect-partial-pem-findings s nil nil)
+        (should (< (- (float-time) t0) 0.5))))
+    ;; H4: Batched breadth-first embedded JSON scanning stays fast on 1000+ elements.
+    (dolist (s (list
+                (concat "[" (mapconcat (lambda (_) "\"\\\"\\\"\"")
+                                       (make-list 1000 nil) ",")
+                        "]")
+                (concat "[" (mapconcat (lambda (_) "\"{\\\"a\\\":\\\"\\\\n\\\"}\"")
+                                       (make-list 1000 nil) ",")
+                        "]")))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (t0 (float-time)))
+        (ellama-tools-dlp--scan-text s ctx)
+        (should (< (- (float-time) t0) 1.0))))
+    ;; H5 + L1: Partial/orphaned PEM in Unicode-escaped JSON strings & JSON containers.
+    (dolist (s (list
+                "\"-----BEGIN RSA PRIVATE K\\u0045Y-----\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\""
+                "{\"k\": \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\"}"
+                "{\"k\": \"-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\\nMIIEowIBAAKCAQEA1Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\"}"
+                "{\"k\": \"MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\\n-----END RSA PRIVATE KEY-----\"}"
+                "\"-----BEGIN RSA PRIVATE KEY-----\\\\u000aMIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\""))
+      (let* ((ctx (ellama-tools-dlp--make-scan-context
+                   :direction 'output :tool-name "read_file"
+                   :payload-length (string-bytes s)))
+             (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (condition-case nil (progn (ignore (json-parse-string out)) t)
+                  (error nil)))
+        (should-not (string-search "MIIEowIBAAKCAQEA0Z3VS5JJ" out))
+        (should-not (string-search "MIIEowIBAAKCAQEA1Z3VS5JJ" out))))
+    ;; M1: Source-file fragment detection recurses into nested JSON and preserves literal \x1e.
+    (let ((tmp (make-temp-file "dlp-src-r4-" nil ".env")))
+      (unwind-protect
+          (progn
+            (with-temp-file tmp
+              (insert (concat "password=AlphaBetaGammaDelta1\n"
+                              "API_KEY=SecretFrag" "\x1e" "AlphaBetaGamma\n")))
+            (dolist (s (list "{\"outer\": \"{\\\"inner\\\": \\\"AlphaBeta\\\\u0047ammaDelta1\\\"}\"}"
+                             "\"SecretFrag\\u001eAlphaBetaGamma\""
+                             "{\"k\": \"SecretFrag\\u001eAlphaBetaGamma\"}"))
+              (let* ((ctx (ellama-tools-dlp--make-scan-context
+                           :direction 'output :tool-name "read_file"
+                           :payload-length (string-bytes s)
+                           :source-files (list tmp)))
+                     (v (plist-get (ellama-tools-dlp--scan-text s ctx) :verdict))
+                     (out (plist-get v :redacted-text)))
+                (should (eq (plist-get v :action) 'redact))
+                (should (condition-case nil
+                            (progn (ignore (json-parse-string out)) t)
+                          (error nil)))
+                (should-not (string-search "ammaDelta1" out))
+                (should-not (string-search "AlphaBetaGamma" out)))))
+        (ignore-errors (delete-file tmp))))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
