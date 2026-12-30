@@ -52,7 +52,7 @@ MISSING_FILES=()
 
 for file in "${EL_FILES[@]}"; do
     # Check if file contains Free Software Foundation copyright
-    if ! head -20 "$file" | grep -q "Free Software Foundation"; then
+    if ! awk 'NR <= 20 && /Free Software Foundation/ { found = 1; exit } END { exit !found }' "$file"; then
         MISSING_FILES+=("$file")
     fi
 done

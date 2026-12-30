@@ -41,7 +41,7 @@ if ! ELLAMA_DIR="$PROJECT_DIR" emacs -Q -batch \
 fi
 
 # Check if any duplicates were found
-if [ -s "$OUTPUT_FILE" ] && grep -q "===" "$OUTPUT_FILE"; then
+if [ -s "$OUTPUT_FILE" ] && grep -q '^=== ' "$OUTPUT_FILE"; then
     echo "FAIL: Duplicate keys found in transient menus:" >&2
     awk '/^=== /{show=1} show' "$OUTPUT_FILE" >&2
     exit 1
