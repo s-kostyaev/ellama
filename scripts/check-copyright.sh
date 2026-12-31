@@ -12,10 +12,6 @@ set -euo pipefail
 PROJECT_DIR="${1:-$(pwd)}"
 PROJECT_DIR="$(cd "$PROJECT_DIR" && pwd -P)"
 
-echo "=== Ellama FSF Copyright Checker ==="
-echo "Project directory: $PROJECT_DIR"
-echo ""
-
 # Prefer tracked Elisp files so untracked scratch/eval artifacts do not pollute
 # the check; fall back to find outside Git worktrees.
 EL_FILES=()
@@ -48,40 +44,28 @@ fi
 
 FILE_COUNT=${#EL_FILES[@]}
 if [ "$FILE_COUNT" -eq 0 ]; then
-    echo "ERROR: No Elisp files found to check in $PROJECT_DIR."
+    echo "ERROR: No Elisp files found to check in $PROJECT_DIR." >&2
     exit 1
 fi
-
-echo "--- Checking FSF copyright headers ---"
-echo ""
 
 MISSING_FILES=()
 
 for file in "${EL_FILES[@]}"; do
     # Check if file contains Free Software Foundation copyright
-    HAS_COPYRIGHT=0
-    if head -20 "$file" | grep -q "Free Software Foundation"; then
-        HAS_COPYRIGHT=1
-    fi
-    if [ "$HAS_COPYRIGHT" -eq 0 ]; then
+    if ! awk 'NR <= 20 && /Free Software Foundation/ { found = 1; exit } END { exit !found }' "$file"; then
         MISSING_FILES+=("$file")
     fi
 done
 
 MISSING_COUNT=${#MISSING_FILES[@]}
 
-echo "Scanned $FILE_COUNT Elisp files."
-echo ""
-
 if [ "$MISSING_COUNT" -eq 0 ]; then
-    echo "PASS: All files have FSF copyright headers."
+    echo "check-copyright: OK ($FILE_COUNT files)"
     exit 0
 else
-    echo "FAIL: $MISSING_COUNT file(s) missing FSF copyright headers:"
-    echo ""
+    echo "FAIL: $MISSING_COUNT of $FILE_COUNT file(s) missing FSF copyright headers:" >&2
     for file in "${MISSING_FILES[@]}"; do
-        echo "  - $file"
+        echo "  - $file" >&2
     done
-    echo ""
     exit 1
 fi

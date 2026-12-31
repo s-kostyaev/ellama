@@ -16,27 +16,22 @@ set -euo pipefail
 PROJECT_DIR="${1:-$(pwd)}"
 README_FILE="$PROJECT_DIR/README.org"
 
-echo "=== Ellama Custom Variable Documentation Checker ==="
-echo "Project directory: $PROJECT_DIR"
-echo "README file: $README_FILE"
-echo ""
-
 # Validate README.org exists
 if [ ! -f "$README_FILE" ]; then
-    echo "ERROR: README.org not found at $README_FILE"
+    echo "ERROR: README.org not found at $README_FILE" >&2
     exit 1
 fi
 
 # Create temp files for symbol lists
 DEF_CUSTOM_FILE=$(mktemp)
+DEF_VAR_FILE=$(mktemp)
 DOCUMENTED_FILE=$(mktemp)
 TMP_RAW_DOCS=$(mktemp)
+DOC_LIST_ITEMS=$(mktemp)
 
-trap "rm -f '$DEF_CUSTOM_FILE' '$DOCUMENTED_FILE' '$TMP_RAW_DOCS'" EXIT
+trap "rm -f '$DEF_CUSTOM_FILE' '$DEF_VAR_FILE' '$DOCUMENTED_FILE' '$TMP_RAW_DOCS' '$DOC_LIST_ITEMS'" EXIT
 
 # --- Step 1: Extract defcustom symbols from .el files ---
-echo "--- Extracting defcustom symbols from .el files ---"
-# Extract all (defcustom ...) symbols from top-level .el files (including multiline forms)
 python3 - "$PROJECT_DIR" <<'PYEOF' | grep -v '\-template$' | sort -u > "$DEF_CUSTOM_FILE"
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
@@ -48,7 +43,6 @@ for p in sorted(root.glob("*.el")):
         print(m.group(1))
 PYEOF
 
-DEF_VAR_FILE=$(mktemp)
 python3 - "$PROJECT_DIR" <<'PYEOF' | sort -u > "$DEF_VAR_FILE"
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
@@ -60,14 +54,9 @@ for p in sorted(root.glob("*.el")):
         print(m.group(1))
 PYEOF
 
-DEF_COUNT=$(wc -l < "$DEF_CUSTOM_FILE")
-echo "Found $DEF_COUNT defcustom symbols in .el files."
-echo ""
+DEF_COUNT=$(wc -l < "$DEF_CUSTOM_FILE" | tr -d ' ')
 
 # --- Step 2: Extract documented variables from README.org Configuration section ---
-echo "--- Extracting documented variables from README.org Configuration section ---"
-
-# Use oq to get Configuration section range when available
 CONFIG_SECTION_RANGE=""
 if command -v oq >/dev/null 2>&1; then
     CONFIG_SECTION_RANGE=$(oq "$README_FILE" ".section('Configuration')" 2>/dev/null | head -1 || true)
@@ -76,7 +65,6 @@ fi
 START_LINE=""
 END_LINE=""
 if [ -n "$CONFIG_SECTION_RANGE" ]; then
-    # Format: "* Configuration (lines 310:1300)"
     START_LINE=$(echo "$CONFIG_SECTION_RANGE" | sed -n 's/.*lines \([0-9][0-9]*\):.*/\1/p')
     END_LINE=$(echo "$CONFIG_SECTION_RANGE" | sed -n 's/.*lines [0-9][0-9]*:\([0-9][0-9]*\)).*/\1/p')
 fi
@@ -85,7 +73,6 @@ fi
 if [ -n "$START_LINE" ] && [ -n "$END_LINE" ]; then
     CONFIG_SECTION=$(sed -n "${START_LINE},${END_LINE}p" "$README_FILE")
 else
-    # Fallback when oq is unavailable or did not return line bounds
     CONFIG_SECTION=$(sed -n '/^\* Configuration$/,/^\* /p' "$README_FILE")
 fi
 
@@ -97,8 +84,6 @@ echo "$CONFIG_SECTION" \
     | grep -v '\-template$' \
     | sort -u > "$TMP_RAW_DOCS" || true
 
-DOC_LIST_ITEMS=$(mktemp)
-trap "rm -f '$DEF_CUSTOM_FILE' '$DEF_VAR_FILE' '$DOCUMENTED_FILE' '$TMP_RAW_DOCS' '$DOC_LIST_ITEMS'" EXIT
 echo "$CONFIG_SECTION" \
     | sed -n 's/^[[:space:]]*- ~\(ellama-[a-zA-Z0-9_-]*\)~:.*/\1/p' \
     | grep -v '\-template$' \
@@ -113,69 +98,25 @@ while IFS= read -r var; do
 done < "$TMP_RAW_DOCS"
 sort -u -o "$DOCUMENTED_FILE" "$DOCUMENTED_FILE"
 
-DOC_COUNT=$(wc -l < "$DOCUMENTED_FILE")
-echo "Found $DOC_COUNT documented defcustom variables in README.org Configuration section."
-echo ""
+DOC_COUNT=$(wc -l < "$DOCUMENTED_FILE" | tr -d ' ')
 
-# --- Step 3: Check 1 - Are all defcustoms documented? ---
-echo "--- Check 1: Are all defcustoms documented in README.org? ---"
-
-# Find defcustoms that are NOT in the documented list
+# --- Step 3: Compare and report ---
 UNDOCUMENTED=$(comm -23 "$DEF_CUSTOM_FILE" "$DOCUMENTED_FILE")
-
-if [ -z "$UNDOCUMENTED" ]; then
-    echo "PASS: All defcustom symbols are documented."
-else
-    UNDOCUMENTED_COUNT=$(echo "$UNDOCUMENTED" | wc -l)
-    echo "FAIL: $UNDOCUMENTED_COUNT defcustom symbol(s) are NOT documented in README.org:"
-    echo "$UNDOCUMENTED" | sed 's/^/  - /'
-fi
-echo ""
-
-# --- Step 4: Check 2 - Are all documented variables actual defcustoms? ---
-echo "--- Check 2: Are all documented variables actual defcustoms? ---"
-
-# Compare list-item documented options against defined defcustom/defvar symbols
 NO_DEF_CUSTOM=$(comm -23 "$DOC_LIST_ITEMS" "$DEF_VAR_FILE")
 
-if [ -z "$NO_DEF_CUSTOM" ]; then
-    echo "PASS: All documented variables correspond to defcustom symbols."
-else
-    NO_DEF_CUSTOM_COUNT=$(echo "$NO_DEF_CUSTOM" | wc -l)
-    echo "FAIL: $NO_DEF_CUSTOM_COUNT documented variable(s) do NOT correspond to defcustoms:"
-    echo "$NO_DEF_CUSTOM" | sed 's/^/  - /'
-fi
-echo ""
-
-# --- Summary ---
-echo "=== Summary ==="
-
-if [ -z "$UNDOCUMENTED" ]; then
-    UNDOCUMENTED_COUNT=0
-else
-    UNDOCUMENTED_COUNT=$(echo "$UNDOCUMENTED" | wc -l)
-fi
-
-if [ -z "$NO_DEF_CUSTOM" ]; then
-    NO_DEF_CUSTOM_COUNT=0
-else
-    NO_DEF_CUSTOM_COUNT=$(echo "$NO_DEF_CUSTOM" | wc -l)
-fi
-
-if [ "$UNDOCUMENTED_COUNT" -eq 0 ] && [ "$NO_DEF_CUSTOM_COUNT" -eq 0 ]; then
-    echo "All checks passed! ✓"
-    echo ""
-    echo "Statistics:"
-    echo "  Total defcustom symbols: $DEF_COUNT"
-    echo "  Total documented variables: $DOC_COUNT"
-    exit 0
-else
-    echo "Issues found:"
-    if [ "$UNDOCUMENTED_COUNT" -gt 0 ]; then
-        echo "  - $UNDOCUMENTED_COUNT undocumented defcustom(s)"
+if [ -n "$UNDOCUMENTED" ] || [ -n "$NO_DEF_CUSTOM" ]; then
+    if [ -n "$UNDOCUMENTED" ]; then
+        UNDOCUMENTED_COUNT=$(echo "$UNDOCUMENTED" | wc -l | tr -d ' ')
+        echo "FAIL: $UNDOCUMENTED_COUNT defcustom symbol(s) NOT documented in README.org:" >&2
+        echo "$UNDOCUMENTED" | sed 's/^/  - /' >&2
     fi
-    if [ "$NO_DEF_CUSTOM_COUNT" -gt 0 ]; then
-        echo "  - $NO_DEF_CUSTOM_COUNT documented variable(s) without corresponding defcustom"
+    if [ -n "$NO_DEF_CUSTOM" ]; then
+        NO_DEF_CUSTOM_COUNT=$(echo "$NO_DEF_CUSTOM" | wc -l | tr -d ' ')
+        echo "FAIL: $NO_DEF_CUSTOM_COUNT documented variable(s) do NOT correspond to defcustom/defvar:" >&2
+        echo "$NO_DEF_CUSTOM" | sed 's/^/  - /' >&2
     fi
     exit 1
 fi
+
+echo "check-custom-variables: OK ($DEF_COUNT defcustoms, $DOC_COUNT documented)"
+exit 0

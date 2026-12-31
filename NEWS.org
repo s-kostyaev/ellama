@@ -1,3 +1,14 @@
+* Version 1.44.3
+- Quiet ~Makefile~ test and check output by default: enable ~ert-quiet~ in ERT
+  targets (keeping ~make test-detailed~ and ~ERT_QUIET=nil~ for per-test pass
+  lines), hide Make recipe echoing unless ~V=1~, suppress ~Indenting region...~
+  messages in ~format-elisp~ while saving only modified buffers, and print
+  single-line ~OK~ summaries from ~scripts/check-*.sh~ while keeping full
+  backtraces and failure details on errors.
+- Harden ~scripts/check-transient-dup-keys.sh~ and ~scripts/check-copyright.sh~
+  by anchoring duplicate-menu detection to ~^=== ~ and scanning FSF headers in a
+  single ~awk~ call to avoid ~SIGPIPE~ under ~pipefail~.
+
 * Version 1.44.2
 - Declare ~ellama-blueprint-select~ and require ~ellama-blueprint~ in
   ~ellama-community-prompts-select-blueprint~ to fix native-compiler warnings
