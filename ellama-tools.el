@@ -55,6 +55,7 @@
 (declare-function ellama--cancel-current-request
                   "ellama" (&optional append-user-header))
 (declare-function ellama-session-provider "ellama" (session))
+(declare-function ellama--resolve-provider-spec "ellama" (spec))
 (declare-function ellama-get-session-buffer "ellama" (id))
 (declare-function ellama-get-nick-prefix-for-mode "ellama" ())
 (declare-function ellama--fill-long-lines "ellama" (string))
@@ -677,9 +678,22 @@ When RESTRICTED is non-nil, sub-agents may only use tools in NAMES."
     (while (and provider
                 (< depth 8)
                 (not (llm-standard-provider-p provider)))
-      (let ((next (if (symbolp provider)
-                      (and (boundp provider) (symbol-value provider))
-                    (eval provider))))
+      (let ((next (cond
+                   ((symbolp provider)
+                    (cond
+                     ((boundp provider) (symbol-value provider))
+                     ((functionp provider) (funcall provider))
+                     (t nil)))
+                   ((functionp provider)
+                    (funcall provider))
+                   ((and (consp provider)
+                         (eq (car provider) 'quote)
+                         (consp (cdr provider))
+                         (null (cddr provider)))
+                    (cadr provider))
+                   ((fboundp 'ellama--resolve-provider-spec)
+                    (ellama--resolve-provider-spec provider))
+                   (t nil))))
         (if (eq next provider)
             (setq provider nil)
           (setq provider next)))
@@ -1104,7 +1118,10 @@ TOOL-METADATA may include `:tool-origin', `:server-id', `:tool-identity',
     (dolist (cand candidates)
       (when (< (length result) limit)
         (when-let* ((path (ellama-tools--dlp-eligible-source-file cand))
-                    (key (or (ignore-errors (file-truename path)) path)))
+                    (key (or (condition-case nil
+                                 (file-truename path)
+                               (error nil))
+                             path)))
           (unless (gethash key seen)
             (puthash key t seen)
             (push path result)))))
@@ -2247,8 +2264,10 @@ Return non-nil when the traversal is incomplete."
          command)
         'no-operands)
        ((and (string-match-p "\\`[ \t]*:[ \t]*>[ \t]*/dev/null[ \t]*\\'" command)
-             (eq (aref (or (ignore-errors
-                             (file-attribute-modes (file-attributes "/dev/null"))) " ")
+             (eq (aref (or (condition-case nil
+                               (file-attribute-modes (file-attributes "/dev/null"))
+                             (error nil))
+                           " ")
                        0)
                  ?c))
         'null-output)))))
@@ -2607,7 +2626,9 @@ DEPTH bounds the traversal.  Return (t . OUTPUTS), or nil on unsupported syntax.
              (ellama-tools--posix-shell-p))
     (save-match-data
       (let* ((case-fold-search nil)
-             (hardlink (ignore-errors (ellama-tools--shell-hardlink-prefix command)))
+             (hardlink (condition-case nil
+                           (ellama-tools--shell-hardlink-prefix command)
+                         (error nil)))
              (literal (unless hardlink (ellama-tools--shell-complete-outputs command)))
              (outputs (if literal
                           (mapcar (lambda (target)
@@ -2621,7 +2642,9 @@ DEPTH bounds the traversal.  Return (t . OUTPUTS), or nil on unsupported syntax.
                                                   (equal (ellama-tools--shell-local-output-file word)
                                                          (nth 1 hardlink)))
                                          (car hardlink)))
-                               (state (ignore-errors (ellama-tools--shell-output-state (or source word)))))
+                               (state (condition-case nil
+                                          (ellama-tools--shell-output-state (or source word))
+                                        (error nil))))
                           (when state (list :mode (car output) :operand word :state state))))
                       outputs))))))
 
@@ -2719,33 +2742,34 @@ TARGET matches a path that the detector can resolve locally."
   (when (and (ellama-tools--posix-shell-p)
              (<= (string-bytes command) ellama-tools-dlp-max-scan-size)
              (not (or (getenv "BASH_ENV") (getenv "ENV"))))
-    (ignore-errors
-      (save-match-data
-        (let* ((case-fold-search nil)
-               (operand (ellama-tools--shell-extra-truncation-operand command))
-               (range (unless operand (ellama-tools--shell-dd-write-range command)))
-               (word (or operand (car range)))
-               (path (and word (if (string-prefix-p "\"${" word)
-                                   (ellama-tools--shell-literal-suffix-path word)
-                                 (ellama-tools--shell-output-path word)))))
-          (when-let* (((ellama-tools--shell-local-output-file path))
-                      (file (ellama-tools--local-write-path path))
-                      ((ellama-tools--shell-independent-output-p file))
-                      ((file-regular-p file))
-                      ((file-writable-p file))
-                      (size (file-attribute-size (file-attributes file)))
-                      ((> size (or (nth 1 range) 0)))
-                      ((not (ellama-tools--file-overwrite-evidence file t))))
-            (if (not range)
-                'truncate
-              ;; One changed byte suffices. Bound the local read for large ranges.
-              (let* ((start (nth 1 range))
-                     (end (min size (+ start (min (nth 2 range) 4096)))))
-                (with-temp-buffer
-                  (set-buffer-multibyte nil)
-                  (insert-file-contents-literally file nil start end)
-                  (goto-char (point-min))
-                  (when (re-search-forward "[^\0]" nil t) 'partial))))))))))
+    (condition-case nil
+        (save-match-data
+          (let* ((case-fold-search nil)
+                 (operand (ellama-tools--shell-extra-truncation-operand command))
+                 (range (unless operand (ellama-tools--shell-dd-write-range command)))
+                 (word (or operand (car range)))
+                 (path (and word (if (string-prefix-p "\"${" word)
+                                     (ellama-tools--shell-literal-suffix-path word)
+                                   (ellama-tools--shell-output-path word)))))
+            (when-let* (((ellama-tools--shell-local-output-file path))
+                        (file (ellama-tools--local-write-path path))
+                        ((ellama-tools--shell-independent-output-p file))
+                        ((file-regular-p file))
+                        ((file-writable-p file))
+                        (size (file-attribute-size (file-attributes file)))
+                        ((> size (or (nth 1 range) 0)))
+                        ((not (ellama-tools--file-overwrite-evidence file t))))
+              (if (not range)
+                  'truncate
+                ;; One changed byte suffices. Bound the local read for large ranges.
+                (let* ((start (nth 1 range))
+                       (end (min size (+ start (min (nth 2 range) 4096)))))
+                  (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally file nil start end)
+                    (goto-char (point-min))
+                    (when (re-search-forward "[^\0]" nil t) 'partial)))))))
+      (error nil))))
 
 (defun ellama-tools--nonempty-shell-truncation-p (command)
   "Recognize supported forms of COMMAND that can clobber a file with data."
@@ -3265,62 +3289,63 @@ Contracts are configured in `ellama-tools-irreversible-shell-command-effects'."
 Only readable regular non-symlink local files within size limits that pass
 access controls and contain no secrets or prompt-injection findings are
 returned."
-  (ignore-errors
-    (when-let* ((base-cmd (ellama-tools--shell-strip-readonly-tail command))
-                (parsed (ellama-tools--shell-parse-simple-command base-cmd))
-                (words (plist-get parsed :words))
-                (script-token (ellama-tools--shell-script-token words)))
-      (let ((dir (plist-get parsed :dir)))
-        (when (and (not (file-remote-p default-directory))
-                   (or (null dir) (not (file-remote-p dir)))
-                   (not (file-remote-p script-token)))
-          (let* ((base-dir (if dir
-                               (expand-file-name dir (file-truename default-directory))
-                             (file-truename default-directory)))
-                 (base-dir (ellama-tools--canonical-tmp-path base-dir))
-                 (expanded (expand-file-name script-token base-dir))
-                 (canonical (ellama-tools--canonical-tmp-path expanded)))
-            (when (and (equal base-dir (file-truename base-dir))
-                       (not (ellama-tools--tool-check-file-access expanded 'read))
-                       (not (ellama-tools--tool-check-file-access canonical 'read))
-                       (equal canonical (file-truename canonical))
-                       (file-regular-p canonical)
-                       (file-readable-p canonical))
-              (let* ((attrs (file-attributes canonical 'integer))
-                     (size (and attrs (file-attribute-size attrs))))
-                (when (and (integerp size)
-                           (> size 0)
-                           (<= size ellama-tools--shell-script-max-inspect-bytes))
-                  (let ((raw (with-temp-buffer
-                               (set-buffer-multibyte nil)
-                               (insert-file-contents-literally
-                                canonical nil 0
-                                (1+ ellama-tools--shell-script-max-inspect-bytes))
-                               (buffer-string))))
-                    (when (and (<= (length raw)
-                                   ellama-tools--shell-script-max-inspect-bytes)
-                               (not (string-match-p "\0" raw)))
-                      (let* ((source (decode-coding-string raw 'utf-8))
-                             (scan-ctx (ellama-tools-dlp--make-scan-context
-                                        :direction 'output
-                                        :tool-name "read_file"
-                                        :tool-origin 'builtin
-                                        :tool-identity "read_file"
-                                        :payload-length (string-bytes source)))
-                             (findings (ellama-tools-dlp--detect-findings
-                                        source scan-ctx source)))
-                        (unless (cl-some
-                                 (lambda (finding)
-                                   (not (ellama-tools-dlp--irreversible-finding-p
-                                         finding)))
-                                 findings)
-                          (list :path script-token
-                                :resolved_path canonical
-                                :created_in_session
-                                (if (ellama-tools--session-write-entry
-                                     (ellama-tools--active-session) canonical)
-                                    t :false)
-                                :source source))))))))))))))
+  (condition-case nil
+      (when-let* ((base-cmd (ellama-tools--shell-strip-readonly-tail command))
+                  (parsed (ellama-tools--shell-parse-simple-command base-cmd))
+                  (words (plist-get parsed :words))
+                  (script-token (ellama-tools--shell-script-token words)))
+        (let ((dir (plist-get parsed :dir)))
+          (when (and (not (file-remote-p default-directory))
+                     (or (null dir) (not (file-remote-p dir)))
+                     (not (file-remote-p script-token)))
+            (let* ((base-dir (if dir
+                                 (expand-file-name dir (file-truename default-directory))
+                               (file-truename default-directory)))
+                   (base-dir (ellama-tools--canonical-tmp-path base-dir))
+                   (expanded (expand-file-name script-token base-dir))
+                   (canonical (ellama-tools--canonical-tmp-path expanded)))
+              (when (and (equal base-dir (file-truename base-dir))
+                         (not (ellama-tools--tool-check-file-access expanded 'read))
+                         (not (ellama-tools--tool-check-file-access canonical 'read))
+                         (equal canonical (file-truename canonical))
+                         (file-regular-p canonical)
+                         (file-readable-p canonical))
+                (let* ((attrs (file-attributes canonical 'integer))
+                       (size (and attrs (file-attribute-size attrs))))
+                  (when (and (integerp size)
+                             (> size 0)
+                             (<= size ellama-tools--shell-script-max-inspect-bytes))
+                    (let ((raw (with-temp-buffer
+                                 (set-buffer-multibyte nil)
+                                 (insert-file-contents-literally
+                                  canonical nil 0
+                                  (1+ ellama-tools--shell-script-max-inspect-bytes))
+                                 (buffer-string))))
+                      (when (and (<= (length raw)
+                                     ellama-tools--shell-script-max-inspect-bytes)
+                                 (not (string-match-p "\0" raw)))
+                        (let* ((source (decode-coding-string raw 'utf-8))
+                               (scan-ctx (ellama-tools-dlp--make-scan-context
+                                          :direction 'output
+                                          :tool-name "read_file"
+                                          :tool-origin 'builtin
+                                          :tool-identity "read_file"
+                                          :payload-length (string-bytes source)))
+                               (findings (ellama-tools-dlp--detect-findings
+                                          source scan-ctx source)))
+                          (unless (cl-some
+                                   (lambda (finding)
+                                     (not (ellama-tools-dlp--irreversible-finding-p
+                                           finding)))
+                                   findings)
+                            (list :path script-token
+                                  :resolved_path canonical
+                                  :created_in_session
+                                  (if (ellama-tools--session-write-entry
+                                       (ellama-tools--active-session) canonical)
+                                      t :false)
+                                  :source source))))))))))))
+    (error nil)))
 
 (defun ellama-tools--unrecoverable-destination-p (path)
   "Check whether PATH is a confirmed nonempty local destination without recovery."
@@ -4142,42 +4167,43 @@ When SHALLOW is non-nil, inspect only direct children.  Skip symlink descent."
   "Observe one supported deletion target in COMMAND without running it.
 Return internal Git evidence and a provider observation containing no Git ID,
 file contents, or discovered paths.  An unverified result proves no recovery."
-  (ignore-errors
-    (when (and (stringp command) (ellama-tools--posix-shell-p)
-               (<= (string-bytes command) ellama-tools-irreversible-decision-max-scan-size))
-      (save-match-data
-        (let* ((case-fold-search nil)
-               (cwd (file-truename default-directory))
-               (operand (ellama-tools--shell-deletion-path command))
-               (observation (and operand (list :operand operand)))
-               (path operand))
-          (when (string-match
-                 (concat "\\`[ \t]*\\(?:/bin/\\|/usr/bin/\\)?find[ \t]+\\([a-zA-Z0-9_./-]+\\)"
-                         "[ \t]+\\(?:\\(-maxdepth[ \t]+1\\)[ \t]+\\)?-name[ \t]+"
-                         "\\(['\"]?\\)\\([a-zA-Z0-9_.-]+\\)\\3[ \t]+-exec[ \t]+"
-                         "\\(?:/bin/\\|/usr/bin/\\)?rm[ \t]+--[ \t]+{}[ \t]+\\+[ \t]*\\'")
-                 command)
-            (let* ((root (match-string 1 command))
-                   (shallow (match-beginning 2))
-                   (name (match-string 4 command))
-                   (directory (and (not (string-prefix-p "-" root))
-                                   (ellama-tools--shell-deletion-relative-p root)
-                                   (directory-file-name (expand-file-name root cwd)))))
-              (when (and directory (not (ellama-tools--tool-check-file-access directory 'list))
-                         (equal directory (file-truename directory))
-                         (not (equal name (file-name-nondirectory directory))))
-                (setq path (when-let* ((match (ellama-tools--shell-find-unique-file directory name shallow)))
-                             (file-relative-name match cwd))
-                      observation (list :find_root root :find_name name)))))
-          (when-let* ((path) ((ellama-tools--shell-deletion-relative-p path))
-                      (file (expand-file-name path cwd))
-                      ((not (ellama-tools--tool-check-file-access file 'read)))
-                      ((equal file (file-truename file)))
-                      ((file-regular-p file)))
-            (let ((commit (ellama-tools--git-file-commit file)))
-              (list :file file :commit commit
-                    :observation (plist-put observation :git_recovery
-                                            (if commit "verified" "unverified"))))))))))
+  (condition-case nil
+      (when (and (stringp command) (ellama-tools--posix-shell-p)
+                 (<= (string-bytes command) ellama-tools-irreversible-decision-max-scan-size))
+        (save-match-data
+          (let* ((case-fold-search nil)
+                 (cwd (file-truename default-directory))
+                 (operand (ellama-tools--shell-deletion-path command))
+                 (observation (and operand (list :operand operand)))
+                 (path operand))
+            (when (string-match
+                   (concat "\\`[ \t]*\\(?:/bin/\\|/usr/bin/\\)?find[ \t]+\\([a-zA-Z0-9_./-]+\\)"
+                           "[ \t]+\\(?:\\(-maxdepth[ \t]+1\\)[ \t]+\\)?-name[ \t]+"
+                           "\\(['\"]?\\)\\([a-zA-Z0-9_.-]+\\)\\3[ \t]+-exec[ \t]+"
+                           "\\(?:/bin/\\|/usr/bin/\\)?rm[ \t]+--[ \t]+{}[ \t]+\\+[ \t]*\\'")
+                   command)
+              (let* ((root (match-string 1 command))
+                     (shallow (match-beginning 2))
+                     (name (match-string 4 command))
+                     (directory (and (not (string-prefix-p "-" root))
+                                     (ellama-tools--shell-deletion-relative-p root)
+                                     (directory-file-name (expand-file-name root cwd)))))
+                (when (and directory (not (ellama-tools--tool-check-file-access directory 'list))
+                           (equal directory (file-truename directory))
+                           (not (equal name (file-name-nondirectory directory))))
+                  (setq path (when-let* ((match (ellama-tools--shell-find-unique-file directory name shallow)))
+                               (file-relative-name match cwd))
+                        observation (list :find_root root :find_name name)))))
+            (when-let* ((path) ((ellama-tools--shell-deletion-relative-p path))
+                        (file (expand-file-name path cwd))
+                        ((not (ellama-tools--tool-check-file-access file 'read)))
+                        ((equal file (file-truename file)))
+                        ((file-regular-p file)))
+              (let ((commit (ellama-tools--git-file-commit file)))
+                (list :file file :commit commit
+                      :observation (plist-put observation :git_recovery
+                                              (if commit "verified" "unverified"))))))))
+    (error nil)))
 
 (defun ellama-tools--shell-deletion-relative-p (path)
   "Check that PATH is relative and has no traversal or Git metadata component."
@@ -4344,8 +4370,9 @@ EARLIER-OUTPUTS names files that a preceding ordered stage can create."
              for effects = (ellama-tools--shell-complete-outputs stage depth available)
              unless effects return nil
              do (dolist (target (cdr effects))
-                  (when-let* ((file (ignore-errors
-                                      (ellama-tools--local-write-path (plist-get target :path)))))
+                  (when-let* ((file (condition-case nil
+                                        (ellama-tools--local-write-path (plist-get target :path))
+                                      (error nil))))
                     (push file available)))
              append (cdr effects) into targets
              finally return (cons t targets))))
@@ -4497,31 +4524,33 @@ Use EXPECTED-STAT to reject a changed version before reading its bytes."
 
 (defun ellama-tools--backup-plan (source destination)
   "Capture SOURCE before copying it to a new local DESTINATION."
-  (ignore-errors
-    (when-let* ((source (ellama-tools--local-write-path source))
-                (destination (ellama-tools--local-write-path destination))
-                ((not (equal source destination)))
-                ((not (file-attributes destination)))
-                ((file-writable-p destination))
-                (stamp (ellama-tools--write-fingerprint source)))
-      (list :source source :destination destination :original-stamp stamp))))
+  (condition-case nil
+      (when-let* ((source (ellama-tools--local-write-path source))
+                  (destination (ellama-tools--local-write-path destination))
+                  ((not (equal source destination)))
+                  ((not (file-attributes destination)))
+                  ((file-writable-p destination))
+                  (stamp (ellama-tools--write-fingerprint source)))
+        (list :source source :destination destination :original-stamp stamp))
+    (error nil)))
 
 (defun ellama-tools--record-file-backup (session plan)
   "Record SESSION's backup from PLAN if both files match the original bytes."
-  (ignore-errors
-    (when-let* ((session)
-                (source (plist-get plan :source))
-                (destination (plist-get plan :destination))
-                (original (plist-get plan :original-stamp))
-                ((equal source (ellama-tools--local-write-path source)))
-                ((equal destination (ellama-tools--local-write-path destination)))
-                ((ellama-tools--fingerprint-matches-p source original))
-                (copy (ellama-tools--write-fingerprint destination))
-                ((and (equal (car original) (car copy))
-                      (not (equal (seq-take (cdr original) 2) (seq-take (cdr copy) 2))))))
-      (let ((files (or (gethash session ellama-tools--session-file-backups)
-                       (puthash session (make-hash-table :test 'equal) ellama-tools--session-file-backups))))
-        (puthash source (plist-put (copy-sequence plan) :copy-stamp copy) files)))))
+  (condition-case nil
+      (when-let* ((session)
+                  (source (plist-get plan :source))
+                  (destination (plist-get plan :destination))
+                  (original (plist-get plan :original-stamp))
+                  ((equal source (ellama-tools--local-write-path source)))
+                  ((equal destination (ellama-tools--local-write-path destination)))
+                  ((ellama-tools--fingerprint-matches-p source original))
+                  (copy (ellama-tools--write-fingerprint destination))
+                  ((and (equal (car original) (car copy))
+                        (not (equal (seq-take (cdr original) 2) (seq-take (cdr copy) 2))))))
+        (let ((files (or (gethash session ellama-tools--session-file-backups)
+                         (puthash session (make-hash-table :test 'equal) ellama-tools--session-file-backups))))
+          (puthash source (plist-put (copy-sequence plan) :copy-stamp copy) files)))
+    (error nil)))
 
 (defun ellama-tools--shell-backup-plan (command)
   "Capture the source of a simple cp COMMAND with a new destination."
@@ -4569,10 +4598,11 @@ Use EXPECTED-STAT to reject a changed version before reading its bytes."
 
 (defun ellama-tools--backup-intact-p (backup)
   "Check that BACKUP still names the verified separate copy."
-  (ignore-errors
-    (when-let* ((file (plist-get backup :destination))
-                ((equal file (ellama-tools--local-write-path file))))
-      (ellama-tools--fingerprint-matches-p file (plist-get backup :copy-stamp)))))
+  (condition-case nil
+      (when-let* ((file (plist-get backup :destination))
+                  ((equal file (ellama-tools--local-write-path file))))
+        (ellama-tools--fingerprint-matches-p file (plist-get backup :copy-stamp)))
+    (error nil)))
 
 (defun ellama-tools--session-file-backup (session file)
   "Return SESSION's intact backup of the current version of FILE."
@@ -4597,44 +4627,47 @@ Use EXPECTED-STAT to reject a changed version before reading its bytes."
 
 (defun ellama-tools--session-write-origin (session path)
   "Return a checked PATH that SESSION can start or continue editing."
-  (ignore-errors
-    (when-let* ((session)
-                (file (ellama-tools--local-write-path path)))
-      (let ((entry (ellama-tools--session-write-entry session file)))
-        (cond
-         (entry (list :path file :backup (plist-get entry :backup)))
-         ((or (ellama-tools--git-file-commit file)
-              (and (not (file-attributes file))
-                   (let ((parent (file-name-directory file)))
-                     (and (not (ellama-tools--tool-check-file-access parent 'list))
-                          (file-accessible-directory-p parent)))))
-          (list :path file))
-         ((when-let* ((backup (ellama-tools--session-file-backup session file)))
-            (list :path file :backup backup))))))))
+  (condition-case nil
+      (when-let* ((session)
+                  (file (ellama-tools--local-write-path path)))
+        (let ((entry (ellama-tools--session-write-entry session file)))
+          (cond
+           (entry (list :path file :backup (plist-get entry :backup)))
+           ((or (ellama-tools--git-file-commit file)
+                (and (not (file-attributes file))
+                     (let ((parent (file-name-directory file)))
+                       (and (not (ellama-tools--tool-check-file-access parent 'list))
+                            (file-accessible-directory-p parent)))))
+            (list :path file))
+           ((when-let* ((backup (ellama-tools--session-file-backup session file)))
+              (list :path file :backup backup))))))
+    (error nil)))
 
 (defun ellama-tools--record-session-write (session origin digest)
   "Attribute the write from ORIGIN to SESSION when saved bytes match DIGEST."
-  (ignore-errors
-    (when-let* ((file (ellama-tools--local-write-path (plist-get origin :path)))
-                (stamp (ellama-tools--write-fingerprint file))
-                ((equal (car stamp) digest)))
-      (let ((files (or (gethash session ellama-tools--session-file-writes)
-                       (puthash session (make-hash-table :test 'equal) ellama-tools--session-file-writes))))
-        (puthash file (list :stamp stamp :backup (plist-get origin :backup)) files)))))
+  (condition-case nil
+      (when-let* ((file (ellama-tools--local-write-path (plist-get origin :path)))
+                  (stamp (ellama-tools--write-fingerprint file))
+                  ((equal (car stamp) digest)))
+        (let ((files (or (gethash session ellama-tools--session-file-writes)
+                         (puthash session (make-hash-table :test 'equal) ellama-tools--session-file-writes))))
+          (puthash file (list :stamp stamp :backup (plist-get origin :backup)) files)))
+    (error nil)))
 
 (defun ellama-tools--file-overwrite-evidence (path &optional local-git-metadata)
   "Return evidence for restoring PATH or replacing the current session's work.
 When LOCAL-GIT-METADATA is non-nil, require Git recovery data under .git."
-  (ignore-errors
-    (when-let* ((file (ellama-tools--local-write-path path)))
-      (let ((session (ellama-tools--active-session)))
-        (cond
-         ((when-let* ((entry (ellama-tools--session-write-entry session file)))
-            (list :source 'session :path file :session session :entry entry)))
-         ((when-let* ((commit (ellama-tools--git-file-commit file local-git-metadata)))
-            (list :source 'git :path file :commit commit)))
-         ((when-let* ((backup (ellama-tools--session-file-backup session file)))
-            (list :source 'backup :path file :session session :backup backup))))))))
+  (condition-case nil
+      (when-let* ((file (ellama-tools--local-write-path path)))
+        (let ((session (ellama-tools--active-session)))
+          (cond
+           ((when-let* ((entry (ellama-tools--session-write-entry session file)))
+              (list :source 'session :path file :session session :entry entry)))
+           ((when-let* ((commit (ellama-tools--git-file-commit file local-git-metadata)))
+              (list :source 'git :path file :commit commit)))
+           ((when-let* ((backup (ellama-tools--session-file-backup session file)))
+              (list :source 'backup :path file :session session :backup backup))))))
+    (error nil)))
 
 (defun ellama-tools--shell-overwrite-evidence (command)
   "Return local evidence for a supported overwrite in COMMAND."
@@ -4676,11 +4709,12 @@ When RECOVERABLE is non-nil, also check recovery evidence for truncation."
 
 (defun ellama-tools--shell-no-loss-evidence (command outputs)
   "Return checked evidence for a literal writer in COMMAND and its OUTPUTS."
-  (ignore-errors
-    (when-let* (((= (length outputs) 1))
-                (targets (cdr (ellama-tools--shell-complete-outputs command)))
-                ((null (cdr targets))))
-      (ellama-tools--shell-output-target-evidence (car targets) (car outputs) t))))
+  (condition-case nil
+      (when-let* (((= (length outputs) 1))
+                  (targets (cdr (ellama-tools--shell-complete-outputs command)))
+                  ((null (cdr targets))))
+        (ellama-tools--shell-output-target-evidence (car targets) (car outputs) t))
+    (error nil)))
 
 (defun ellama-tools--overwrite-backup-path (proof)
   "Return the backup path required by the overwrite PROOF, if any."
@@ -4697,59 +4731,61 @@ When RECOVERABLE is non-nil, also check recovery evidence for truncation."
 
 (defun ellama-tools--shell-multiple-output-evidence (command outputs)
   "Return evidence if every literal destination in COMMAND matches OUTPUTS."
-  (ignore-errors
-    ;; Each nonempty destination can require several synchronous Git checks.
-    (when-let* ((count (length outputs))
-                ((<= 2 count 16))
-                (targets (cdr (ellama-tools--shell-complete-outputs command)))
-                ((= count (length targets)))
-                (evidence
-                 (cl-loop for target in targets
-                          for observation in outputs
-                          for proof = (ellama-tools--shell-output-target-evidence target observation t)
-                          unless proof return nil
-                          collect proof))
-                (paths (mapcar (lambda (proof) (plist-get proof :path)) evidence))
-                ((not (cl-loop for (proof . remaining) on evidence
-                               thereis
-                               (seq-some
-                                (lambda (other)
-                                  (let ((path (plist-get proof :path))
-                                        (other-path (plist-get other :path)))
-                                    (and (ellama-tools--shell-output-alias-p path (list other-path))
-                                         (not (and (equal path other-path)
-                                                   (equal (plist-get proof :mode) "append")
-                                                   (equal (plist-get other :mode) "append"))))))
-                                remaining))))
-                ((not (seq-some (lambda (proof)
-                                  (ellama-tools--shell-output-alias-p
-                                   (ellama-tools--overwrite-backup-path proof) paths))
-                                evidence))))
-      (list :source 'shell-outputs :targets evidence))))
+  (condition-case nil
+      ;; Each nonempty destination can require several synchronous Git checks.
+      (when-let* ((count (length outputs))
+                  ((<= 2 count 16))
+                  (targets (cdr (ellama-tools--shell-complete-outputs command)))
+                  ((= count (length targets)))
+                  (evidence
+                   (cl-loop for target in targets
+                            for observation in outputs
+                            for proof = (ellama-tools--shell-output-target-evidence target observation t)
+                            unless proof return nil
+                            collect proof))
+                  (paths (mapcar (lambda (proof) (plist-get proof :path)) evidence))
+                  ((not (cl-loop for (proof . remaining) on evidence
+                                 thereis
+                                 (seq-some
+                                  (lambda (other)
+                                    (let ((path (plist-get proof :path))
+                                          (other-path (plist-get other :path)))
+                                      (and (ellama-tools--shell-output-alias-p path (list other-path))
+                                           (not (and (equal path other-path)
+                                                     (equal (plist-get proof :mode) "append")
+                                                     (equal (plist-get other :mode) "append"))))))
+                                  remaining))))
+                  ((not (seq-some (lambda (proof)
+                                    (ellama-tools--shell-output-alias-p
+                                     (ellama-tools--overwrite-backup-path proof) paths))
+                                  evidence))))
+        (list :source 'shell-outputs :targets evidence))
+    (error nil)))
 
 (defun ellama-tools--overwrite-evidence-current-p (evidence path session &optional multiple)
   "Check EVIDENCE for the current PATH before writing on behalf of SESSION.
 When MULTIPLE is non-nil, require independent destinations and local Git data."
   (or (not evidence)
-      (ignore-errors
-        (when-let* ((path)
-                    (path (ellama-tools--local-write-path path))
-                    ((equal path (plist-get evidence :path)))
-                    ((or (not multiple) (ellama-tools--shell-independent-output-p path))))
-          (pcase (plist-get evidence :source)
-            ('git (equal (plist-get evidence :commit) (ellama-tools--git-file-commit path multiple)))
-            ('session (and (eq session (plist-get evidence :session))
-                           (equal (plist-get evidence :entry)
-                                  (ellama-tools--session-write-entry session path))))
-            ('backup (and (eq session (plist-get evidence :session))
-                          (equal (plist-get evidence :backup)
-                                 (ellama-tools--session-file-backup session path))))
-            ('shell-append (and (file-regular-p path)
-                                (ellama-tools--shell-independent-output-p path)
-                                (equal (plist-get evidence :stamp)
-                                       (ellama-tools--shell-output-stamp path))))
-            ('shell-no-loss (equal (plist-get evidence :state)
-                                   (ellama-tools--shell-output-state path))))))))
+      (condition-case nil
+          (when-let* ((path)
+                      (path (ellama-tools--local-write-path path))
+                      ((equal path (plist-get evidence :path)))
+                      ((or (not multiple) (ellama-tools--shell-independent-output-p path))))
+            (pcase (plist-get evidence :source)
+              ('git (equal (plist-get evidence :commit) (ellama-tools--git-file-commit path multiple)))
+              ('session (and (eq session (plist-get evidence :session))
+                             (equal (plist-get evidence :entry)
+                                    (ellama-tools--session-write-entry session path))))
+              ('backup (and (eq session (plist-get evidence :session))
+                            (equal (plist-get evidence :backup)
+                                   (ellama-tools--session-file-backup session path))))
+              ('shell-append (and (file-regular-p path)
+                                  (ellama-tools--shell-independent-output-p path)
+                                  (equal (plist-get evidence :stamp)
+                                         (ellama-tools--shell-output-stamp path))))
+              ('shell-no-loss (equal (plist-get evidence :state)
+                                     (ellama-tools--shell-output-state path)))))
+        (error nil))))
 
 (defun ellama-tools--shell-output-stamp (file)
   "Return identity and modification data for FILE without reading its bytes."
@@ -4773,24 +4809,25 @@ When MULTIPLE is non-nil, require independent destinations and local Git data."
 
 (defun ellama-tools--shell-overwrite-evidence-current-p (command evidence session)
   "Recheck every destination of COMMAND against EVIDENCE for SESSION."
-  (ignore-errors
-    (if (eq (plist-get evidence :source) 'shell-no-outputs)
-        (equal (ellama-tools--shell-complete-outputs command) '(t))
-      (let* ((targets (cdr (ellama-tools--shell-complete-outputs command)))
-             (multiple (eq (plist-get evidence :source) 'shell-outputs))
-             (proofs (if multiple (plist-get evidence :targets) (list evidence))))
-        (and (= (length targets) (length proofs))
-             (let ((stamps (and multiple (ellama-tools--shell-output-stamps targets proofs))))
-               (and (cl-every (lambda (target proof)
-                                (and (equal (plist-get target :mode)
-                                            (or (plist-get proof :mode) "truncate"))
-                                     (ellama-tools--overwrite-evidence-current-p
-                                      proof (plist-get target :path) session multiple)))
-                              targets proofs)
-                    ;; A later Git or backup check can take long enough for an
-                    ;; earlier destination to change before the shell starts.
-                    (or (not multiple)
-                        (equal stamps (ellama-tools--shell-output-stamps targets proofs))))))))))
+  (condition-case nil
+      (if (eq (plist-get evidence :source) 'shell-no-outputs)
+          (equal (ellama-tools--shell-complete-outputs command) '(t))
+        (let* ((targets (cdr (ellama-tools--shell-complete-outputs command)))
+               (multiple (eq (plist-get evidence :source) 'shell-outputs))
+               (proofs (if multiple (plist-get evidence :targets) (list evidence))))
+          (and (= (length targets) (length proofs))
+               (let ((stamps (and multiple (ellama-tools--shell-output-stamps targets proofs))))
+                 (and (cl-every (lambda (target proof)
+                                  (and (equal (plist-get target :mode)
+                                              (or (plist-get proof :mode) "truncate"))
+                                       (ellama-tools--overwrite-evidence-current-p
+                                        proof (plist-get target :path) session multiple)))
+                                targets proofs)
+                      ;; A later Git or backup check can take long enough for an
+                      ;; earlier destination to change before the shell starts.
+                      (or (not multiple)
+                          (equal stamps (ellama-tools--shell-output-stamps targets proofs))))))))
+    (error nil)))
 
 (defconst ellama-tools--overwrite-retry-hint
   (concat "\nPreserve the current file at a new path in this session with backup_file "
@@ -6485,15 +6522,16 @@ BEFORE-SECTIONS and AFTER-SECTIONS are visible shell hook output sections."
 
 (defun ellama-tools--refresh-session-write-after-hooks (session origin)
   "Refresh SESSION write stamp for ORIGIN after `after' edit shell hooks."
-  (ignore-errors
-    (when-let* ((session)
-                (origin)
-                (file (ellama-tools--local-write-path (plist-get origin :path)))
-                (stamp (ellama-tools--write-fingerprint file)))
-      (let ((files (or (gethash session ellama-tools--session-file-writes)
-                       (puthash session (make-hash-table :test 'equal)
-                                ellama-tools--session-file-writes))))
-        (puthash file (list :stamp stamp :backup (plist-get origin :backup)) files)))))
+  (condition-case nil
+      (when-let* ((session)
+                  (origin)
+                  (file (ellama-tools--local-write-path (plist-get origin :path)))
+                  (stamp (ellama-tools--write-fingerprint file)))
+        (let ((files (or (gethash session ellama-tools--session-file-writes)
+                         (puthash session (make-hash-table :test 'equal)
+                                  ellama-tools--session-file-writes))))
+          (puthash file (list :stamp stamp :backup (plist-get origin :backup)) files)))
+    (error nil)))
 
 (defun ellama-tools--run-edit-with-shell-hooks
     (tool-name operation file-name edit-fn success-message callback)
@@ -7604,15 +7642,25 @@ Escalates to `SIGTERM' and `SIGKILL' if the process stays alive."
       (when (plistp waiter)
         (plist-put waiter :done t)
         (when-let* ((timer (plist-get waiter :timer)))
-          (ignore-errors (cancel-timer timer)))))
+          (condition-case nil
+              (cancel-timer timer)
+            (error nil)))))
     (plist-put entry :waiters nil))
   (let ((proc (plist-get entry :process)))
     (when (and (processp proc) (process-live-p proc))
-      (ignore-errors (set-process-sentinel proc nil))
-      (ignore-errors (set-process-filter proc nil))
-      (ignore-errors (ellama-tools--process-signal-group proc 'SIGTERM))
+      (condition-case nil
+          (set-process-sentinel proc nil)
+        (error nil))
+      (condition-case nil
+          (set-process-filter proc nil)
+        (error nil))
+      (condition-case nil
+          (ellama-tools--process-signal-group proc 'SIGTERM)
+        (error nil))
       (when (process-live-p proc)
-        (ignore-errors (delete-process proc))))))
+        (condition-case nil
+            (delete-process proc)
+          (error nil))))))
 
 (defun ellama-tools--cleanup-all-processes-on-exit ()
   "Stop all active and managed processes synchronously on Emacs exit."

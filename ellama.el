@@ -2629,6 +2629,45 @@ argument, or with no arguments otherwise."
           (funcall provider base-provider)))
     provider))
 
+(defun ellama--resolve-provider-spec (spec)
+  "Resolve configured provider SPEC to a provider value.
+SPEC may be an LLM provider object, a variable symbol, a zero-argument
+function, a quoted expression, or a legacy constructor form from
+`ellama-providers' or `ellama-tools-subagent-roles'."
+  (cond
+   ((null spec) nil)
+   ((llm-standard-provider-p spec) spec)
+   ((symbolp spec)
+    (cond
+     ((boundp spec) (symbol-value spec))
+     ((functionp spec) (funcall spec))
+     (t nil)))
+   ((functionp spec) (funcall spec))
+   ((and (consp spec)
+         (eq (car spec) 'quote)
+         (consp (cdr spec))
+         (null (cddr spec)))
+    (cadr spec))
+   ((consp spec)
+    ;; Legacy user configs in `ellama-providers' and
+    ;; `ellama-tools-subagent-roles' store quoted constructor forms such as
+    ;; `(make-llm-ollama ...)'.
+    ;; ast-grep-ignore: elisp-no-eval
+    (eval spec))
+   (t spec)))
+
+(defun ellama--read-provider ()
+  "Interactively select and resolve an Ellama provider."
+  (let* ((providers (append
+                     (list (cons "default model" 'ellama-provider)
+                           (cons "ollama model" #'ellama-get-ollama-local-model))
+                     ellama-providers))
+         (variants (mapcar #'car providers)))
+    (ellama--resolve-provider-spec
+     (alist-get
+      (completing-read "Select model: " variants)
+      providers nil nil #'string=))))
+
 (defun ellama--resolve-naming-provider (&optional session-provider)
   "Return provider for generating session names.
 SESSION-PROVIDER is the provider of the session being named."
@@ -4611,12 +4650,7 @@ ARGS contains keys for fine control.
 :on-done ON-DONE -- ON-DONE a function that's called with
 the full response text when the request completes (with BUFFER current)."
   (interactive "sAsk ellama: ")
-  (let* ((providers (append
-                     `(("default model" . ellama-provider)
-                       ("ollama model" . (ellama-get-ollama-local-model)))
-                     ellama-providers))
-         (variants (mapcar #'car providers))
-         (system (plist-get args :system))
+  (let* ((system (plist-get args :system))
          (donecb (plist-get args :on-done))
          (max-tokens (plist-get args :max-tokens))
          (images (ellama--normalize-image-files
@@ -4631,9 +4665,7 @@ the full response text when the request completes (with BUFFER current)."
          (display-media (delete-dups
                          (append explicit-media images audios)))
          (provider (if current-prefix-arg
-                       (eval (alist-get
-                              (completing-read "Select model: " variants)
-                              providers nil nil #'string=))
+                       (ellama--read-provider)
                      (or (plist-get args :provider)
                          ellama-provider
                          (ellama-get-first-ollama-chat-model))))
@@ -4747,18 +4779,11 @@ keys as `ellama-chat'.  The loop stores canonical state in session extra data,
 prints plan/status snapshots into the chat buffer, and continues automatically
 after compaction."
   (interactive "sAsk ellama agent: ")
-  (let* ((providers (append
-                     `(("default model" . ellama-provider)
-                       ("ollama model" . (ellama-get-ollama-local-model)))
-                     ellama-providers))
-         (variants (mapcar #'car providers))
-         (system (plist-get args :system))
+  (let* ((system (plist-get args :system))
          (max-tokens (plist-get args :max-tokens))
          (max-steps (plist-get args :max-steps))
          (provider (if current-prefix-arg
-                       (eval (alist-get
-                              (completing-read "Select model: " variants)
-                              providers nil nil #'string=))
+                       (ellama--read-provider)
                      (or (plist-get args :provider)
                          ellama-provider
                          (ellama-get-first-ollama-chat-model))))
@@ -5583,16 +5608,8 @@ Call CALLBACK on result list of strings.  ARGS contains keys for fine control.
 (defun ellama-provider-select ()
   "Select ellama provider."
   (interactive)
-  (let* ((providers (append
-                     `(("default model" . ellama-provider)
-                       ("ollama model" . (ellama-get-ollama-local-model)))
-                     ellama-providers))
-         (variants (mapcar #'car providers)))
-    (setq ellama-provider
-          (eval (alist-get
-                 (completing-read "Select model: " variants)
-                 providers nil nil #'string=)))
-    (ellama--clear-current-session-selection)))
+  (setq ellama-provider (ellama--read-provider))
+  (ellama--clear-current-session-selection))
 
 ;;;###autoload
 (defun ellama-chat-translation-enable ()
