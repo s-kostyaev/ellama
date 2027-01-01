@@ -1,0 +1,10 @@
+ruleDirs:
+  - rules
+testConfigs:
+  - testDir: rule-tests
+customLanguages:
+  elisp:
+    libraryPath: .ast-grep/parsers/libtree-sitter-elisp.so
+    languageSymbol: tree_sitter_elisp
+    extensions: [el]
+    expandoChar: _

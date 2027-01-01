@@ -1,0 +1,12 @@
+id: elisp-no-shell-command
+language: elisp
+severity: error
+message: Avoid bare (shell-command ...) or (shell-command-to-string ...); use call-process/make-process with an explicit argv list.
+note: >-
+  Shell string interpolation risks command injection and bypasses ellama's SRT/DLP
+  process controls. Use `(call-process prog nil buf nil arg1 arg2)` or
+  `(ellama-tools-shell-command-tool ...)` where sandboxed execution is intended.
+rule:
+  any:
+    - pattern: (shell-command $$$ARGS)
+    - pattern: (shell-command-to-string $$$ARGS)

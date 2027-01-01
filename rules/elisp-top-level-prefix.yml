@@ -1,0 +1,34 @@
+id: elisp-top-level-prefix
+language: elisp
+severity: error
+ignores:
+  - 'tests/**'
+  - 'scripts/**'
+message: Top-level defun/defcustom symbol must use the `ellama-` namespace prefix.
+note: >-
+  ellama/AGENTS.md: Use `kebab-case` and prefix symbols with `ellama-`, or
+  `ellama-{subpackage}-` in subpackages (preventing global Emacs namespace collisions).
+rule:
+  any:
+    - all:
+        - kind: function_definition
+        - inside:
+            kind: source_file
+        - has:
+            field: name
+            not:
+              regex: '^ellama(-|$)'
+    - all:
+        - kind: list
+        - inside:
+            kind: source_file
+        - pattern: (defcustom $NAME $$$REST)
+        - not:
+            has:
+              kind: symbol
+              pattern: $NAME
+              regex: '^ellama(-|$)'
+constraints:
+  NAME:
+    not:
+      regex: '^ellama(-|$)'

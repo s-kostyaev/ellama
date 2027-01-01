@@ -1,0 +1,11 @@
+id: elisp-no-eval
+language: elisp
+severity: warning
+ignores:
+  - 'tests/**'
+message: Avoid dynamic (eval ...) calls; they execute arbitrary Emacs Lisp forms.
+note: >-
+  Replace `(eval expr)` with explicit function dispatch (`funcall`/`apply`),
+  `symbol-value`, or a data lookup table unless evaluating user-confirmed code.
+rule:
+  pattern: (eval $$$ARGS)

@@ -1,6 +1,6 @@
 # Makefile for ellama project
 
-.PHONY: build test test-detailed test-dlp-invariants test-integration test-srt-integration docker-build-srt-parity test-srt-integration-linux check-compile-warnings checkdocs manual format-elisp install-git-hooks refill-news refill-readme check-elisp check-readme check-news check-custom-variables check-commands check-transient-dup-keys check-copyright gate-dlp eval-dlp-benchmark
+.PHONY: build test test-detailed test-dlp-invariants test-integration test-srt-integration docker-build-srt-parity test-srt-integration-linux check-compile-warnings checkdocs manual format-elisp install-git-hooks refill-news refill-readme check-elisp check-readme check-news check-custom-variables check-commands check-transient-dup-keys check-copyright check-ast gate-dlp eval-dlp-benchmark
 
 SRT_PARITY_DOCKER_IMAGE ?= ellama-srt-parity:latest
 SRT_PARITY_DOCKERFILE ?= docker/srt-parity-linux.Dockerfile
@@ -164,6 +164,11 @@ check-transient-dup-keys:
 
 check-copyright:
 	$(Q)./scripts/check-copyright.sh
+
+check-ast:
+	$(Q)./scripts/ensure-ast-grep-grammars.sh --langs elisp
+	$(Q)ast-grep test --custom-languages allow --skip-snapshot-tests
+	$(Q)ast-grep scan --custom-languages allow --report-style medium .
 
 gate-dlp:
 	python3 eval/dlp/run.py --suite gate

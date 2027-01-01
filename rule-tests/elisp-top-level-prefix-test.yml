@@ -1,0 +1,22 @@
+id: elisp-top-level-prefix
+valid:
+  - |
+    (defun ellama-skills-refresh ()
+      "Refresh available skills."
+      nil)
+  - |
+    (defcustom ellama-skills-local-path "skills"
+      "Local skills path."
+      :type 'string)
+  - |
+    (defun ellama ()
+      "Entry point."
+      nil)
+invalid:
+  - |
+    (defun helper-parse-yaml (raw)
+      raw)
+  - |
+    (defcustom my-custom-flag nil
+      "Unprefixed option."
+      :type 'boolean)

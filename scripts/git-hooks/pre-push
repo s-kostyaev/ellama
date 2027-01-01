@@ -50,7 +50,7 @@ EOF
 	fi
 
 	git diff --name-only --diff-filter=ACMR "$range" -- \
-		'*.el' README.org NEWS.org >>"$changed_files"
+		'*.el' sgconfig.yml 'rules/*.yml' 'rule-tests/*.yml' README.org NEWS.org >>"$changed_files"
 done
 
 if [ -s "$changed_files" ]; then

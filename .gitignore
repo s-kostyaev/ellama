@@ -4,3 +4,4 @@ ellama.texi
 [0-9][0-9]_*
 deps/
 ellama-eval-results-*.jsonl
+.ast-grep/
