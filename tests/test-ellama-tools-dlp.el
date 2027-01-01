@@ -4492,17 +4492,52 @@
     ;; keeping valid JSON and benign fields intact.
     (dolist (payload (list "{\"card_number\": 4532015112830366.0, \"ok\": true}"
                            "{\"card_number\": 4.532015112830366e15, \"ok\": true}"
-                           "[4532015112830366.0, \"ok\"]"))
+                           "[4532015112830366.0, \"ok\"]"
+                           "{\"embedded\": \"{\\\"card\\\": 4532015112830366.0}\"}"))
       (let* ((v (plist-get (ellama-tools-dlp--scan-text payload ctx) :verdict))
              (out (plist-get v :redacted-text)))
         (should (eq (plist-get v :action) 'redact))
         (should (json-parse-string out))
-        (should-not (string-search "4532015112830366" out))
-        (should (string-search "ok" out))))
-    ;; Hard negative: benign floats and large scientific values stay untouched.
-    (let* ((clean "{\"price\": 1234567.89, \"pi\": 3.14159, \"huge\": 1e30}")
-           (v (plist-get (ellama-tools-dlp--scan-text clean ctx) :verdict)))
-      (should (eq (plist-get v :action) 'allow)))))
+        (should (string-search "[REDACTED:pii-credit-card]" out))
+        (should-not (string-search "532015112830366" out))))
+    ;; Hard negatives: benign floats, scientific timestamps/metrics >= 2^53,
+    ;; and underscore-joined non-boundary IBAN prefix stay untouched.
+    (dolist (clean (list "{\"price\": 1234567.89, \"pi\": 3.14159, \"huge\": 1e30}"
+                         "{\"timestamp_ns\": 1.74e18, \"bytes\": 1.8e17}"
+                         "KW42_de89370400440532013000"))
+      (let ((v (plist-get (ellama-tools-dlp--scan-text clean ctx) :verdict)))
+        (should (eq (plist-get v :action) 'allow))))
+    ;; Direct numeric helper boundary checks (NaN/Inf, negative float, 2^53 cutoff).
+    (should-not (ellama-tools-dlp--json-number-scan-string 0.0e+NaN))
+    (should-not (ellama-tools-dlp--json-number-scan-string 1.0e+INF))
+    (should-not (ellama-tools-dlp--json-number-scan-string -1.0e+INF))
+    (should-not (ellama-tools-dlp--json-large-number-scan-string 999999.0))
+    (should (equal (ellama-tools-dlp--json-large-number-scan-string 1000000.0) "1000000"))
+    (should (equal (ellama-tools-dlp--json-number-scan-string -4532015112830366.0)
+                   "-4532015112830366"))
+    (should (equal (ellama-tools-dlp--json-number-scan-string 1.74e18)
+                   (number-to-string 1.74e18)))
+    ;; KV-vs-leaf redaction symmetry on small floats (< 1000000) when another
+    ;; string leaf matches a custom rule on the same canonical token.
+    (let* ((ellama-tools-dlp-regex-rules
+            (list (list :id "custom-pin" :pattern "\\b1234\\b" :severity 'high)))
+           (payload "{\"other\": \"1234\", \"pin\": 1234.0}")
+           (v (plist-get (ellama-tools-dlp--scan-text payload ctx) :verdict))
+           (out (plist-get v :redacted-text)))
+      (should (eq (plist-get v :action) 'redact))
+      (should (json-parse-string out))
+      (should-not (string-search "1234" out)))
+    ;; Linear-time DoS regression guards for unbounded validator rules.
+    (dolist (text (list (apply #'concat (make-list 2000 "ask_live_"))
+                        (concat (apply #'concat (make-list 1000 "=/secrets/")) ".pub")
+                        (concat (apply #'concat (make-list 1000 "eyJ_")) "."
+                                (apply #'concat (make-list 1000 "eyJ_")) ".")
+                        (apply #'concat (make-list 2000 "1::"))))
+      (let* ((t0 (float-time))
+             (scan (ellama-tools-dlp--scan-text text ctx))
+             (dt (- (float-time) t0)))
+        (should (eq (plist-get (plist-get scan :verdict) :action) 'allow))
+        (should (< dt 0.5))))))
 
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here

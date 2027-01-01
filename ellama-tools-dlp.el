@@ -3075,15 +3075,16 @@ Include scoping fields because cached entries store the normalized rule plist."
                                :match-end end)
                               findings))
                       ;; Avoid infinite loops on zero-length matches.  When a
-                      ;; validator rejects a multi-token candidate (for example
-                      ;; `KW42 de89...'), advance past only the leading token
-                      ;; or whitespace run so an embedded valid match is not
-                      ;; skipped, while staying linear on long alnum runs.
+                      ;; validator rejects a bounded multi-token candidate (for
+                      ;; example `KW42 de89...'), advance past only the leading
+                      ;; token or whitespace run so an embedded valid match is
+                      ;; not skipped.  Cap rewinding to bounded matches (<= 128
+                      ;; chars) so unbounded validator patterns stay O(N).
                       (setq pos
                             (cond
                              ((= full-start full-end)
                               (1+ full-end))
-                             (accepted
+                             ((or accepted (> (- full-end full-start) 128))
                               full-end)
                              (t
                               (let ((ch (aref text full-start))
@@ -4301,15 +4302,24 @@ standalone findings are skipped.  Return KV-only findings in VAL-NORM spans."
                     (push cf kv-findings)))))))))
     (nreverse kv-findings)))
 
+(defun ellama-tools-dlp--json-finite-number-p (node)
+  "Return non-nil when NODE is an integer or a finite floating-point number."
+  (or (integerp node)
+      (and (floatp node)
+           (not (isnan node))
+           (= (- node node) 0.0))))
+
 (defun ellama-tools-dlp--json-number-scan-string (node)
-  "Return canonical scan string for JSON numeric AST NODE, or nil if non-finite."
+  "Return canonical scan string for JSON numeric AST NODE, or nil if non-finite.
+Exact integer-valued floats within IEEE 754 exact integer range (<= 2^53) are
+formatted without decimal suffixes or exponent notation; larger floats stay in
+`number-to-string' form so imprecise scientific timestamps/metrics do not
+trigger false-positive PAN matches."
   (cond
    ((integerp node)
     (number-to-string node))
-   ((and (floatp node)
-         (not (isnan node))
-         (= (- node node) 0.0))
-    (if (and (< (abs node) 1e19)
+   ((ellama-tools-dlp--json-finite-number-p node)
+    (if (and (<= (abs node) 9007199254740992.0)
              (= node (ffloor node)))
         (format "%.0f" node)
       (number-to-string node)))
@@ -4317,11 +4327,7 @@ standalone findings are skipped.  Return KV-only findings in VAL-NORM spans."
 
 (defun ellama-tools-dlp--json-large-number-scan-string (node)
   "Return scan string for large JSON numeric AST NODE (>= 1000000), or nil."
-  (when (and (numberp node)
-             (or (integerp node)
-                 (and (floatp node)
-                      (not (isnan node))
-                      (= (- node node) 0.0)))
+  (when (and (ellama-tools-dlp--json-finite-number-p node)
              (>= (abs node) 1000000))
     (ellama-tools-dlp--json-number-scan-string node)))
 
@@ -4433,8 +4439,8 @@ Return `(DIRTY-P . REBUILT-NODE)'."
     (let* ((vstr (if (stringp node)
                      node
                    (ellama-tools-dlp--json-number-scan-string node)))
-           (kv-hit (and vstr (gethash (cons kstr vstr) kv-redacted :clean))))
-      (if (and kv-hit (not (eq kv-hit :clean)))
+           (kv-hit (if vstr (gethash (cons kstr vstr) kv-redacted :clean) :clean)))
+      (if (not (eq kv-hit :clean))
           (cons t kv-hit)
         (ellama-tools-dlp--rebuild-json-ast-tree
          node leaf-redacted kv-redacted))))
@@ -4473,7 +4479,7 @@ Return `(DIRTY-P . REBUILT-NODE)'."
           (cons nil node)
         (cons t red))))
    ((numberp node)
-    (let* ((nstr (ellama-tools-dlp--json-large-number-scan-string node))
+    (let* ((nstr (ellama-tools-dlp--json-number-scan-string node))
            (red (if nstr (gethash nstr leaf-redacted :clean) :clean)))
       (if (eq red :clean)
           (cons nil node)
