@@ -19,4 +19,14 @@ then
 	make checkdocs
 fi
 
+if git diff --cached --name-only --diff-filter=ACMR -- '*.el' sgconfig.yml 'rules/*.yml' 'rule-tests/*.yml' | grep -q .
+then
+	if command -v ast-grep >/dev/null 2>&1; then
+		printf '%s\n' "Running make check-ast for staged Elisp/rule changes..."
+		make check-ast
+	else
+		printf '%s\n' "Note: ast-grep not installed; skipping make check-ast."
+	fi
+fi
+
 exit 0

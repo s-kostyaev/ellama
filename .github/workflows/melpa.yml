@@ -132,3 +132,37 @@ jobs:
           version: 30.1
       - name: Run DLP PR gate (self-tests, blockers, regressions)
         run: make gate-dlp
+
+  ast-grep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache ast-grep binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ast-grep-bin/0.51.4
+          key: ast-grep-bin-Linux-x86_64-0.51.4
+      - name: Install ast-grep 0.51.4
+        run: |
+          set -euo pipefail
+          BIN_DIR="$HOME/.cache/ast-grep-bin/0.51.4"
+          if [ ! -x "$BIN_DIR/ast-grep" ]; then
+            mkdir -p "$BIN_DIR"
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip" -o "$tmp/ast-grep.zip"
+            printf '%s  %s\n' "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1" "$tmp/ast-grep.zip" | sha256sum -c -
+            unzip -qo "$tmp/ast-grep.zip" ast-grep -d "$BIN_DIR"
+            chmod +x "$BIN_DIR/ast-grep"
+          fi
+          printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Compute grammar cache key
+        id: grammar-key
+        run: echo "key=$(./scripts/ensure-ast-grep-grammars.sh --print-cache-key)" >> "$GITHUB_OUTPUT"
+      - name: Cache Tree-sitter grammars
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ast-grep-grammars
+          key: ${{ steps.grammar-key.outputs.key }}
+      - name: Run ast-grep rules and tests
+        run: make check-ast

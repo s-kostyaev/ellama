@@ -2,9 +2,11 @@
 set -eu
 
 check_elisp=false
+check_ast=false
 check_readme=false
 check_news=false
 elisp_files=
+ast_files=
 max_failure_lines=${ELLAMA_CHECK_FAILURE_LINES:-80}
 
 append_file() {
@@ -27,7 +29,13 @@ do
 	case "$rel" in
 		*.el)
 			check_elisp=true
+			check_ast=true
 			elisp_files=$(append_file "$elisp_files" "$rel")
+			ast_files=$(append_file "$ast_files" "$rel")
+			;;
+		sgconfig.yml|rules/*.yml|rule-tests/*.yml)
+			check_ast=true
+			ast_files=$(append_file "$ast_files" "$rel")
 			;;
 		README.org)
 			check_readme=true
@@ -92,6 +100,14 @@ run_check() {
 
 if [ "$check_elisp" = true ]; then
 	run_check check-elisp "$elisp_files" '*.el' 'tests/*.el'
+fi
+
+if [ "$check_ast" = true ]; then
+	if command -v ast-grep >/dev/null 2>&1; then
+		run_check check-ast "$ast_files" '*.el' 'sgconfig.yml' 'rules/*.yml' 'rule-tests/*.yml'
+	else
+		printf '%s\n' "Note: ast-grep not installed; skipping make check-ast for $ast_files."
+	fi
 fi
 
 if [ "$check_readme" = true ]; then
