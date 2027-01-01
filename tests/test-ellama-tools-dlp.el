@@ -4456,5 +4456,53 @@
              (red (ellama-tools-dlp--apply-redaction s fs)))
         (should-not (string-search "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzE" red))))))
 
+(ert-deftest test-ellama-tools-dlp-iban-prefix-and-json-float-pii ()
+  "Verify validator-rejected prefixes and float JSON numbers are scanned."
+  (let* ((ellama-tools-dlp-enabled t)
+         (ellama-tools-dlp-mode 'enforce)
+         (ellama-tools-dlp-scan-file-secrets t)
+         (ellama-tools-dlp-scan-pii t)
+         (ellama-tools-dlp-output-default-action 'redact)
+         (ellama-tools-dlp-log-targets nil)
+         (ellama-tools-dlp-policy-overrides nil)
+         (ellama-tools-dlp-llm-check-enabled nil)
+         (ellama-tools-dlp-decision-sieve-enabled nil)
+         (ctx (ellama-tools-dlp--make-scan-context
+               :direction 'output
+               :tool-name "read_file"
+               :payload-length 256)))
+    ;; Prefix token matching another IBAN country code (KW42) must not steal
+    ;; or skip a following valid lowercase IBAN, and KW42 must stay intact.
+    (let* ((text "Referenz KW42 de89370400440532013000 bitte pruefen")
+           (v (plist-get (ellama-tools-dlp--scan-text text ctx) :verdict))
+           (out (plist-get v :redacted-text)))
+      (should (eq (plist-get v :action) 'redact))
+      (should (string-search "KW42" out))
+      (should (string-search "[REDACTED:pii-iban]" out))
+      (should-not (string-search "de89370400440532013000" out))
+      (should-not (string-search "370400440532013000" out)))
+    ;; Prefix 4-digit token before a valid Luhn card must not skip the card.
+    (let* ((text "Order 1234 4532 0151 1283 0366 confirmed")
+           (v (plist-get (ellama-tools-dlp--scan-text text ctx) :verdict))
+           (out (plist-get v :redacted-text)))
+      (should (eq (plist-get v :action) 'redact))
+      (should (string-search "1234" out))
+      (should-not (string-search "4532 0151 1283 0366" out)))
+    ;; Float and scientific-notation JSON credit cards must be redacted while
+    ;; keeping valid JSON and benign fields intact.
+    (dolist (payload (list "{\"card_number\": 4532015112830366.0, \"ok\": true}"
+                           "{\"card_number\": 4.532015112830366e15, \"ok\": true}"
+                           "[4532015112830366.0, \"ok\"]"))
+      (let* ((v (plist-get (ellama-tools-dlp--scan-text payload ctx) :verdict))
+             (out (plist-get v :redacted-text)))
+        (should (eq (plist-get v :action) 'redact))
+        (should (json-parse-string out))
+        (should-not (string-search "4532015112830366" out))
+        (should (string-search "ok" out))))
+    ;; Hard negative: benign floats and large scientific values stay untouched.
+    (let* ((clean "{\"price\": 1234567.89, \"pi\": 3.14159, \"huge\": 1e30}")
+           (v (plist-get (ellama-tools-dlp--scan-text clean ctx) :verdict)))
+      (should (eq (plist-get v :action) 'allow)))))
+
 (provide 'test-ellama-tools-dlp)
 ;;; test-ellama-tools-dlp.el ends here
