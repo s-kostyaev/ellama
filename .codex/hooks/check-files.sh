@@ -3,6 +3,7 @@ set -eu
 
 check_elisp=false
 check_ast=false
+ast_scan_all=false
 check_readme=false
 check_news=false
 elisp_files=
@@ -35,6 +36,7 @@ do
 			;;
 		sgconfig.yml|rules/*.yml|rule-tests/*.yml)
 			check_ast=true
+			ast_scan_all=true
 			ast_files=$(append_file "$ast_files" "$rel")
 			;;
 		README.org)
@@ -98,13 +100,49 @@ run_check() {
 	report_changes "$target" "$@"
 }
 
+ensure_ast_grammar() {
+	label=$1
+	grammar_output=$(mktemp)
+	status=0
+	./scripts/ensure-ast-grep-grammars.sh --langs elisp >"$grammar_output" 2>&1 || status=$?
+	if [ "$status" -eq 0 ]; then
+		rm -f "$grammar_output"
+		return 0
+	fi
+	if [ "$status" -eq 3 ]; then
+		printf '%s\n' "Note: ast-grep elisp grammar unavailable (offline or missing C compiler; exit 3); skipping make check-ast for $label." >&2
+		cat "$grammar_output" >&2
+		printf '%s\n' "Next action: run ./scripts/ensure-ast-grep-grammars.sh --langs elisp once online, or set AST_GREP_PREBUILT_DIR / AST_GREP_GRAMMAR_CACHE." >&2
+		rm -f "$grammar_output"
+		return 3
+	fi
+	cat "$grammar_output" >&2
+	rm -f "$grammar_output"
+	return "$status"
+}
+
 if [ "$check_elisp" = true ]; then
 	run_check check-elisp "$elisp_files" '*.el' 'tests/*.el'
 fi
 
 if [ "$check_ast" = true ]; then
 	if command -v ast-grep >/dev/null 2>&1; then
-		run_check check-ast "$ast_files" '*.el' 'sgconfig.yml' 'rules/*.yml' 'rule-tests/*.yml'
+		ast_target=$ast_files
+		if [ "$ast_scan_all" = true ] || [ -z "$ast_target" ]; then
+			ast_target=.
+		fi
+		grammar_status=0
+		ensure_ast_grammar "$ast_files" || grammar_status=$?
+		if [ "$grammar_status" -eq 0 ]; then
+			(
+				AST_GREP_FILES=$ast_target
+				AST_GREP_MIN_SEVERITY=error
+				export AST_GREP_FILES AST_GREP_MIN_SEVERITY
+				run_check check-ast "$ast_files" '*.el' 'sgconfig.yml' 'rules/*.yml' 'rule-tests/*.yml'
+			)
+		elif [ "$grammar_status" -ne 3 ]; then
+			exit "$grammar_status"
+		fi
 	else
 		printf '%s\n' "Note: ast-grep not installed; skipping make check-ast for $ast_files."
 	fi

@@ -29,6 +29,7 @@
 
 - After editing Elisp files, run `make check-elisp` (formatting, build, ERT
   tests, compile warnings, `checkdocs`, transient key checks, copyright).
+- After editing Elisp files or `ast-grep` rules, run `make check-ast` (`make check-elisp` also runs error-level AST checks when `ast-grep` is installed).
 - After editing `README.org`, run `make check-readme`.
 - After editing `NEWS.org`, run `make check-news`.
 - When changing DLP rules or redaction logic, run `make gate-dlp` (offline

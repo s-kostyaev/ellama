@@ -5,9 +5,21 @@ valid:
       "Refresh available skills."
       nil)
   - |
+    (defmacro ellama-with-temp (&rest body)
+      `(progn ,@body))
+  - |
     (defcustom ellama-skills-local-path "skills"
       "Local skills path."
       :type 'string)
+  - |
+    (defgroup ellama-tools nil
+      "Tools for Ellama."
+      :group 'ellama)
+  - |
+    (defvar ellama-active-session nil
+      "Currently active session.")
+  - |
+    (defvar spinner-types)
   - |
     (defun ellama ()
       "Entry point."
@@ -17,6 +29,17 @@ invalid:
     (defun helper-parse-yaml (raw)
       raw)
   - |
+    (defmacro with-helper (&rest body)
+      `(progn ,@body))
+  - |
     (defcustom my-custom-flag nil
       "Unprefixed option."
       :type 'boolean)
+  - |
+    (defgroup helper-group nil
+      "Unprefixed customization group.")
+  - |
+    (defvar unprefixed-state nil
+      "Unprefixed global variable.")
+  - |
+    (defvar another-global '(a b))
