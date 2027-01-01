@@ -135,6 +135,8 @@ jobs:
 
   ast-grep:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Cache ast-grep binary
@@ -146,19 +148,27 @@ jobs:
         run: |
           set -euo pipefail
           BIN_DIR="$HOME/.cache/ast-grep-bin/0.51.4"
-          if [ ! -x "$BIN_DIR/ast-grep" ]; then
+          BIN_PATH="$BIN_DIR/ast-grep"
+          ZIP_SHA256="d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1"
+          BIN_SHA256="5ceda19837666c23f196d802402e17d13ce5b1bc9af3a9fb0d6e5cb8f96568b4"
+          verify_bin() {
+            [ -x "$BIN_PATH" ] && printf '%s  %s\n' "$BIN_SHA256" "$BIN_PATH" | sha256sum -c - >/dev/null 2>&1
+          }
+          if ! verify_bin; then
+            rm -f "$BIN_PATH"
             mkdir -p "$BIN_DIR"
             tmp=$(mktemp -d)
             trap 'rm -rf "$tmp"' EXIT
             curl -fsSL "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip" -o "$tmp/ast-grep.zip"
-            printf '%s  %s\n' "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1" "$tmp/ast-grep.zip" | sha256sum -c -
+            printf '%s  %s\n' "$ZIP_SHA256" "$tmp/ast-grep.zip" | sha256sum -c -
             unzip -qo "$tmp/ast-grep.zip" ast-grep -d "$BIN_DIR"
-            chmod +x "$BIN_DIR/ast-grep"
+            chmod +x "$BIN_PATH"
           fi
+          printf '%s  %s\n' "$BIN_SHA256" "$BIN_PATH" | sha256sum -c -
           printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
       - name: Compute grammar cache key
         id: grammar-key
-        run: echo "key=$(./scripts/ensure-ast-grep-grammars.sh --print-cache-key)" >> "$GITHUB_OUTPUT"
+        run: echo "key=$(./scripts/ensure-ast-grep-grammars.sh --langs elisp --print-cache-key)" >> "$GITHUB_OUTPUT"
       - name: Cache Tree-sitter grammars
         uses: actions/cache@v4
         with:

@@ -19,11 +19,25 @@ then
 	make checkdocs
 fi
 
-if git diff --cached --name-only --diff-filter=ACMR -- '*.el' sgconfig.yml 'rules/*.yml' 'rule-tests/*.yml' | grep -q .
-then
+staged_ast_files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.el' sgconfig.yml 'rules/*.yml' 'rule-tests/*.yml')
+if [ -n "$staged_ast_files" ]; then
 	if command -v ast-grep >/dev/null 2>&1; then
-		printf '%s\n' "Running make check-ast for staged Elisp/rule changes..."
-		make check-ast
+		if printf '%s\n' "$staged_ast_files" | grep -Eq '^(sgconfig\.yml|rules/.*\.yml|rule-tests/.*\.yml)$'; then
+			ast_target=.
+		else
+			ast_target=$(printf '%s\n' "$staged_ast_files" | tr '\n' ' ' | sed 's/ $//')
+		fi
+		grammar_status=0
+		./scripts/ensure-ast-grep-grammars.sh --langs elisp >/dev/null || grammar_status=$?
+		if [ "$grammar_status" -eq 3 ]; then
+			printf '%s\n' "Note: ast-grep elisp grammar unavailable (offline or missing C compiler; exit 3); skipping make check-ast." >&2
+			printf '%s\n' "Next action: run ./scripts/ensure-ast-grep-grammars.sh --langs elisp once online, or set AST_GREP_PREBUILT_DIR / AST_GREP_GRAMMAR_CACHE." >&2
+		elif [ "$grammar_status" -ne 0 ]; then
+			exit "$grammar_status"
+		else
+			printf '%s\n' "Running make check-ast for staged Elisp/rule changes..."
+			make check-ast AST_GREP_FILES="$ast_target" AST_GREP_MIN_SEVERITY=error
+		fi
 	else
 		printf '%s\n' "Note: ast-grep not installed; skipping make check-ast."
 	fi
