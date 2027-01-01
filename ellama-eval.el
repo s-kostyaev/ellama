@@ -1190,7 +1190,12 @@ When IGNORE-DOCSTRINGS is non-nil, ignore defun docstring wording."
              (condition-case err
                  (let ((default-directory workspace))
                    (load path nil t)
-                   (let ((result (eval form t)))
+                   (let ((result
+                          ;; Benchmark fixture assertions are stored as Elisp
+                          ;; forms in `.eld' files and evaluated against the
+                          ;; loaded temp workspace file.
+                          ;; ast-grep-ignore: elisp-no-eval
+                          (eval form t)))
                      (list :path relative
                            :description description
                            :form (prin1-to-string form)
@@ -1750,9 +1755,9 @@ KEY is the property list key that contains VALUE."
 (defun ellama-eval--provider-candidates ()
   "Return interactive provider candidates for evaluation."
   (append
-   `(("default model" . ellama-provider)
-     ("coding provider" . ellama-coding-provider)
-     ("select model" . (ellama-eval--select-model-provider)))
+   (list (cons "default model" 'ellama-provider)
+         (cons "coding provider" 'ellama-coding-provider)
+         (cons "select model" #'ellama-eval--select-model-provider))
    ellama-providers))
 
 (defun ellama-eval--select-model-provider ()
@@ -1773,7 +1778,8 @@ KEY is the property list key that contains VALUE."
            "Evaluation provider: "
            (mapcar #'car providers)
            nil t nil nil "coding provider")))
-    (eval (alist-get choice providers nil nil #'string=))))
+    (ellama--resolve-provider-spec
+     (alist-get choice providers nil nil #'string=))))
 
 (defun ellama-eval--read-suite-selection ()
   "Read suite selection from the minibuffer."

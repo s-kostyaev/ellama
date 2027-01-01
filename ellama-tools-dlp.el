@@ -4185,7 +4185,9 @@ invocations.  When REGEX-ONLY is non-nil, only run regex detection."
                                  (string-match-p (regexp-quote pf) joined)
                                (string-search pf joined)))
                          (or (not (stringp pfr))
-                             (ignore-errors (string-match-p pfr joined)))))
+                             (condition-case nil
+                                 (string-match-p pfr joined)
+                               (error nil)))))
               (dotimes (i n)
                 (unless (aref dirty i)
                   (when (ellama-tools-dlp--regex-rule-findings
@@ -7598,8 +7600,9 @@ match length."
                      (variants (list needle)))
                 (when (and json-like
                            (string-match-p "[\"\\\x00-\x1f]" needle))
-                  (let ((escaped (ignore-errors
-                                   (substring (json-encode needle) 1 -1))))
+                  (let ((escaped (condition-case nil
+                                     (substring (json-encode needle) 1 -1)
+                                   (error nil))))
                     (when (and (stringp escaped) (not (equal escaped needle)))
                       (push escaped variants))))
                 (dolist (variant variants)
