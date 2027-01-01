@@ -1,0 +1,7 @@
+id: elisp-no-shell-command
+valid:
+  - (call-process "git" nil t nil "status" "--short")
+  - (make-process :name "rg" :command '("rg" "foo"))
+invalid:
+  - (shell-command (format "rm -rf %s" dir))
+  - (shell-command-to-string "git rev-parse HEAD")

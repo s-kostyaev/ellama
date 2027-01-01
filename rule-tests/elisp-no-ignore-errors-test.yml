@@ -1,0 +1,11 @@
+id: elisp-no-ignore-errors
+valid:
+  - |
+    (condition-case err
+        (delete-file path)
+      (file-error (message "Failed to delete: %s" (error-message-string err))))
+invalid:
+  - (ignore-errors (delete-file path))
+  - |
+    (ignore-errors
+      (json-parse-string raw))

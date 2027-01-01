@@ -1,0 +1,11 @@
+id: elisp-no-ignore-errors
+language: elisp
+severity: warning
+ignores:
+  - 'tests/**'
+message: Avoid bare (ignore-errors ...); handle errors explicitly with (condition-case err ...).
+note: >-
+  ellama/AGENTS.md: Wrap risky calls in `(condition-case err ...)` and signal with
+  `(error "msg")` or return a structured fallback when appropriate.
+rule:
+  pattern: (ignore-errors $$$BODY)

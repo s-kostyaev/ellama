@@ -1,0 +1,7 @@
+id: elisp-no-eval
+valid:
+  - (funcall handler payload)
+  - (symbol-value 'ellama-language)
+invalid:
+  - (eval user-form)
+  - (eval (read input) t)
