@@ -3051,17 +3051,19 @@ Include scoping fields because cached entries store the normalized rule plist."
                       (setq findings (nreverse (copy-sequence raw))))
                   (while (and (<= pos (length text))
                               (string-match pattern text pos))
-                    (let ((full-start (match-beginning 0))
-                          (full-end (match-end 0))
-                          (start (match-beginning match-group))
-                          (end (match-end match-group)))
-                      (when (and (integerp start)
+                    (let* ((full-start (match-beginning 0))
+                           (full-end (match-end 0))
+                           (start (match-beginning match-group))
+                           (end (match-end match-group))
+                           (accepted
+                            (and (integerp start)
                                  (integerp end)
                                  (or (null validator)
                                      (save-match-data
                                        (funcall validator
                                                 (substring text start end)
-                                                text start end))))
+                                                text start end))))))
+                      (when accepted
                         (push (ellama-tools-dlp--make-finding
                                :rule-id rule-id
                                :detector 'regex
@@ -3072,10 +3074,36 @@ Include scoping fields because cached entries store the normalized rule plist."
                                :match-start start
                                :match-end end)
                               findings))
-                      ;; Avoid infinite loops on zero-length matches.
-                      (setq pos (if (= full-start full-end)
-                                    (1+ full-end)
-                                  full-end)))))))
+                      ;; Avoid infinite loops on zero-length matches.  When a
+                      ;; validator rejects a bounded multi-token candidate (for
+                      ;; example `KW42 de89...'), advance past only the leading
+                      ;; token or whitespace run so an embedded valid match is
+                      ;; not skipped.  Cap rewinding to bounded matches (<= 128
+                      ;; chars) so unbounded validator patterns stay O(N).
+                      (setq pos
+                            (cond
+                             ((= full-start full-end)
+                              (1+ full-end))
+                             ((or accepted (> (- full-end full-start) 128))
+                              full-end)
+                             (t
+                              (let ((ch (aref text full-start))
+                                    (next full-start))
+                                (cond
+                                 ((ellama-tools-dlp--ascii-alnum-char-p ch)
+                                  (while (and (< next full-end)
+                                              (ellama-tools-dlp--ascii-alnum-char-p
+                                               (aref text next)))
+                                    (setq next (1+ next)))
+                                  next)
+                                 ((memq ch '(?\s ?\t ?\n ?\r))
+                                  (while (and (< next full-end)
+                                              (memq (aref text next)
+                                                    '(?\s ?\t ?\n ?\r)))
+                                    (setq next (1+ next)))
+                                  next)
+                                 (t
+                                  (1+ full-start))))))))))))
           (error
            (ellama-tools-dlp--log-regex-error
             context
@@ -4274,6 +4302,35 @@ standalone findings are skipped.  Return KV-only findings in VAL-NORM spans."
                     (push cf kv-findings)))))))))
     (nreverse kv-findings)))
 
+(defun ellama-tools-dlp--json-finite-number-p (node)
+  "Return non-nil when NODE is an integer or a finite floating-point number."
+  (or (integerp node)
+      (and (floatp node)
+           (not (isnan node))
+           (= (- node node) 0.0))))
+
+(defun ellama-tools-dlp--json-number-scan-string (node)
+  "Return canonical scan string for JSON numeric AST NODE, or nil if non-finite.
+Exact integer-valued floats within IEEE 754 exact integer range (<= 2^53) are
+formatted without decimal suffixes or exponent notation; larger floats stay in
+`number-to-string' form so imprecise scientific timestamps/metrics do not
+trigger false-positive PAN matches."
+  (cond
+   ((integerp node)
+    (number-to-string node))
+   ((ellama-tools-dlp--json-finite-number-p node)
+    (if (and (<= (abs node) 9007199254740992.0)
+             (= node (ffloor node)))
+        (format "%.0f" node)
+      (number-to-string node)))
+   (t nil)))
+
+(defun ellama-tools-dlp--json-large-number-scan-string (node)
+  "Return scan string for large JSON numeric AST NODE (>= 1000000), or nil."
+  (when (and (ellama-tools-dlp--json-finite-number-p node)
+             (>= (abs node) 1000000))
+    (ellama-tools-dlp--json-number-scan-string node)))
+
 (defun ellama-tools-dlp--record-kv-pairs-for-value (kstr val* kv-table)
   "Recursively record KV pairs in KV-TABLE for key KSTR and expanded VAL*.
 Unwraps arrays and embedded JSON strings/arrays while skipping nested objects
@@ -4283,10 +4340,11 @@ that carry their own keys."
     (let ((pair (cons kstr val*)))
       (unless (gethash pair kv-table)
         (puthash pair t kv-table))))
-   ((integerp val*)
-    (let ((pair (cons kstr (number-to-string val*))))
-      (unless (gethash pair kv-table)
-        (puthash pair t kv-table))))
+   ((numberp val*)
+    (when-let* ((nstr (ellama-tools-dlp--json-number-scan-string val*)))
+      (let ((pair (cons kstr nstr)))
+        (unless (gethash pair kv-table)
+          (puthash pair t kv-table)))))
    ((vectorp val*)
     (dotimes (i (length val*))
       (ellama-tools-dlp--record-kv-pairs-for-value kstr (aref val* i) kv-table)))
@@ -4324,8 +4382,8 @@ list accumulator), memoizing embedded parses in EMBED-CACHE."
         (when (> (length node) 0)
           (push node (car ordered-vals)))
         node)))
-   ((and (integerp node) (>= (abs node) 1000000))
-    (let ((nstr (number-to-string node)))
+   ((numberp node)
+    (when-let* ((nstr (ellama-tools-dlp--json-large-number-scan-string node)))
       (unless (gethash nstr plain-table)
         (puthash nstr t plain-table)))
     node)
@@ -4377,9 +4435,11 @@ Recursively unwraps arrays and embedded JSON strings/arrays while delegating
 nested objects back to `ellama-tools-dlp--rebuild-json-ast-tree'.
 Return `(DIRTY-P . REBUILT-NODE)'."
   (cond
-   ((or (stringp node) (integerp node))
-    (let* ((vstr (if (stringp node) node (number-to-string node)))
-           (kv-hit (gethash (cons kstr vstr) kv-redacted :clean)))
+   ((or (stringp node) (numberp node))
+    (let* ((vstr (if (stringp node)
+                     node
+                   (ellama-tools-dlp--json-number-scan-string node)))
+           (kv-hit (if vstr (gethash (cons kstr vstr) kv-redacted :clean) :clean)))
       (if (not (eq kv-hit :clean))
           (cons t kv-hit)
         (ellama-tools-dlp--rebuild-json-ast-tree
@@ -4418,8 +4478,9 @@ Return `(DIRTY-P . REBUILT-NODE)'."
       (if (eq red :clean)
           (cons nil node)
         (cons t red))))
-   ((and (integerp node) (>= (abs node) 1000000))
-    (let ((red (gethash (number-to-string node) leaf-redacted :clean)))
+   ((numberp node)
+    (let* ((nstr (ellama-tools-dlp--json-number-scan-string node))
+           (red (if nstr (gethash nstr leaf-redacted :clean) :clean)))
       (if (eq red :clean)
           (cons nil node)
         (cons t red))))
